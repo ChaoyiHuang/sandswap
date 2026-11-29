@@ -1,4 +1,19 @@
+# Copyright 2026 Chaoyi Huang. All rights reserved.
+#
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Independently verify the standalone AgentScope coding fixture."""
 import argparse
 import asyncio
@@ -7,6 +22,9 @@ import os
 from pathlib import Path
 
 from client import connect, text_content
+
+if not __debug__:
+    raise RuntimeError("Run validation without -O or PYTHONOPTIMIZE")
 
 VERIFY = r"""cd /workspace && python3 -B - <<'PY'
 import hashlib, io, json, pathlib, subprocess, unittest
@@ -18,9 +36,14 @@ def git(*args):
     return subprocess.check_output(['git', *args], text=True).strip()
 print(json.dumps({'tests_run': result.testsRun, 'failures': len(result.failures),
                   'errors': len(result.errors), 'output': stream.getvalue(),
+                  'skipped': len(result.skipped), 'expected_failures': len(result.expectedFailures),
+                  'unexpected_successes': len(result.unexpectedSuccesses),
                   'test_sha256': hashlib.sha256(test_bytes).hexdigest(),
                   'commits': git('log', '--format=%s').splitlines(),
                   'head': git('rev-parse', 'HEAD'), 'status': git('status', '--porcelain'),
+                  'parents': git('show', '-s', '--format=%P', 'HEAD').split(),
+                  'changed_paths': git('diff-tree', '--root', '--no-commit-id', '--name-only', '-r', 'HEAD').splitlines(),
+                  'identity': git('show', '-s', '--format=%an <%ae>%n%cn <%ce>', 'HEAD').splitlines(),
                   'core_committed': git('diff', 'HEAD', '--', 'calc/core.py') == ''}))
 PY"""
 
@@ -54,6 +77,7 @@ async def verify(baseline, output):
         result = json.loads(await execute(VERIFY))
         with output.open("x") as f:
             json.dump(result, f, indent=2)
+        assert (result["skipped"], result["expected_failures"], result["unexpected_successes"]) == (0, 0, 0)
         if baseline:
             before = json.loads(baseline.read_text())
             assert (result["tests_run"], result["failures"], result["errors"]) == (5, 0, 0)
@@ -61,6 +85,9 @@ async def verify(baseline, output):
             assert result["commits"] == ["fix calc", "add failing calc suite"]
             assert result["status"] == "" and result["core_committed"]
             assert result["head"] != before["head"]
+            assert result["parents"] == [before["head"]]
+            assert result["changed_paths"] == ["calc/core.py"]
+            assert result["identity"] == ["agent <agent@sandswap>"] * 2
             print((await execute(CHECK_FUNCTIONS)).strip())
             print("PASS unchanged five tests, independent edge cases, committed fix, clean worktree")
         else:

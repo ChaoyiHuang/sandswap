@@ -1,4 +1,19 @@
+# Copyright 2026 Chaoyi Huang. All rights reserved.
+#
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Live MCP contract checks and a small sequential operation benchmark.
 
 Requires three disposable SandFS IDs: two owned by the supplied agent and one
@@ -12,10 +27,15 @@ import math
 import os
 from pathlib import Path
 import statistics
+import shlex
+import ssl
 import time
 import uuid
 
 from client import connect, text_content
+
+if not __debug__:
+    raise RuntimeError("Run validation without -O or PYTHONOPTIMIZE")
 
 EXPECTED = {"execute", "file_read", "file_write", "file_stat", "file_list_dir",
             "file_mkdir", "file_remove", "file_rename", "exec_status", "exec_kill",
@@ -60,7 +80,8 @@ async def check(output, samples):
 
     try:
         await rejected("untrusted TLS certificate rejected",
-                       lambda e: "CERTIFICATE_VERIFY_FAILED" in str(e), ca="")
+                       lambda e: "CERTIFICATE_VERIFY_FAILED" in str(e), ca="",
+                       ssl_context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
         await rejected("wrong API key rejected",
                        lambda e: getattr(getattr(e, "error", None), "code", None) == -32001,
                        key="invalid-integration-test-key")
@@ -86,6 +107,15 @@ async def check(output, samples):
 
             async def execute(code, sid=primary, **kwargs):
                 return await call("execute", sandfs_id=sid, language="shell", code=code, **kwargs)
+
+            async def absent(path, sid=primary):
+                # A generic file_read error may also mean an unavailable sandbox.
+                # Require a successful independent probe and an accessible parent.
+                parent = shlex.quote("/workspace/" + path.rsplit("/", 1)[0])
+                target = shlex.quote("/workspace/" + path)
+                result = await execute(f"test -d {parent} && test -r {parent} && test -x {parent} "
+                                       f"&& test ! -e {target} && test ! -L {target}", sid=sid)
+                assert result["exit_code"] == 0, result
 
             async def terminal(exec_id, deadline=15):
                 end = time.monotonic()+deadline
@@ -127,14 +157,20 @@ async def check(output, samples):
             passed("file CRUD, UTF-8, append, partial read and binary roundtrip")
 
             missing = await call("file_read", sandfs_id=primary, path=path, error=True)
-            assert missing  # Generic MCP errors may be text; typed errors are JSON.
-            await call("file_read", sandfs_id=primary, path="../etc/shadow", error=True)
+            assert missing == "read: file_read: open " + path, missing
+            await absent(path)
+            traversal = await call("file_read", sandfs_id=primary, path="..", error=True)
+            assert traversal == "read: file_read: path traversal blocked", traversal
             passed("missing file and traversal errors propagate through MCPTool")
-            await call("file_read", sandfs_id=secondary, path=renamed, error=True)
-            for name, args in [("file_read", {"path": renamed}),
+            await call("file_mkdir", sandfs_id=secondary, path=prefix)
+            missing = await call("file_read", sandfs_id=secondary, path=renamed, error=True)
+            assert missing == "read: file_read: open " + renamed, missing
+            await absent(renamed, sid=secondary)
+            await call("file_remove", sandfs_id=secondary, path=prefix, recursive=True)
+            for name, args in [("file_read", {"path": "agentscope-isolation-canary.txt"}),
                                ("execute", {"language": "shell", "code": "true"})]:
                 denial = await call(name, sandfs_id=foreign, error=True, **args)
-                assert denial
+                assert denial == "sandfs not found", denial
             passed("workspace and cross-agent isolation")
 
             bg = await execute("sleep 1; printf background-done", background=True, lease_duration=15)
@@ -150,6 +186,7 @@ async def check(output, samples):
             assert (await terminal(bg["exec_id"]))["status"] in {"killed", "expired", "not_found"}
             await asyncio.sleep(4)
             await call("file_read", sandfs_id=primary, path=killed_marker, error=True)
+            await absent(killed_marker)
             passed("background kill")
             marker = prefix+"/must-not-exist"
             bg = await execute(f"sleep 5; touch /workspace/{marker}", background=True, lease_duration=2)
@@ -157,6 +194,7 @@ async def check(output, samples):
             assert result["status"] in {"expired", "not_found", "killed"}, result
             await asyncio.sleep(4)
             await call("file_read", sandfs_id=primary, path=marker, error=True)
+            await absent(marker)
             passed("absolute lease expires despite polls and stops work")
 
             for mode in ("no_background_lease", "held_background_lease"):
@@ -167,10 +205,16 @@ async def check(output, samples):
                     # Five excluded warm-ups, followed by sequential measured samples.
                     for _ in range(5):
                         assert (await execute("true"))["exit_code"] == 0
+                    if hold:
+                        assert (await call("exec_status", sandfs_id=primary,
+                                           exec_id=hold["exec_id"]))["status"] == "running"
                     start_index = len(report["calls"])
                     for _ in range(samples):
                         assert (await execute("true"))["exit_code"] == 0
                     batch = report["calls"][start_index:]
+                    if hold:
+                        assert (await call("exec_status", sandfs_id=primary,
+                                           exec_id=hold["exec_id"]))["status"] == "running"
                     report["benchmarks"][mode] = {
                         "client": distribution([x["elapsed_ms"] for x in batch]),
                         **{field: distribution([x["result"][field]/1e6 for x in batch])
@@ -187,7 +231,10 @@ async def check(output, samples):
             result = await tools["file_remove"](sandfs_id=primary, path=prefix, recursive=True)
             assert result.state != "error"
             result = await tools["file_read"](sandfs_id=primary, path=renamed)
-            assert result.state == "error"
+            assert result.state == "error" and text_content(result) == "read: file_read: open " + renamed
+            listed = await tools["file_list_dir"](sandfs_id=primary, path=".")
+            assert listed.state != "error"
+            assert all(e["name"] != prefix for e in json.loads(text_content(listed))["entries"])
             passed("reconnect preserves files; recursive removal confirmed")
         report["passed"] = True
     finally:

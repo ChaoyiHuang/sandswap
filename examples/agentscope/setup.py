@@ -1,4 +1,19 @@
+# Copyright 2026 Chaoyi Huang. All rights reserved.
+#
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Provision fresh SandFS instances and seed the standalone AgentScope task."""
 import argparse
 import asyncio
@@ -32,8 +47,9 @@ async def setup(output, sandctl, template, url, ca):
         (output / "resources.json").write_text(json.dumps(resources, indent=2))
 
     templates = api("template", "list")
-    if not any(f"{t['name']}:{t['version']}" == template for t in templates or []):
-        raise ValueError(f"Template {template} is not registered")
+    if not any(f"{t['name']}:{t['version']}" == template and t.get("mode") == "flat"
+               for t in templates or []):
+        raise ValueError(f"Flat template {template} is not registered")
     owner = api("agent", "create", "--name", "agentscope")
     record("agent_ids", owner["agent_id"])
     other = api("agent", "create", "--name", "agentscope-isolation")
@@ -57,6 +73,17 @@ async def setup(output, sandctl, template, url, ca):
     with open(output / "env.sh", "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
         f.write("\n".join(f"export {k}={shlex.quote(v)}" for k, v in env.items()) + "\n")
     os.environ.update(env)
+    # Prove the foreign workspace has a readable file before testing rejection
+    # with the primary key. The foreign key is never persisted or given to the agent.
+    async with connect(key=other["api_key"]) as (tools, _):
+        canary = "agentscope-isolation-canary.txt"
+        content = "foreign-owner-only\n"
+        result = await tools["file_write"](sandfs_id=env["SANDSWAP_FOREIGN_ID"], path=canary, data=content)
+        if result.state == "error":
+            raise RuntimeError(text_content(result))
+        result = await tools["file_read"](sandfs_id=env["SANDSWAP_FOREIGN_ID"], path=canary)
+        if result.state == "error" or json.loads(text_content(result))["data"] != content:
+            raise RuntimeError("Foreign-owner canary verification failed")
     files = {str(p.relative_to(HERE / "fixtures"))[:-3]: p.read_text()
              for p in sorted((HERE / "fixtures").rglob("*.in"))}
     seed = """import json, pathlib, subprocess
@@ -95,7 +122,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--sandctl", type=Path, default=ROOT / "output/sandctl")
-    parser.add_argument("--template", default="ubuntu:24.04")
+    parser.add_argument("--template", required=True, help="registered template with Python 3 and Git")
     parser.add_argument("--mcp-url", default="https://localhost:3000/mcp")
     parser.add_argument("--ca", default="/etc/sandswap/certs/ca.crt")
     args = parser.parse_args()

@@ -28,16 +28,55 @@ automatically. Model, MCP and HTTP clients close on exit.
 
 Run these commands from the repository root. Prerequisites: Python 3.11+, a
 healthy standalone SandSwap deployment, `output/sandctl` with administrative
-access, and the registered `ubuntu:24.04` template containing Python and Git.
+access, and a registered flat template containing Python 3 and Git. Choose the
+template explicitly with `--template`; the example has no Ubuntu default.
 See the [bare-metal deployment script](../../deploy/baremetal/deploy-single-node.sh).
 The dependency pin uses AgentScope 2.x `Agent` / `MCPTool` APIs.
+
+### Prepare an Alpine coding template (Linux amd64)
+
+Alpine uses a BusyBox shell and supports the Python/Git coding task. On the
+provisioning host, build from the official minirootfs and import it using the
+repository's template tool. The pinned archive checksum is from the
+[Alpine publisher](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz.sha256).
+Package versions follow the Alpine 3.24 repositories; retain the installed
+package manifest with private test evidence if reproducing measurements.
+Use a new build directory and template version rather than overwriting one.
+The scan root below is the single-node deployer default; use your provisioning
+service's configured `flat_templates` directory if it differs.
+
+```sh
+ALPINE=3.24.4
+TEMPLATE=alpine-agent:$ALPINE
+(
+set -eu
+BASE_URL=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64
+BUILD_DIR=output/agentscope-alpine-$ALPINE
+mkdir "$BUILD_DIR"
+curl -fsSL "$BASE_URL/alpine-minirootfs-$ALPINE-x86_64.tar.gz" -o "$BUILD_DIR/rootfs.tar.gz"
+echo "cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012  $BUILD_DIR/rootfs.tar.gz" | sha256sum -c -
+mkdir "$BUILD_DIR/rootfs"
+sudo tar -xzf "$BUILD_DIR/rootfs.tar.gz" -C "$BUILD_DIR/rootfs"
+sudo cp /etc/resolv.conf "$BUILD_DIR/rootfs/etc/resolv.conf"
+sudo chroot "$BUILD_DIR/rootfs" /sbin/apk add --no-cache python3 git ca-certificates
+sudo truncate -s 0 "$BUILD_DIR/rootfs/etc/resolv.conf"
+sudo output/template-tool import "$BUILD_DIR/rootfs" --name alpine-agent --version "$ALPINE" \
+  --out /var/lib/sandswap/flat-templates
+output/sandctl api template list
+)
+```
+
+Wait until `alpine-agent:3.24.4` is listed. The importer supplies the SandSwap
+mount skeleton and permissions; see [template import](../../docs/building/templates.md).
+An existing coding template can also be supplied through `TEMPLATE`.
+The host-side AgentScope Python environment below is separate from guest Python.
 
 ### 1. Install dependencies
 
 ```sh
 python3 -m venv /tmp/agentscope-sandswap-venv
 PY=/tmp/agentscope-sandswap-venv/bin/python
-EXAMPLE=examples/agentscope-sandswap
+EXAMPLE=examples/agentscope
 "$PY" -m pip install -r "$EXAMPLE/requirements.txt"
 ```
 
@@ -45,7 +84,7 @@ EXAMPLE=examples/agentscope-sandswap
 
 ```sh
 ROUND_DIR=output/agentscope-round-1
-"$PY" "$EXAMPLE/setup.py" --output-dir "$ROUND_DIR/setup"
+"$PY" "$EXAMPLE/setup.py" --template "$TEMPLATE" --output-dir "$ROUND_DIR/setup"
 source "$ROUND_DIR/setup/env.sh"
 ```
 
@@ -56,10 +95,11 @@ commit and renders [TASK.md](TASK.md) with the new sandbox ID. It refuses to see
 a nonempty workspace and never selects an existing sandbox by name.
 
 The output directory is private (0700); `env.sh` holds the primary agent key
-(0600). The other agent's key is never passed to the MCP client. `resources.json`
+(0600). The other key is used only during setup to verify a foreign-owner canary; it is
+never saved or supplied to the coding agent. `resources.json`
 records created IDs as provisioning proceeds, including partial failures.
-Use a new `ROUND_DIR` for each run. Optional setup flags: `--sandctl`,
-`--template`, `--mcp-url`, `--ca` (see `setup.py --help`).
+Use a new `ROUND_DIR` for each run. `--template` is required. Optional setup flags:
+`--sandctl`, `--mcp-url`, `--ca` (see `setup.py --help`).
 
 ### 3. Check MCP behavior and the failing baseline
 
@@ -90,8 +130,9 @@ export MODEL_NAME=glm-5.3-flash
 The generated task requires MCP discovery, file inspection, observing failing
 tests, code repair, successful tests and a `fix calc` commit. `run.py` accepts
 only a completed agent loop with successful SandSwap-only tool calls.
-`verify.py` separately requires five passing tests, the same test-file SHA-256,
-independent function edge cases, exactly one new `fix calc` commit and a clean
+`verify.py` separately requires five passing tests with none skipped, the same test-file SHA-256,
+independent function edge cases, exactly one child commit of the baseline
+(`fix calc`, only `calc/core.py`, the required Git identity), and a clean
 worktree. The model's final prose is not acceptance evidence.
 
 ### 5. Keep evidence private and clean up
@@ -108,14 +149,21 @@ temporarily stopped for a dedicated test deployment.
 - Python 3.13 requires a CA with suitable key usage. Reissue an older test CA
   with the updated bare-metal generator; changing the script alone does not
   update deployed certificates. TLS verification remains enabled.
-- Missing/invalid keys must return HTTP 401; this change fixes a response that
-  left the MCP SDK waiting for a matching JSON-RPC request ID.
-- Both latency series use a warmed connection. They do not measure VM boot time.
+- Missing/invalid keys must return HTTP 401 to avoid leaving the MCP SDK waiting
+  for a matching JSON-RPC request ID. Deploy the separate gateway/CA compatibility
+  fix [PR #78](https://github.com/ChaoyiHuang/sandswap/pull/78) before running all
+  checks; those server changes are not part of this example.
+- Both latency series use an established HTTPS connection. A background lease
+  keeps the SandFS mounted; without it, reuse depends on the gateway sticky
+  window. A warm connection alone does not prove a warm SandFS. Neither series
+  measures VM boot time. Compare templates on the same host and runtime, and
+  check mount counters when distinguishing warm execution from remounts.
 - MCP SDK 2.3.0 rejects cross-origin redirects even with `follow_redirects=True`.
   This example validates one gateway, not multi-gateway routing, node failover
   or cluster load. No K8s integration is involved.
 
-See [test results and fixes](RESULTS.md) for the standalone validation run.
+Sanitized validation results belong in the PR discussion. Generated reports and
+raw events remain outside Git.
 
 ## References
 

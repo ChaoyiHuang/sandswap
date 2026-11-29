@@ -23,16 +23,50 @@ Agent 的系统提示词包含 `sandswap_guide`。MCP 的 `isError` 转换为 Ag
 ## 运行完整示例
 
 以下命令均在仓库根目录执行。前提条件：Python 3.11+、健康的独立 SandSwap 部署、
-具有管理权限的 `output/sandctl`，以及已注册且包含 Python 和 Git 的 `ubuntu:24.04`
-模板。部署方式见[裸机部署脚本](../../deploy/baremetal/deploy-single-node.sh)。
+具有管理权限的 `output/sandctl`，以及已注册且包含 Python 3 和 Git 的 flat 模板。
+通过必填的 `--template` 显式选择模板，本示例不默认使用 Ubuntu。部署方式见[裸机部署脚本](../../deploy/baremetal/deploy-single-node.sh)。
 依赖固定到使用 AgentScope 2.x `Agent` / `MCPTool` API 的已验证版本。
+
+### 准备 Alpine 编程模板（Linux amd64）
+
+Alpine 使用 BusyBox shell，可支持本例的 Python/Git 编程任务。在负责模板供应的
+主机上，使用官方 minirootfs 构建，再通过仓库的模板工具导入。固定的压缩包校验和
+来自 [Alpine 官方](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz.sha256)。
+软件包版本跟随 Alpine 3.24 仓库；复现测量时，应在私有测试证据中保留安装清单。
+使用新的构建目录和模板版本，不覆盖已有模板。下方扫描目录为单节点部署脚本的
+默认值；若使用其他部署方式，应改为供应服务配置的 `flat_templates` 目录。
+
+```sh
+ALPINE=3.24.4
+TEMPLATE=alpine-agent:$ALPINE
+(
+set -eu
+BASE_URL=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64
+BUILD_DIR=output/agentscope-alpine-$ALPINE
+mkdir "$BUILD_DIR"
+curl -fsSL "$BASE_URL/alpine-minirootfs-$ALPINE-x86_64.tar.gz" -o "$BUILD_DIR/rootfs.tar.gz"
+echo "cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012  $BUILD_DIR/rootfs.tar.gz" | sha256sum -c -
+mkdir "$BUILD_DIR/rootfs"
+sudo tar -xzf "$BUILD_DIR/rootfs.tar.gz" -C "$BUILD_DIR/rootfs"
+sudo cp /etc/resolv.conf "$BUILD_DIR/rootfs/etc/resolv.conf"
+sudo chroot "$BUILD_DIR/rootfs" /sbin/apk add --no-cache python3 git ca-certificates
+sudo truncate -s 0 "$BUILD_DIR/rootfs/etc/resolv.conf"
+sudo output/template-tool import "$BUILD_DIR/rootfs" --name alpine-agent --version "$ALPINE" \
+  --out /var/lib/sandswap/flat-templates
+output/sandctl api template list
+)
+```
+
+等待模板列表出现 `alpine-agent:3.24.4`。导入器会补齐 SandSwap 挂载所需目录并规范
+权限，详见[模板导入](../../docs/building/templates.md)。也可以将 `TEMPLATE` 设置为
+已有的编程模板。下文宿主机的 AgentScope Python 环境与沙箱内 Python 相互独立。
 
 ### 1. 安装依赖
 
 ```sh
 python3 -m venv /tmp/agentscope-sandswap-venv
 PY=/tmp/agentscope-sandswap-venv/bin/python
-EXAMPLE=examples/agentscope-sandswap
+EXAMPLE=examples/agentscope
 "$PY" -m pip install -r "$EXAMPLE/requirements.txt"
 ```
 
@@ -40,7 +74,7 @@ EXAMPLE=examples/agentscope-sandswap
 
 ```sh
 ROUND_DIR=output/agentscope-round-1
-"$PY" "$EXAMPLE/setup.py" --output-dir "$ROUND_DIR/setup"
+"$PY" "$EXAMPLE/setup.py" --template "$TEMPLATE" --output-dir "$ROUND_DIR/setup"
 source "$ROUND_DIR/setup/env.sh"
 ```
 
@@ -50,8 +84,8 @@ source "$ROUND_DIR/setup/env.sh"
 脚本拒绝向非空工作区写入，不会按名称选用已有沙箱。
 
 输出目录权限为 0700；`env.sh` 保存主 Agent 的 key，权限为 0600。另一个 Agent 的
-key 不会传给 MCP 客户端。`resources.json` 随资源创建进度记录 ID，失败时也保留已创建
-资源的信息。每轮使用新的 `ROUND_DIR`。可选参数包括 `--sandctl`、`--template`、
+key 仅在初始化时用于验证其独有的测试文件，不保存，也不传给编程 Agent。`resources.json` 随资源创建进度记录 ID，失败时也保留已创建
+资源的信息。每轮使用新的 `ROUND_DIR`。`--template` 为必填参数；可选参数包括 `--sandctl`、
 `--mcp-url`、`--ca`，详见 `setup.py --help`。
 
 ### 3. 检查 MCP 行为与初始失败状态
@@ -81,9 +115,10 @@ export MODEL_NAME=glm-5.3-flash
 
 生成的任务要求完成 MCP 工具发现、文件读取、运行失败测试、修复代码、通过测试和
 创建 `fix calc` 提交。`run.py` 要求 Agent 正常完成，且所有工具调用成功、仅使用
-SandSwap 工具。`verify.py` 再独立检查：5 个测试全通过、测试文件 SHA-256 未改变、
-额外函数边界检查通过、恰好新增一个 `fix calc` 提交、工作区干净。模型最终回复不能
-替代这些验收结果。
+SandSwap 工具。`verify.py` 再独立检查：5 个测试全通过且没有跳过测试、测试文件
+SHA-256 未改变、额外函数边界检查通过、恰好在基线提交后新增一个 `fix calc`
+提交（只修改 `calc/core.py`，并使用要求的 Git 身份），以及工作区干净。
+模型最终回复不能替代这些验收结果。
 
 ### 5. 保留私有证据并清理
 
@@ -98,13 +133,17 @@ SandSwap 工具。`verify.py` 再独立检查：5 个测试全通过、测试文
 
 - Python 3.13 要求 CA 具有合适的密钥用途扩展。旧测试 CA 需使用更新后的裸机证书
   生成脚本重新签发；仅修改脚本不会更新已部署证书。TLS 校验始终启用。
-- 缺失或无效 key 应返回 HTTP 401。本次修复了错误响应无法关联 JSON-RPC 请求 ID、
-  导致 MCP SDK 等待的问题。
-- 两组延迟采样均使用预热后的连接，不代表虚拟机冷启动时间。
+- 缺失或无效 key 应返回 HTTP 401，避免 MCP SDK 等待匹配的 JSON-RPC 请求 ID。
+  网关与 CA 的兼容性修复见独立 [PR #78](https://github.com/ChaoyiHuang/sandswap/pull/78)，
+  运行完整检查前需要部署该修复；它不属于本示例的代码改动。
+- 两组延迟采样均复用已建立的 HTTPS 连接。后台租约保持 SandFS 挂载；无后台租约
+  时能否复用取决于网关的 sticky 窗口。连接已预热不能证明 SandFS 仍处于挂载状态，
+  两组数据均不代表虚拟机启动时间。比较模板时使用相同主机和运行时，并通过挂载
+  计数区分热执行与重新挂载。
 - MCP SDK 2.3.0 即使配置 `follow_redirects=True` 也拒绝跨源重定向。本示例验证单个
   网关，不覆盖多网关路由、节点故障切换或集群负载，也不涉及 K8s 集成。
 
-独立流程的实测结果见[测试结果与问题分析](RESULTS.zh-CN.md)。
+脱敏后的验证结果放在 PR 讨论中；生成的报告与原始事件记录不提交到 Git。
 
 ## 参考资料
 

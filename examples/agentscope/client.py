@@ -1,4 +1,19 @@
+# Copyright 2026 Chaoyi Huang. All rights reserved.
+#
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """AgentScope's public MCPTool adapter with an owned, verified HTTP transport."""
 import os
 import ssl
@@ -12,13 +27,13 @@ from agentscope.tool import MCPTool, Toolkit
 
 
 @asynccontextmanager
-async def connect(*, key=None, ca=None):
+async def connect(*, key=None, ca=None, ssl_context=None):
     url = os.environ.get("SANDSWAP_MCP_URL", "https://localhost:3000/mcp")
     parsed = urlsplit(url)
     if parsed.scheme != "https" or parsed.username or parsed.password:
         raise ValueError("SANDSWAP_MCP_URL must be HTTPS without credentials")
     key = key if key is not None else os.environ["SANDSWAP_API_KEY"]
-    context = ssl.create_default_context()
+    context = ssl_context if ssl_context is not None else ssl.create_default_context()
     ca = ca if ca is not None else os.environ.get("SANDSWAP_CA")
     if ca:
         context.load_verify_locations(cafile=ca)
