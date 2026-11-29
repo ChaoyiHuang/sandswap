@@ -1,4 +1,4 @@
-# Copyright 2026 Chaoyi Huang. All rights reserved.
+# Copyright 2026 Gangyi Luo. All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -27,6 +27,29 @@ from client import connect, text_content
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+
+
+def build_seed_script():
+    files = {str(p.relative_to(HERE / "fixtures"))[:-3]: p.read_text()
+             for p in sorted((HERE / "fixtures").rglob("*.in"))}
+    seed = """import json, pathlib, subprocess
+root = pathlib.Path('/workspace')
+if any(root.iterdir()):
+    raise RuntimeError('Refusing to seed a nonempty workspace')
+files = json.loads(FILES_JSON)
+for name, contents in files.items():
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(contents)
+def git(*args):
+    subprocess.run(['git', *args], cwd=root, check=True)
+git('init', '-q', '-b', 'main')
+git('add', '-A')
+git('-c', 'user.name=agent', '-c', 'user.email=agent@sandswap',
+    'commit', '-qm', 'add failing calc suite')
+print('Standalone AgentScope fixture ready')
+""".replace("FILES_JSON", repr(json.dumps(files)))
+    return "python3 -B - <<'PY'\n" + seed + "PY"
 
 
 async def setup(output, sandctl, template, url, ca):
@@ -84,29 +107,10 @@ async def setup(output, sandctl, template, url, ca):
         result = await tools["file_read"](sandfs_id=env["SANDSWAP_FOREIGN_ID"], path=canary)
         if result.state == "error" or json.loads(text_content(result))["data"] != content:
             raise RuntimeError("Foreign-owner canary verification failed")
-    files = {str(p.relative_to(HERE / "fixtures"))[:-3]: p.read_text()
-             for p in sorted((HERE / "fixtures").rglob("*.in"))}
-    seed = """import json, pathlib, subprocess
-root = pathlib.Path('/workspace')
-if any(root.iterdir()):
-    raise RuntimeError('Refusing to seed a nonempty workspace')
-files = json.loads(FILES_JSON)
-for name, contents in files.items():
-    path = root / name
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(contents)
-def git(*args):
-    subprocess.run(['git', *args], cwd=root, check=True)
-git('init', '-q', '-b', 'main')
-git('add', '-A')
-git('-c', 'user.name=agent', '-c', 'user.email=agent@sandswap',
-    'commit', '-qm', 'add failing calc suite')
-print('Standalone AgentScope fixture ready')
-""".replace("FILES_JSON", repr(json.dumps(files)))
     async with connect() as (tools, _):
         result = await tools["execute"](
             sandfs_id=env["SANDSWAP_SANDFS_ID"], language="shell",
-            code="python3 -B - <<'PY'\n" + seed + "PY",
+            code=build_seed_script(),
         )
         if result.state == "error":
             raise RuntimeError(text_content(result))

@@ -24,7 +24,8 @@ Agent 的系统提示词包含 `sandswap_guide`。MCP 的 `isError` 转换为 Ag
 
 以下命令均在仓库根目录执行。前提条件：Python 3.11+、健康的独立 SandSwap 部署、
 具有管理权限的 `output/sandctl`，以及已注册且包含 Python 3 和 Git 的 flat 模板。
-通过必填的 `--template` 显式选择模板，本示例不默认使用 Ubuntu。部署方式见[裸机部署脚本](../../deploy/baremetal/deploy-single-node.sh)。
+通过必填的 `--template` 显式选择模板。部署方式见
+[裸机部署脚本](../../deploy/baremetal/deploy-single-node.sh)。
 依赖固定到使用 AgentScope 2.x `Agent` / `MCPTool` API 的已验证版本。
 
 ### 准备 Alpine 编程模板（Linux amd64）
@@ -84,9 +85,10 @@ source "$ROUND_DIR/setup/env.sh"
 脚本拒绝向非空工作区写入，不会按名称选用已有沙箱。
 
 输出目录权限为 0700；`env.sh` 保存主 Agent 的 key，权限为 0600。另一个 Agent 的
-key 仅在初始化时用于验证其独有的测试文件，不保存，也不传给编程 Agent。`resources.json` 随资源创建进度记录 ID，失败时也保留已创建
-资源的信息。每轮使用新的 `ROUND_DIR`。`--template` 为必填参数；可选参数包括 `--sandctl`、
-`--mcp-url`、`--ca`，详见 `setup.py --help`。
+key 仅在初始化时用于验证其独有的测试文件，不保存，也不传给编程 Agent。
+`resources.json` 随资源创建进度记录 ID，失败时也保留已创建资源的信息。
+每轮使用新的 `ROUND_DIR`。`--template` 为必填参数；可选参数包括
+`--sandctl`、`--mcp-url`、`--ca`，详见 `setup.py --help`。
 
 ### 3. 检查 MCP 行为与初始失败状态
 

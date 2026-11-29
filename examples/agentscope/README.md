@@ -29,7 +29,7 @@ automatically. Model, MCP and HTTP clients close on exit.
 Run these commands from the repository root. Prerequisites: Python 3.11+, a
 healthy standalone SandSwap deployment, `output/sandctl` with administrative
 access, and a registered flat template containing Python 3 and Git. Choose the
-template explicitly with `--template`; the example has no Ubuntu default.
+template explicitly with `--template`.
 See the [bare-metal deployment script](../../deploy/baremetal/deploy-single-node.sh).
 The dependency pin uses AgentScope 2.x `Agent` / `MCPTool` APIs.
 
