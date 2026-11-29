@@ -63,9 +63,9 @@ class TranscriptAnalysisTest(unittest.TestCase):
         text = output.getvalue()
         self.assertIn("turn: 6.00 s, 2 LLM calls, 2 tool calls", text)
         self.assertRegex(text, r"LLM \(all calls\)\s+4.00 s")
-        self.assertRegex(text, r"parallel calls counted once\)\s+2.00 s")
-        self.assertRegex(text, r"sum of individual durations\)\s+4.00 s")
-        self.assertRegex(text, r"union; may overlap model emission\)\s+3.00 s")
+        # two parallel 2 s tools: 2 s of wall time, not 4 s
+        self.assertRegex(text, r"tools \(exclusive wait\)\s+2.00 s")
+        self.assertRegex(text, r"Sandswap calls \(2\): 4.00 s")
 
     def test_tool_result_before_final_streamed_block(self):
         rows = [row("user", 0, "Complete TASK.md"),
@@ -84,9 +84,9 @@ class TranscriptAnalysisTest(unittest.TestCase):
         text = output.getvalue()
         self.assertIn("turn: 4.00 s, 2 LLM calls, 1 tool calls", text)
         self.assertRegex(text, r"LLM \(all calls\)\s+4.00 s")
-        self.assertRegex(text, r"parallel calls counted once\)\s+0.00 s")
-        self.assertRegex(text, r"sum of individual durations\)\s+1.00 s")
-        self.assertRegex(text, r"union; may overlap model emission\)\s+1.00 s")
+        # the tool ran while the model was still emitting: no exclusive tool wait
+        self.assertRegex(text, r"tools \(exclusive wait\)\s+0.00 s")
+        self.assertRegex(text, r"Sandswap calls \(1\): 1.00 s")
 
     def test_union_handles_nested_disjoint_and_empty_intervals(self):
         at = lambda second: analyzer.ts(row("user", second, ""))

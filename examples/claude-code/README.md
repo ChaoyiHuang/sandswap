@@ -341,58 +341,59 @@ a same-host server-latency benchmark.
 
 ### Bare metal
 
-On 2026-11-28, the interactive steps 7–8 ran on the SandSwap host using
-Claude Code 2.1.77 and GLM-5.3-flash, with source `22cbfdc`. The normal project
-settings allowed local `Read` of `TASK.md`; all sandbox work used MCP. Five
-MCP calls succeeded, the five original tests remained unchanged and passed,
-independent function checks passed, and `fix calc` was committed with a clean
-worktree.
+On 2026-11-29, the interactive steps 7–8 ran three times on the SandSwap host
+using Claude Code 2.1.77 and GLM-5.3-flash, with source `b9a66cf` and the
+reviewed printing-only analyzer patch. Tables 1–3 show the first run; all
+three results appear below. The normal project settings allowed local `Read`
+of `TASK.md`; all sandbox work used MCP. The first run made five successful
+MCP calls. In all three runs, the five original tests remained unchanged and
+passed, independent function checks passed, and `fix calc` was committed
+with a clean worktree.
 
 The host had two Xeon Gold 6248R CPUs (48 cores / 96 threads), Linux
 `6.8.0-149-generic`, and no host virtualization. The single-node deployment
 used a `medium:3` pool (4 vCPUs / 1 GiB per VM) and flat Ubuntu 24.04 SandFS.
 MCP connected to `https://localhost:3000/mcp` with CA/hostname verification;
-the model endpoint remained external. Connection reuse was not instrumented,
-and CPU affinity/cache state were not controlled.
+the model endpoint remained external. A passive loopback capture confirmed
+reuse of one TCP connection for the MCP calls within each run. CPU
+affinity/cache state were not controlled.
 
 **Table 1 — the loop, in time order.** The local prompt read, then the sandbox coding loop.
 
 ```text
-Table 1  the loop, in time order   (turn: 14.74 s, 7 LLM calls, 6 tool calls)
+Table 1  the loop, in time order   (turn: 28.13 s, 7 LLM calls, 6 tool calls)
 --------------------------------------------------------------------
 call  LLM call / tool                                            time
 --------------------------------------------------------------------
-   1  call  (no reasoning text)                                2.01 s
-            Read         TASK.md                                    37.0 ms
-   2  call  (no reasoning text)                                0.93 s
-            list_sandfs                                             33.0 ms
-   3  call  (no reasoning text)                                1.33 s
-            execute                                                 92.0 ms
+   1  call  (no reasoning text)                                5.64 s
+            Read         TASK.md                                    13.0 ms
+   2  call  (no reasoning text)                                2.10 s
+            list_sandfs                                             12.0 ms
+   3  call  (no reasoning text)                                2.70 s
+            execute                                                 90.0 ms
                            cd /workspace
                            git log --oneline
                            echo ---
                            ls -R calc tests
                            echo ---
                            python3 -m unittest discover -s tests -v 2>&1 | tail -15
-   4  call  (no reasoning text)                                1.08 s
-            file_read    core.py                                   187.0 ms
-   5  call  Bugs: add returns a-b instead of a+b. fib: loo     3.70 s
-            file_write   core.py                                    13.0 ms
-   6  call  (no reasoning text)                                1.44 s
-            execute                                                130.0 ms
+   4  call  (no reasoning text)                                2.24 s
+            file_read    core.py                                    52.0 ms
+   5  call  Bugs: add uses subtraction; fib loop should ru     5.50 s
+            file_write   core.py                                    57.0 ms
+   6  call  (no reasoning text)                                3.83 s
+            execute                                                113.0 ms
                            cd /workspace
                            python3 -m unittest discover -s tests
                            git add -A
                            git -c user.email=agent@sandswap -c user.name=agent commit
                            -qm "fix calc"
                            git log --oneline
-   7  call  Done — 3 execute calls total, as intended. Fai     3.76 s
+   7  call  Done. The task is complete in three execute ca     5.79 s
 --------------------------------------------------------------------
-      LLM (all calls)                                         14.25 s
-      tools (exclusive wait; parallel calls counted once)      0.49 s
-      tool intervals (union; may overlap model emission)       0.49 s
-      tools (sum of individual durations)                      0.49 s
-      turn total                                              14.74 s
+      LLM (all calls)                                         27.79 s
+      tools (exclusive wait)                                   0.34 s
+      turn total                                              28.13 s
 ```
 
 **Table 2 — where the LLM's time goes.** This provider did not report thinking
@@ -403,51 +404,102 @@ Table 2  where the LLM's time goes
 --------------------------------------------------------------------
 call   before first token  emitting blocks   of which thinking  what it decided
 --------------------------------------------------------------------
-   1               2.01 s           0.00 s              0.00 s  (no reasoning text)
-   2               0.93 s           0.00 s              0.00 s  (no reasoning text)
-   3               1.33 s           0.00 s              0.00 s  (no reasoning text)
-   4               1.08 s           0.00 s              0.00 s  (no reasoning text)
-   5               1.95 s           1.75 s              0.00 s  Bugs: add returns a-b instead of a
-   6               1.44 s           0.00 s              0.00 s  (no reasoning text)
-   7               3.76 s           0.00 s              0.00 s  Done — 3 execute calls total, as i
+   1               5.64 s           0.00 s              0.00 s  (no reasoning text)
+   2               2.10 s           0.00 s              0.00 s  (no reasoning text)
+   3               2.70 s           0.00 s              0.00 s  (no reasoning text)
+   4               2.24 s           0.00 s              0.00 s  (no reasoning text)
+   5               4.36 s           1.14 s              0.00 s  Bugs: add uses subtraction; fib lo
+   6               3.83 s           0.00 s              0.00 s  (no reasoning text)
+   7               5.79 s           0.00 s              0.00 s  Done. The task is complete in thre
 --------------------------------------------------------------------
-                  12.49 s           1.75 s              0.00 s
+                  26.65 s           1.14 s              0.00 s
 
-  before first token  (includes the initial prompt wait)             12.49 s   84.8%
-  emitting blocks     (thinking + text + tool_use reach the client)    1.75 s   11.9%
-  tools               (exclusive wait after model emission)           0.49 s    3.3%
-  sum                                                                      14.74 s  100.0%
+  before first token  (prompt → first block: queueing + thinking)     26.65 s   94.7%
+  emitting blocks     (thinking + text + tool_use reach the client)    1.14 s    4.1%
+  tools               (Table 3; after the model's last block)           0.34 s    1.2%
+  sum                                                                      28.13 s  100.0%
 ```
 
 **Table 3 — tool execution, by layer.** The guest shell floor was measured
-live as the median of 30 calls: **2.4 ms**.
+live as the median of 30 calls: **2.5 ms**.
 
 ```text
 Table 3  tool execution, by layer
 --------------------------------------------------------------------
 call  tool            client  residual   gateway  dispatch  exec floor   command
 --------------------------------------------------------------------
-   1  Read            37.0ms  (local tool, not Sandswap)
-   2  list_sandfs     33.0ms                               (no command)
-   3  execute         92.0ms     6.4ms     0.4ms     0.5ms       2.4ms    82.3ms
-   4  file_read      187.0ms                               (no command)
-   5  file_write      13.0ms                               (no command)
-   6  execute        130.0ms    18.2ms     0.4ms     0.5ms       2.4ms   108.4ms
+   1  Read            13.0ms  (local tool, not Sandswap)
+   2  list_sandfs     12.0ms                               (no command)
+   3  execute         90.0ms     5.7ms     0.4ms     0.4ms       2.5ms    81.1ms
+   4  file_read       52.0ms                               (no command)
+   5  file_write      57.0ms                               (no command)
+   6  execute        113.0ms     4.1ms     0.4ms     0.4ms       2.5ms   105.7ms
 --------------------------------------------------------------------
-  Sandswap calls (5): 0.46 s (sum of client intervals)
-  Measured executes (2): estimated server overhead 0.01 s (3.4 ms per execute), commands 0.19 s
-  This estimate excludes file/list server overhead (not separately reported) and client residual.
-  non-Sandswap tools (1): 0.04 s
-  residual = client interval minus gateway time: client scheduling/serialization + transport;
-  it is not a direct HTTP/TLS measurement (an SSH tunnel also contributes when used).
-  client interval = recorded tool_use to its tool_result; this may overlap model emission.
-  exec floor = median exec of `sh -c :` on this sandbox (2.4 ms): guest mount bookkeeping + fork/execve + shell start,
+  Sandswap calls (5): 0.32 s   of which Sandswap itself 0.01 s (3.2 ms per execute), the commands 0.19 s
+  (file/list calls report no server timing; their client time is not booked as Sandswap's)
+  non-Sandswap tools (1): 0.01 s
+  exec floor = median exec of `sh -c :` on this sandbox (2.5 ms): guest mount bookkeeping + fork/execve + shell start,
   charged to Sandswap; 'command' = exec − floor.
 ```
 
 The description columns quote the model: its final text says three executes,
 but the recorded tool events contain **two**. The tables use the recorded
 calls and timings, not the model's own count.
+
+The three consecutive runs reset the same seed and used the same prompt,
+model and settings. All passed; the slower third run is included. Values
+are rounded independently. Run 3 also read `tests/test_calc.py`, so its six
+MCP calls are not the same tool mix as the first two runs' five calls.
+
+| Run | Turn / LLM (s) | Exclusive tool wait (s) | MCP client intervals, summed (s) | `core.py` read (ms) |
+|-----|----------------|-------------------------|----------------------------------|--------------------|
+| 1 (Tables 1–3) | 28.13 / 27.79 | 0.34 | 0.32 | 52 |
+| 2 | 30.87 / 30.59 | 0.29 | 0.28 | 56 |
+| 3 | 33.42 / 32.54 | 0.89 | 1.42 | 543 |
+
+**Why a file read can look slow.** Aligning the transcript with passive
+loopback TCP timestamps gives the following breakdown for `core.py`.
+Request→response includes transport and server work; it is not an isolated
+file-I/O timer. Each request reused the established TLS connection.
+
+| Run | `tool_use`→request (ms) | Request→response (ms) | Response→`tool_result` (ms) |
+|-----|------------------------|-----------------------|----------------------------|
+| 1 | 48.8 | 2.3 | 0.9 |
+| 2 | 52.0 | 2.3 | 1.7 |
+| 3 | 538.6 | 2.4 | 1.9 |
+
+Most of these client intervals elapsed before the HTTP request was sent.
+In run 3, the next model tool block arrived 536 ms after the first read's
+`tool_use`, overlapping that wait. This locates the delay on the client
+side of dispatch, without identifying a particular Claude Code internal
+mechanism. The earlier 2026-11-28 sample's **187 ms** was a real transcript
+interval, but had no packet capture; its precise cause remains unknown.
+
+A separate standard-library HTTPS client repeatedly read the original
+317-byte `calc/core.py` through MCP and directly through `/agent/file`.
+The table reports median / nearest-rank P95 in ms; each response's bytes
+were checked, with zero errors. The burst cases alternated MCP and direct
+requests (five warmups per route excluded). New-TLS samples include a fresh
+TCP/TLS connection per read; reused samples keep one connection. Idle
+samples use `execute(:)` followed by 1.1 s idle before each read.
+
+| Condition | Samples per route | MCP median / P95 (ms) | Direct API median / P95 (ms) |
+|-----------|-------------------|-----------------------|------------------------------|
+| Reused TLS, consecutive reads | 100 | 0.55 / 0.58 | 0.52 / 0.56 |
+| New TLS connection per read | 100 | 2.85 / 2.91 | 2.81 / 2.87 |
+| Reused TLS, after execute + idle | 20 | 1.70 / 2.40 | 1.84 / 2.08 |
+
+These controlled reads did not reproduce a 187 ms server-path delay. They
+measure HTTP calls without the model or Claude Code scheduling, so they
+must not replace the interactive tool intervals. The earlier 0.49 s tool
+wait and this round's 0.29–0.89 s include command execution and client waits,
+not just Sandswap overhead. Run 3's first execute alone spent 603.6 ms before
+sending its request (92.6 ms request→response). Overlapping model/tool time
+is counted once in exclusive wait. The measured guest shell floor remained
+2.5 ms (30 probes per run); estimated server overhead was 3.2–3.4 ms per
+execute, excluding commands, file/list calls and client residual. These
+measurements explain why faster guest execution need not translate into a
+proportional reduction in the complete agent loop.
 
 ### Nested virtualization
 
@@ -545,6 +597,13 @@ time in its server-overhead estimate. The former `http/tls` column is labeled
 use the corrected analyzer. Compare the per-execute layers with those
 accounting differences in mind; the task totals are not a controlled measure
 of virtualization overhead.
+
+The reviewer [recomputed the nested transcript with the corrected analyzer](https://github.com/ChaoyiHuang/sandswap/pull/71#issuecomment-7237806698):
+**75.29 s** total = **74.65 s** LLM + **0.64 s** exclusive tools
+(61.96 s waiting + 12.69 s emission). These supplied aggregates replace
+0.69 s as the exclusive-wait comparison. The original per-call tables above
+remain unchanged pending that transcript or its complete regenerated tables;
+the aggregates alone cannot verify every row.
 
 ## Step 10 — Clean up
 

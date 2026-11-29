@@ -364,14 +364,11 @@ def main():
                               "arg": plain(tool["arg"]), "ms": tool["ms"] or 0.0,
                               "gw": tool.get("gw") or {}, "err": tool["err"]})
         prev_end = max(t["t_end"], t.get("t_last_result", t["t_end"]))
-    tool_total = sum(r["ms"] for r in tool_rows)
     # Tools can run while later blocks of the same model response arrive.
-    # Count only the post-emission wait in the additive task decomposition;
-    # also report the union of full tool intervals, which may overlap the model.
+    # Count only the post-emission wait in the additive task decomposition,
+    # so that LLM + tools = turn total exactly.
     tool_wall = sum(max(0.0, (t.get("t_last_result", t["t_end"]) - t["t_end"]).total_seconds())
                     for t in turns)
-    tool_union = interval_union_seconds((p["t_use"], p["t_result"])
-                                       for t in turns for p in t["tools"] if "t_result" in p)
     n_tools = len(tool_rows)
     n_sw = sum(1 for r in tool_rows if r["sandswap"])
     floor = EXEC_FLOOR_MS or 0.0
@@ -436,9 +433,7 @@ def main():
                 print(f"{'':>4}  {'':<5} {name} {arg[:38]:<38} {timecol}")
     rule()
     print(f"{'':>4}  {'LLM (all calls)':<52} {wait_total + emit_total:>8.2f} s")
-    print(f"{'':>4}  {'tools (exclusive wait; parallel calls counted once)':<52} {tool_wall:>8.2f} s")
-    print(f"{'':>4}  {'tool intervals (union; may overlap model emission)':<52} {tool_union:>8.2f} s")
-    print(f"{'':>4}  {'tools (sum of individual durations)':<52} {tool_total/1000:>8.2f} s")
+    print(f"{'':>4}  {'tools (exclusive wait)':<52} {tool_wall:>8.2f} s")
     print(f"{'':>4}  {'turn total':<52} {span:>8.2f} s")
 
     # ── Table 2: the LLM's time ───────────────────────────────────────────
@@ -451,9 +446,9 @@ def main():
     rule()
     print(f"{'':>4}  {wait_total:>17.2f} s {emit_total:>14.2f} s {think_total/1000:>17.2f} s")
     print()
-    print(f"  before first token  (includes the initial prompt wait)           {wait_total:>7.2f} s  {wait_total/span*100:5.1f}%")
+    print(f"  before first token  (prompt → first block: queueing + thinking)   {wait_total:>7.2f} s  {wait_total/span*100:5.1f}%")
     print(f"  emitting blocks     (thinking + text + tool_use reach the client) {emit_total:>7.2f} s  {emit_total/span*100:5.1f}%")
-    print(f"  tools               (exclusive wait after model emission)        {tool_wall:>7.2f} s  {tool_wall/span*100:5.1f}%")
+    print(f"  tools               (Table 3; after the model's last block)        {tool_wall:>7.2f} s  {tool_wall/span*100:5.1f}%")
     print(f"  {'sum':<70} {span:>7.2f} s  100.0%")
 
     # ── Table 3: tool execution ───────────────────────────────────────────
@@ -472,16 +467,14 @@ def main():
         else:
             print(f"{r['call']:>4}  {r['name']:<12} {r['ms']:>7.1f}ms  (local tool, not Sandswap)")
     rule()
-    print(f"  Sandswap calls ({n_sw}): {sw_calls_total/1000:.2f} s (sum of client intervals)" if n_sw else "")
-    if measured_execs:
-        print(f"  Measured executes ({measured_execs}): estimated server overhead {swap_own_total/1000:.2f} s "
-              f"({swap_own_total/measured_execs:.1f} ms per execute), commands {command_total/1000:.2f} s")
-        print("  This estimate excludes file/list server overhead (not separately reported) and client residual.")
+    if n_sw:
+        own = (f"   of which Sandswap itself {swap_own_total/1000:.2f} s ({swap_own_total/measured_execs:.1f} ms per execute), "
+               f"the commands {command_total/1000:.2f} s" if measured_execs else "")
+        print(f"  Sandswap calls ({n_sw}): {sw_calls_total/1000:.2f} s{own}")
+        if measured_execs:
+            print("  (file/list calls report no server timing; their client time is not booked as Sandswap's)")
     if n_tools - n_sw:
         print(f"  non-Sandswap tools ({n_tools - n_sw}): {non_sw_total/1000:.2f} s")
-    print("  residual = client interval minus gateway time: client scheduling/serialization + transport;")
-    print("  it is not a direct HTTP/TLS measurement (an SSH tunnel also contributes when used).")
-    print("  client interval = recorded tool_use to its tool_result; this may overlap model emission.")
     if floor:
         print(f"  exec floor = median exec of `sh -c :` on this sandbox ({floor:.1f} ms): guest mount bookkeeping + fork/execve + shell start,")
         print(f"  charged to Sandswap; 'command' = exec − floor.")
