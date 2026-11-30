@@ -113,7 +113,7 @@ derived server-side from the SandFS record — agents cannot request it:
 | | Flat | Overlay |
 |---|---|---|
 | Exec profile | **Install** — 10 ambient capabilities (Docker's default set minus `CAP_NET_RAW`/`CAP_SETFCAP`/`CAP_SYS_CHROOT`/`CAP_SETPCAP`/`CAP_MKNOD`) | **Strict** — zero capabilities |
-| `apt` / `yum` / `dnf` | work | fail (by design) |
+| `apk` / `apt` / `dpkg` / `yum` / `dnf` | work | fail (by design) |
 | seccomp / `NO_NEW_PRIVS` | same 82-syscall deny list, enforced in both | same |
 
 The intended workflow follows directly: **build in flat** (install OS
