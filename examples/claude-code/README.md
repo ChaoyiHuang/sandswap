@@ -314,9 +314,9 @@ execution by layer. It includes the initial prompt wait, groups streamed
 blocks by provider message ID, and counts parallel tool waits once. Each
 client interval starts at its own recorded `tool_use` and ends at its result.
 Tools can run while later model blocks arrive, so the additive task breakdown
-counts only tool wait **after model emission**. The analyzer also shows the
-union of complete tool intervals (which may overlap model time) and the sum
-of individual durations (which can double-count parallel calls).
+counts only tool wait **after model emission**. Table 3 separately sums
+individual client intervals, which can overlap model time and double-count
+parallel calls.
 
 For `execute`, the gateway reports gateway, sandlot and guest durations. The
 analyzer measures 30 `sh -c :` calls on the same sandbox to estimate the guest
@@ -469,11 +469,18 @@ file-I/O timer. Each request reused the established TLS connection.
 | 3 | 538.6 | 2.4 | 1.9 |
 
 Most of these client intervals elapsed before the HTTP request was sent.
-In run 3, the next model tool block arrived 536 ms after the first read's
-`tool_use`, overlapping that wait. This locates the delay on the client
-side of dispatch, without identifying a particular Claude Code internal
-mechanism. The earlier 2026-11-28 sample's **187 ms** was a real transcript
-interval, but had no packet capture; its precise cause remains unknown.
+The **536 ms** is the difference between two `tool_use` row timestamps in
+Claude Code's transcript (the `core.py` and `test_calc.py` reads). It is a
+client-side model-streaming interval, not a gateway timer or HTTP round trip;
+it does not prove that Claude Code waited for an incomplete tool block. The
+**543 ms** is the first read's full client interval: 538.6 ms before sending,
+2.4 ms request→response, and 1.9 ms until the recorded result. The reused
+connection had no new TLS handshake for this request. File reads expose no
+separate gateway duration, so 2.4 ms is a captured request→response interval,
+not an exact measurement of gateway processing. These observations do not
+show a hundreds-of-milliseconds file-read delay inside Sandswap. The earlier
+2026-11-28 sample's **187 ms** was a real transcript interval, but had no
+packet capture; its precise cause remains unknown.
 
 A separate standard-library HTTPS client repeatedly read the original
 317-byte `calc/core.py` through MCP and directly through `/agent/file`.
@@ -494,8 +501,13 @@ measure HTTP calls without the model or Claude Code scheduling, so they
 must not replace the interactive tool intervals. The earlier 0.49 s tool
 wait and this round's 0.29–0.89 s include command execution and client waits,
 not just Sandswap overhead. Run 3's first execute alone spent 603.6 ms before
-sending its request (92.6 ms request→response). Overlapping model/tool time
-is counted once in exclusive wait. The measured guest shell floor remained
+sending its request (92.6 ms request→response). Its server-reported
+`gateway_duration_ns` was **92.244198 ms**, including guest command work,
+measured from entry to `ExecuteDirect` through construction of its result;
+it excludes the outer HTTP/MCP handling and response encoding. Table 3's
+`gateway` column is only gateway duration minus sandlot duration, not this
+whole server-side interval. Overlapping model/tool time is counted once in
+exclusive wait. The measured guest shell floor remained
 2.5 ms (30 probes per run); estimated server overhead was 3.2–3.4 ms per
 execute, excluding commands, file/list calls and client residual. These
 measurements explain why faster guest execution need not translate into a
@@ -503,8 +515,13 @@ proportional reduction in the complete agent loop.
 
 ### Nested virtualization
 
-The upstream interactive Ubuntu-template run is retained below, including
-its local `Read` of `TASK.md` and six MCP calls.
+The reviewer supplied the [complete regenerated output](https://github.com/ChaoyiHuang/sandswap/pull/71#issuecomment-7275454239)
+for the upstream interactive Ubuntu-template run recorded on 2026-11-24:
+Claude Code **2.1.318**, model **GLM-5.4**, local `Read` of `TASK.md` and six
+MCP calls. Both environment sections use the analyzer at `e5bc0ef`. For this
+nested output, the reviewer injected the original run's recorded 30-call
+median exec floor, **8.7 ms**; it was not remeasured because that sandbox no
+longer exists.
 
 **Table 1 — the loop, in time order.** Each model response followed by its tools.
 
@@ -512,11 +529,11 @@ its local `Read` of `TASK.md` and six MCP calls.
 prompt : Complete the task in TASK.md using only the sandswap tools
 exec floor on this sandbox (sh -c :, median of 30): 8.7 ms
 
-Table 1  the loop, in time order   (turn: 64.92 s, 6 LLM calls, 7 tool calls)
+Table 1  the loop, in time order   (turn: 75.29 s, 6 LLM calls, 7 tool calls)
 --------------------------------------------------------------------
 call  LLM call / tool                                            time
 --------------------------------------------------------------------
-   1  think The user wants me to complete the task in TASK     0.33 s
+   1  think The user wants me to complete the task in TASK    10.70 s
             Read         TASK.md                                    35.0 ms
             list_sandfs                                             15.0 ms
    2  think The sandbox is claude-code with id sandfs-…     5.46 s
@@ -542,9 +559,9 @@ call  LLM call / tool                                            time
                            git log --oneline
    6  think All 5 tests pass and the commit is in place. L    15.97 s
 --------------------------------------------------------------------
-      LLM (all calls)                                         64.28 s
-      tools (all calls)                                        0.69 s
-      turn total                                              64.92 s
+      LLM (all calls)                                         74.65 s
+      tools (exclusive wait)                                   0.64 s
+      turn total                                              75.29 s
 ```
 
 **Table 2 — where the LLM's time goes.** Waiting, emission and recorded thinking.
@@ -554,19 +571,19 @@ Table 2  where the LLM's time goes
 --------------------------------------------------------------------
 call   before first token  emitting blocks   of which thinking  what it decided
 --------------------------------------------------------------------
-   1            (first)           0.33 s              5.23 s  The user wants me to complete the
+   1              10.37 s           0.33 s              5.23 s  The user wants me to complete the
    2               4.43 s           1.03 s              0.64 s  The sandbox is claude-code with id
    3               7.03 s           1.21 s              1.91 s  3 failures out of 5 tests. The tai
    4              23.93 s           3.43 s             19.72 s  Now let me find the bugs: Bug 1: a
    5               6.23 s           0.70 s              0.00 s  Now re-running the suite and commi
    6               9.97 s           6.00 s              6.04 s  All 5 tests pass and the commit is
 --------------------------------------------------------------------
-                  51.59 s          12.69 s             33.53 s
+                  61.96 s          12.69 s             33.53 s
 
-  before first token  (prompt → first block: queueing + thinking)     51.59 s   79.5%
-  emitting blocks     (thinking + text + tool_use reach the client)   12.69 s   19.6%
-  tools               (Table 3)                                        0.69 s    1.1%
-  sum                                                                      64.92 s  100.0%
+  before first token  (prompt → first block: queueing + thinking)     61.96 s   82.3%
+  emitting blocks     (thinking + text + tool_use reach the client)   12.69 s   16.9%
+  tools               (Table 3; after the model's last block)           0.64 s    0.8%
+  sum                                                                      75.29 s  100.0%
 ```
 
 **Table 3 — tool execution, by layer.** Client intervals and gateway-reported layers.
@@ -584,26 +601,17 @@ call  tool            client  residual   gateway  dispatch  exec floor   command
    4  file_write      30.0ms                               (no command)
    5  execute        321.0ms     9.4ms     0.6ms     1.1ms       8.7ms   301.2ms
 --------------------------------------------------------------------
-  Sandswap calls (6): 0.66 s   of which Sandswap itself 0.11 s (18.0 ms per call), the commands 0.53 s
+  Sandswap calls (6): 0.66 s   of which Sandswap itself 0.02 s (10.4 ms per execute), the commands 0.53 s
+  (file/list calls report no server timing; their client time is not booked as Sandswap's)
   non-Sandswap tools (1): 0.04 s
   exec floor = median exec of `sh -c :` on this sandbox (8.7 ms): guest mount bookkeeping + fork/execve + shell start,
   charged to Sandswap; 'command' = exec − floor.
 ```
 
-These are the original nested-run values. Its older analyzer omitted the
-initial prompt wait, summed overlapping tools, and included file/list client
-time in its server-overhead estimate. The former `http/tls` column is labeled
-`residual` here; it was not a measured TLS handshake. The bare-metal tables
-use the corrected analyzer. Compare the per-execute layers with those
-accounting differences in mind; the task totals are not a controlled measure
-of virtualization overhead.
-
-The reviewer [recomputed the nested transcript with the corrected analyzer](https://github.com/ChaoyiHuang/sandswap/pull/71#issuecomment-7237806698):
-**75.29 s** total = **74.65 s** LLM + **0.64 s** exclusive tools
-(61.96 s waiting + 12.69 s emission). These supplied aggregates replace
-0.69 s as the exclusive-wait comparison. The original per-call tables above
-remain unchanged pending that transcript or its complete regenerated tables;
-the aggregates alone cannot verify every row.
+Both table sets now use the corrected accounting. The nested server-overhead
+estimate covers measured executes only; file/list client intervals are not
+booked as server time. The hosts, Claude Code versions and models differ, so
+task totals do not isolate the effect of virtualization.
 
 ## Step 10 — Clean up
 
