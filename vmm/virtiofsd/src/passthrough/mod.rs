@@ -124,6 +124,35 @@ fn present_guest_ownership(st: &mut libc::stat64) {
     st.st_gid = 0;
 }
 
+/// Whether an `fchownat` failure is the presentation split rather than a
+/// real denial: the request targets exactly the ownership the guest is shown
+/// (0:0, with the `u32::MAX` = "field not requested" sentinel) and the
+/// failure is `EPERM`. Translating that one case to success lets installers
+/// that unconditionally restore archive ownership run in a flat sandbox;
+/// every other errno is propagated unchanged — notably `EROFS` from a
+/// read-only location (the overlay-mode rootfs is a host-side read-only
+/// overlay), so read-only semantics stay intact, and a real change to
+/// another uid/gid keeps failing.
+#[inline]
+fn presented_ownership_noop(uid: u32, gid: u32, err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EPERM)
+        && (uid == u32::MAX || uid == 0)
+        && (gid == u32::MAX || gid == 0)
+}
+
+/// Whether a failed `fchmod` is ADVISORY rather than a denial: the daemon is
+/// not the file's owner (files inherited from a template are owned by the
+/// seeding service identity, so `fchmod` answers EPERM) and the platform
+/// still wants flat-mode package managers to proceed — dpkg restores the
+/// archive's recorded mode (0755) on such a file before running a maintainer
+/// script. The HOST mode stays authoritative and unchanged; setattr replies
+/// with the re-statted attributes, so the guest immediately observes the real
+/// mode. Only EPERM is advisory: EROFS from the overlay-mode read-only
+/// rootfs, and every other errno, propagates unchanged.
+fn mode_change_is_advisory(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EPERM)
+}
+
 /// Whether an inode is a symlink. Symlink inodes are never safe to feed to
 /// the path-form (`/proc/self/fd/<n>`) metadata calls: those resolve the
 /// magic link, then the symlink's own target, and the underlying syscalls
@@ -2115,7 +2144,23 @@ impl FileSystem for PassthroughFs {
         // O_NOFOLLOW semantics, so a tenant-planted symlink would turn a
         // metadata write on the link into one on its host target. The same
         // refusal is applied to the four xattr operations below.
-        if is_symlink_inode(inode_data.mode) {
+        //
+        // ONE exception: ownership and timestamps. dpkg restores both on the
+        // symlinks it unpacks (lchown + utimensat on `*.dpkg-new` links).
+        // Both are served through the O_PATH FD held for the link —
+        // fchownat(fd, "", ..., AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW) and
+        // utimensat(fd, "", ..., AT_EMPTY_PATH) — which act on the LINK and
+        // can never reach its target, unlike the path forms above. A request
+        // that sets ONLY those bits proceeds; every other bit on a symlink
+        // (mode, size, ctime, KILL_SUIDGID) keeps the refusal.
+        let symlink_friendly = SetattrValid::UID
+            | SetattrValid::GID
+            | SetattrValid::ATIME
+            | SetattrValid::MTIME
+            | SetattrValid::ATIME_NOW
+            | SetattrValid::MTIME_NOW;
+        let symlink_ok = valid.bits() & !symlink_friendly.bits() == 0;
+        if is_symlink_inode(inode_data.mode) && !symlink_ok {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
 
@@ -2157,7 +2202,10 @@ impl FileSystem for PassthroughFs {
                 }
             };
             if res < 0 {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                if !mode_change_is_advisory(&err) {
+                    return Err(err);
+                }
             }
         }
 
@@ -2175,7 +2223,14 @@ impl FileSystem for PassthroughFs {
                 u32::MAX
             };
 
-            self.clear_file_capabilities(inode_file.as_raw_fd(), true)?;
+            // A symlink cannot carry file capabilities, and the /proc/self/fd
+            // form this cleanup uses is exactly the one that must not run on
+            // a link (it would follow to the target). Ownership on a symlink
+            // therefore skips the cleanup; the refusal above keeps every
+            // other symlink metadata write closed.
+            if !is_symlink_inode(inode_data.mode) {
+                self.clear_file_capabilities(inode_file.as_raw_fd(), true)?;
+            }
 
             // Safe because this is a constant value and a valid C string.
             let empty = unsafe { CStr::from_bytes_with_nul_unchecked(EMPTY_CSTR) };
@@ -2191,7 +2246,27 @@ impl FileSystem for PassthroughFs {
                 )
             };
             if res < 0 {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                // Ownership is PRESENTED to the guest as 0:0 (see
+                // present_guest_ownership) while the host-side owner is this
+                // daemon's service identity — which cannot, and must not,
+                // become guest root. A chown to the presented values is
+                // therefore a logical no-op, and the EPERM it hits here is
+                // the presentation split, not a real denial: translate it to
+                // success so installers that unconditionally restore archive
+                // ownership (dpkg-deb's `tar --same-owner`, apk's
+                // preserve-owner) work in a flat sandbox.
+                //
+                // Errnos other than EPERM are NOT translated: a read-only
+                // location (the overlay-mode rootfs is a host-side read-only
+                // overlay, so fchownat answers EROFS) keeps its read-only
+                // semantics, and a real ownership change to another uid/gid
+                // keeps failing. No host state changes on the translated
+                // path, no capability is gained, and the allow-list, path
+                // resolution and symlink refusal above are untouched.
+                if !presented_ownership_noop(uid, gid, &err) {
+                    return Err(err);
+                }
             }
         }
 
@@ -2247,12 +2322,30 @@ impl FileSystem for PassthroughFs {
                 tvs[1].tv_nsec = attr.st_mtime_nsec;
             }
 
+            // Symlinks get the FD form: the /proc/self/fd path form above
+            // resolves the magic link and then FOLLOWS the symlink to its
+            // target. AT_EMPTY_PATH acts on the fd's referent — for an
+            // O_PATH link fd, the link itself (host kernel ≥ 5.10; the
+            // platform's minimum). Every other inode keeps the previous
+            // handle/proc-path forms.
             // Safe because this doesn't modify any memory and we check the return value.
-            let res = match data {
-                Data::Handle(_, fd) => unsafe { libc::futimens(fd, tvs.as_ptr()) },
-                Data::ProcPath(ref p) => unsafe {
-                    libc::utimensat(self.proc_self_fd.as_raw_fd(), p.as_ptr(), tvs.as_ptr(), 0)
-                },
+            let res = if is_symlink_inode(inode_data.mode) {
+                let empty = unsafe { CStr::from_bytes_with_nul_unchecked(EMPTY_CSTR) };
+                unsafe {
+                    libc::utimensat(
+                        inode_file.as_raw_fd(),
+                        empty.as_ptr(),
+                        tvs.as_ptr(),
+                        libc::AT_EMPTY_PATH,
+                    )
+                }
+            } else {
+                match data {
+                    Data::Handle(_, fd) => unsafe { libc::futimens(fd, tvs.as_ptr()) },
+                    Data::ProcPath(ref p) => unsafe {
+                        libc::utimensat(self.proc_self_fd.as_raw_fd(), p.as_ptr(), tvs.as_ptr(), 0)
+                    },
+                }
             };
             if res < 0 {
                 return Err(io::Error::last_os_error());
@@ -3037,6 +3130,143 @@ mod handle_cap_tests {
             )
             .expect_err("symlink setattr accepted");
         assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP));
+    }
+
+    /// dpkg restores the ownership of the symlinks it unpacks (lchown). That
+    /// must be served through the link's own O_PATH FD and never reach the
+    /// target — the property the broad symlink refusal exists to protect.
+    #[test]
+    fn setattr_ownership_on_a_symlink_never_reaches_the_target() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::FromRawFd;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sandswap_setattr_symlink_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let target = dir.join("t");
+        std::fs::write(&target, b"x").expect("write target");
+        let link = dir.join("l");
+        std::os::unix::fs::symlink("t", &link).expect("symlink");
+        let target_before = std::fs::metadata(&target).expect("stat target");
+
+        let fs = PassthroughFs::new(Config {
+            root_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("PassthroughFs::new");
+        // O_PATH | O_NOFOLLOW: the FD refers to the LINK itself, as every
+        // inode FD in this daemon does.
+        let c = std::ffi::CString::new(link.to_str().unwrap()).unwrap();
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        assert!(fd >= 0, "O_PATH open of the symlink failed");
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut data = test_inode_data(44, 4444);
+        data.mode = libc::S_IFLNK | 0o777;
+        data.file_or_handle = FileOrHandle::File(file);
+        fs.inodes.new_inode(data).expect("insert symlink inode");
+
+        let mut st: libc::stat64 = unsafe { std::mem::zeroed() };
+        st.st_uid = 0;
+        st.st_gid = 0;
+        fs.setattr(
+            Context {
+                uid: 0,
+                gid: 0,
+                pid: 1,
+            },
+            44,
+            st,
+            None,
+            SetattrValid::UID | SetattrValid::GID,
+        )
+        .expect("ownership setattr on a symlink must be served, not refused");
+
+        // dpkg also restores timestamps on the links it unpacks.
+        let mut stt: libc::stat64 = unsafe { std::mem::zeroed() };
+        stt.st_atime = 1_000_000_000;
+        stt.st_atime_nsec = 0;
+        stt.st_mtime = 1_000_000_000;
+        stt.st_mtime_nsec = 0;
+        fs.setattr(
+            Context {
+                uid: 0,
+                gid: 0,
+                pid: 1,
+            },
+            44,
+            stt,
+            None,
+            SetattrValid::ATIME | SetattrValid::MTIME,
+        )
+        .expect("timestamp setattr on a symlink must be served, not refused");
+
+        let target_after = std::fs::metadata(&target).expect("stat target after");
+        assert_eq!(
+            (
+                target_after.uid(),
+                target_after.gid(),
+                target_after.mtime(),
+                target_after.atime(),
+            ),
+            (
+                target_before.uid(),
+                target_before.gid(),
+                target_before.mtime(),
+                target_before.atime(),
+            ),
+            "the symlink's target must never be touched by the link's setattr"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mode change on a template-inherited file (the daemon is not its
+    /// owner) is advisory: dpkg restores the archive's 0755 before running a
+    /// maintainer script. Only EPERM is advisory; EROFS (the overlay-mode
+    /// read-only rootfs) and any other errno must propagate.
+    #[test]
+    fn mode_change_is_advisory_only_on_eperm() {
+        let eperm = std::io::Error::from_raw_os_error(libc::EPERM);
+        assert!(mode_change_is_advisory(&eperm));
+        let erofs = std::io::Error::from_raw_os_error(libc::EROFS);
+        assert!(!mode_change_is_advisory(&erofs), "read-only must stay read-only");
+        let eacces = std::io::Error::from_raw_os_error(libc::EACCES);
+        assert!(!mode_change_is_advisory(&eacces));
+        let ebadf = std::io::Error::from_raw_os_error(libc::EBADF);
+        assert!(!mode_change_is_advisory(&ebadf));
+    }
+
+    /// A chown to the ownership the guest is SHOWN (0:0, see
+    /// present_guest_ownership) that fails with EPERM is the presentation
+    /// split, not a denial: translate it to success so package managers that
+    /// unconditionally restore archive ownership (dpkg-deb's tar
+    /// --same-owner, apk) work in a flat sandbox. Everything else — a real
+    /// change to another uid/gid, and ANY other errno (EROFS from the
+    /// overlay-mode read-only rootfs above all) — must propagate.
+    #[test]
+    fn presented_ownership_eperm_is_a_noop_only_for_zero() {
+        let eperm = std::io::Error::from_raw_os_error(libc::EPERM);
+        assert!(presented_ownership_noop(0, 0, &eperm));
+        assert!(presented_ownership_noop(u32::MAX, u32::MAX, &eperm));
+        assert!(presented_ownership_noop(0, u32::MAX, &eperm));
+        assert!(presented_ownership_noop(u32::MAX, 0, &eperm));
+
+        assert!(
+            !presented_ownership_noop(1, 1, &eperm),
+            "a real ownership change must keep failing"
+        );
+        assert!(!presented_ownership_noop(0, 33, &eperm));
+        assert!(!presented_ownership_noop(12345, 0, &eperm));
+
+        let erofs = std::io::Error::from_raw_os_error(libc::EROFS);
+        assert!(
+            !presented_ownership_noop(0, 0, &erofs),
+            "the overlay-mode read-only rootfs must keep answering EROFS"
+        );
+        let eacces = std::io::Error::from_raw_os_error(libc::EACCES);
+        assert!(!presented_ownership_noop(0, 0, &eacces));
     }
 
     /// Both revocation paths must clear the nodeid→path migration filter:
