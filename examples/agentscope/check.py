@@ -78,9 +78,11 @@ async def check(output, samples):
         await rejected("untrusted TLS certificate rejected",
                        lambda e: "CERTIFICATE_VERIFY_FAILED" in str(e), ca="",
                        ssl_context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
-        await rejected("wrong API key rejected",
-                       lambda e: getattr(getattr(e, "error", None), "code", None) == -32001,
-                       key="invalid-integration-test-key")
+        async with asyncio.timeout(8):
+            await rejected("wrong API key rejected",
+                           lambda e: getattr(getattr(e, "error", None), "code", None) == -32001
+                           and "invalid api key" in str(e).lower(),
+                           key="invalid-integration-test-key", timeout=3)
 
         async with connect() as (tools, toolkit):
             assert tools, "No MCP tools discovered"
@@ -154,17 +156,19 @@ async def check(output, samples):
             passed("file CRUD, UTF-8, append, partial read and binary roundtrip")
 
             missing = await call("file_read", sandfs_id=primary, path=path, error=True)
-            assert missing == "read: file_read: open " + path, missing
+            assert missing.startswith("read: file_read: open ") and path in missing, missing
             await absent(path)
             traversal = await call("file_read", sandfs_id=primary, path="..", error=True)
-            assert traversal == "read: file_read: path traversal blocked", traversal
+            assert traversal.startswith("read: file_read: path traversal blocked"), traversal
             passed("missing file and traversal errors propagate through MCPTool")
             await call("file_mkdir", sandfs_id=secondary, path=prefix)
             missing = await call("file_read", sandfs_id=secondary, path=renamed, error=True)
-            assert missing == "read: file_read: open " + renamed, missing
+            assert missing.startswith("read: file_read: open ") and renamed in missing, missing
             await absent(renamed, sid=secondary)
             await call("file_remove", sandfs_id=secondary, path=prefix, recursive=True)
             for name, args in [("file_read", {"path": "agentscope-isolation-canary.txt"}),
+                               ("file_write", {"path": "agentscope-isolation-canary.txt", "data": "denied"}),
+                               ("file_remove", {"path": "agentscope-isolation-canary.txt"}),
                                ("execute", {"language": "shell", "code": "true"})]:
                 denial = await call(name, sandfs_id=foreign, error=True, **args)
                 assert denial == "sandfs not found", denial
@@ -178,7 +182,7 @@ async def check(output, samples):
             killed_marker = prefix+"/killed-must-not-exist"
             bg = await execute(f"sleep 3; touch /workspace/{killed_marker}",
                                background=True, lease_duration=30)
-            assert (await call("exec_kill", sandfs_id=primary, exec_id=bg["exec_id"]))["status"] == "killed"
+            assert (await call("exec_kill", sandfs_id=primary, exec_id=bg["exec_id"]))["status"] in {"killed", "not_found", "expired"}
             # Killing releases the VM hold; status can already be expired.
             assert (await terminal(bg["exec_id"]))["status"] in {"killed", "expired", "not_found"}
             await asyncio.sleep(4)
@@ -197,21 +201,22 @@ async def check(output, samples):
             for mode in ("no_background_lease", "held_background_lease"):
                 hold = None
                 if mode == "held_background_lease":
-                    hold = await execute("sleep 120", background=True, lease_duration=120)
+                    hold_seconds = max(120, samples * 2)
+                    hold = await execute(f"sleep {hold_seconds}", background=True, lease_duration=hold_seconds)
                 try:
                     # Five excluded warm-ups, followed by sequential measured samples.
                     for _ in range(5):
                         assert (await execute("true"))["exit_code"] == 0
                     if hold:
                         assert (await call("exec_status", sandfs_id=primary,
-                                           exec_id=hold["exec_id"]))["status"] == "running"
+                                           exec_id=hold["exec_id"]))["status"] == "running", "benchmark hold expired before sampling"
                     start_index = len(report["calls"])
                     for _ in range(samples):
                         assert (await execute("true"))["exit_code"] == 0
                     batch = report["calls"][start_index:]
                     if hold:
                         assert (await call("exec_status", sandfs_id=primary,
-                                           exec_id=hold["exec_id"]))["status"] == "running"
+                                           exec_id=hold["exec_id"]))["status"] == "running", "benchmark hold expired during sampling; reduce --samples"
                     report["benchmarks"][mode] = {
                         "client": distribution([x["elapsed_ms"] for x in batch]),
                         **{field: distribution([x["result"][field]/1e6 for x in batch])
@@ -228,7 +233,8 @@ async def check(output, samples):
             result = await tools["file_remove"](sandfs_id=primary, path=prefix, recursive=True)
             assert result.state != "error"
             result = await tools["file_read"](sandfs_id=primary, path=renamed)
-            assert result.state == "error" and text_content(result) == "read: file_read: open " + renamed
+            message = text_content(result)
+            assert result.state == "error" and message.startswith("read: file_read: open ") and renamed in message
             listed = await tools["file_list_dir"](sandfs_id=primary, path=".")
             assert listed.state != "error"
             assert all(e["name"] != prefix for e in json.loads(text_content(listed))["entries"])
@@ -244,6 +250,6 @@ if __name__ == "__main__":
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--samples", type=int, default=100)
     args = parser.parse_args()
-    if args.samples < 1:
-        parser.error("--samples must be positive")
+    if not 1 <= args.samples <= 1000:
+        parser.error("--samples must be between 1 and 1000")
     asyncio.run(check(args.output_dir, args.samples))

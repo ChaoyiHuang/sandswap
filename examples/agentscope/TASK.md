@@ -1,4 +1,4 @@
-# Repair the SandSwap Python project
+# Repair the Sandswap Python project
 
 Use `list_sandfs` to identify sandbox `{{SANDFS_ID}}`. Its `/workspace` contains
 a Python package with two bugs in `calc/core.py` and five tests in
@@ -15,4 +15,4 @@ a Python package with two bugs in `calc/core.py` and five tests in
    and leave a clean Git working tree.
 5. Report what changed and the test result.
 
-Use SandSwap tools for every sandbox command and file operation.
+Use Sandswap tools for every sandbox command and file operation.

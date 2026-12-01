@@ -23,7 +23,7 @@ from pathlib import Path
 import shlex
 import subprocess
 
-from client import connect, text_content
+from client import connect, http_client, text_content
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -53,14 +53,25 @@ print('Standalone AgentScope fixture ready')
 
 
 async def setup(output, sandctl, template, url, ca):
+    # Validate URL/CA and reach the endpoint before allocating any resources.
+    async with http_client(url, "invalid-integration-test-key", ca, timeout=5) as http:
+        response = await http.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        if response.status_code != 401:
+            raise RuntimeError(f"MCP preflight expected HTTP 401 for an invalid key, got {response.status_code}")
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     # Administrative CLI calls must not inherit an unrelated sandbox credential.
     admin_env = {k: v for k, v in os.environ.items()
                  if k not in {"SANDSWAP_API_KEY", "SANDSWAP_API_KEY_FILE"}}
 
     def api(*args):
-        result = subprocess.run([str(sandctl), "--raw", "api", *args], cwd=ROOT,
-                                env=admin_env, capture_output=True, text=True, check=True)
+        try:
+            result = subprocess.run([str(sandctl), "--raw", "api", *args], cwd=ROOT,
+                                    env=admin_env, capture_output=True, text=True,
+                                    check=True, timeout=60)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"sandctl failed: {exc.stderr.strip()}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("sandctl timed out after 60 seconds") from exc
         return json.loads(result.stdout)
 
     resources = {"agent_ids": [], "sandfs_ids": []}
@@ -97,7 +108,7 @@ async def setup(output, sandctl, template, url, ca):
         f.write("\n".join(f"export {k}={shlex.quote(v)}" for k, v in env.items()) + "\n")
     os.environ.update(env)
     # Prove the foreign workspace has a readable file before testing rejection
-    # with the primary key. The foreign key is never persisted or given to the agent.
+    # with the primary key. The foreign key is not written to env.sh or given to the agent.
     async with connect(key=other["api_key"]) as (tools, _):
         canary = "agentscope-isolation-canary.txt"
         content = "foreign-owner-only\n"

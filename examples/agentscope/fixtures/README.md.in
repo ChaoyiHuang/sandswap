@@ -9,5 +9,5 @@ Run tests from `/workspace` with `python3 -B -m unittest discover -s tests`.
 Fix the implementation, require the suite to pass, then commit only
 `calc/core.py` with message `fix calc`. Leave the working tree clean.
 
-All commands and file changes must use the SandSwap MCP tools. File-tool paths
+All commands and file changes must use the Sandswap MCP tools. File-tool paths
 are relative to `/workspace`. Use the sandbox ID supplied in the task prompt.

@@ -26,31 +26,35 @@ from mcp.client.streamable_http import streamable_http_client
 from agentscope.tool import MCPTool, Toolkit
 
 
-@asynccontextmanager
-async def connect(*, key=None, ca=None, ssl_context=None):
-    url = os.environ.get("SANDSWAP_MCP_URL", "https://localhost:3000/mcp")
+def http_client(url, key, ca=None, ssl_context=None, timeout=90):
     parsed = urlsplit(url)
-    if parsed.scheme != "https" or parsed.username or parsed.password:
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError("SANDSWAP_MCP_URL must be HTTPS without credentials")
-    key = key if key is not None else os.environ["SANDSWAP_API_KEY"]
     context = ssl_context if ssl_context is not None else ssl.create_default_context()
     ca = ca if ca is not None else os.environ.get("SANDSWAP_CA")
     if ca:
         context.load_verify_locations(cafile=ca)
-    async with httpx2.AsyncClient(
+    return httpx2.AsyncClient(
         verify=context,
         headers={"Authorization": f"Bearer {key}", "X-Sandswap-Api-Key": key},
-        timeout=httpx2.Timeout(90),
+        timeout=httpx2.Timeout(timeout),
         limits=httpx2.Limits(max_connections=8, max_keepalive_connections=8,
                             keepalive_expiry=None),
         follow_redirects=True,
         trust_env=False,
-    ) as http:
+    )
+
+
+@asynccontextmanager
+async def connect(*, key=None, ca=None, ssl_context=None, timeout=90):
+    url = os.environ.get("SANDSWAP_MCP_URL", "https://localhost:3000/mcp")
+    key = key if key is not None else os.environ["SANDSWAP_API_KEY"]
+    async with http_client(url, key, ca, ssl_context, timeout) as http:
         async with Client(streamable_http_client(url, http_client=http), mode="auto",
-                          read_timeout_seconds=90) as session:
+                          read_timeout_seconds=timeout) as session:
             catalog = await session.list_tools()
             tools = {t.name: MCPTool(mcp_name="sandswap", tool=t, session=session,
-                                    timeout=90) for t in catalog.tools}
+                                    timeout=timeout) for t in catalog.tools}
             yield tools, Toolkit(tools=list(tools.values()))
 
 

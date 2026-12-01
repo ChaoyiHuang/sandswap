@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run a real AgentScope coding task using SandSwap MCP tools only."""
+"""Run a real AgentScope coding task using Sandswap MCP tools only."""
 import argparse
 import asyncio
 import json
@@ -42,7 +42,7 @@ async def run(task, output):
         async with connect() as (tools, toolkit):
             guide = await tools["sandswap_guide"]()
             if guide.state == "error":
-                raise RuntimeError("Cannot read SandSwap guide")
+                raise RuntimeError("Cannot read Sandswap guide")
             model = OpenAIChatModel(
                 credential=OpenAICredential(
                     api_key=os.environ["MODEL_API_KEY"],
@@ -51,13 +51,13 @@ async def run(task, output):
                 model=os.environ.get("MODEL_NAME", "glm-5.3-flash"),
                 stream=True,
                 max_retries=0,
-                extra_body={"thinking": {"type": "disabled"}},
+                extra_body=json.loads(os.environ.get("MODEL_EXTRA_BODY", "{}")),
                 client_kwargs={"timeout": 120, "max_retries": 0},
             )
             try:
                 agent = Agent(
-                    name="SandSwapCoder",
-                    system_prompt=("Complete the task in the designated SandSwap sandbox. "
+                    name="SandswapCoder",
+                    system_prompt=("Complete the task in the designated Sandswap sandbox. "
                                    "Use only the supplied MCP tools for all filesystem and shell work. "
                                    "Check tool JSON exit_code and error fields before claiming success.\n"
                                    + text_content(guide)),
