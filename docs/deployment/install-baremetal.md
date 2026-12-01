@@ -459,6 +459,18 @@ refuses a certificate-less stream outright, so the bare-metal deployers'
 `--no-tls` flag makes only the HTTP listeners (agent/human) plaintext — the
 stream listener and every sandlot client still present mTLS certs.
 
+The test-PKI generators set CA constraints, signing key usage and subject key
+identifiers explicitly, plus subject/authority key identifiers on every leaf,
+for Python 3.13+ strict TLS verification. When upgrading an older generated CA
+that lacks these extensions, rotate the **entire CA and all leaf certificates**:
+generate into a new staging directory using the same node IDs/SANs, verify every
+leaf with `openssl verify -x509_strict -CAfile <stage>/ca.crt <leaf>`, distribute
+the new trust root and matching pairs to all services and clients, then restart
+the services in a coordinated maintenance window. Re-signing leaves with the
+old CA key retained via `--keep-ca` does not repair the old CA certificate.
+The generator always creates a new CA; `--keep-ca` only saves its private key.
+The single-node rotation drill is `deploy/baremetal/verify-cert-rotation.sh`.
+
 ### 9.1 Private-key ownership on each node
 
 The generated keys are root-only `0600`, while the units run as dedicated

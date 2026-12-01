@@ -21,6 +21,12 @@ as `/agent/*`. Body limit **50 MB**, aligned with `/agent/file` so
 `file_write` can carry a full 16 MB binary payload (base64-inflated) inside
 JSON-RPC params.
 
+Missing or invalid API keys receive HTTP `401` with a `WWW-Authenticate: Bearer`
+challenge. This is an API-key rejection, not an OAuth invitation: no
+`resource_metadata` is advertised. Supply a valid Sandswap key instead of
+starting OAuth discovery. See [transport errors](../reference/mcp-tools.md#json-rpc-error-codes)
+for the error body and service-unavailable responses.
+
 Stateless (MCP 2026-07-28 RC): **no** `Mcp-Session-Id` is stored — every
 request is self-contained and can land on any gateway instance. An
 `initialize` call is still answered (echoing the client's protocol version,

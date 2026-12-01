@@ -140,6 +140,16 @@ cannot emit HTTP statuses, surfaces the same condition as a JSON-RPC
 
 ## JSON-RPC error codes
 
+On HTTP, missing/invalid keys receive `401` and `WWW-Authenticate: Bearer
+realm="sandswap"`; an invalid key also adds `error="invalid_token"`. The
+JSON body retains error code `-32001` and `id: null`: authentication runs
+before the request body is read. An unavailable identity store receives
+`503`, the same JSON-RPC error shape (`identity store unavailable`), and
+no authentication challenge. These errors use `Content-Type: application/json`.
+This readiness error differs from load shedding: a load-shed `503` has
+`Retry-After` and no JSON-RPC body. Authenticated parse/body-limit errors
+remain HTTP `200` with the JSON-RPC codes below.
+
 | Code | Meaning |
 |------|---------|
 | `-32700` | Parse error (malformed JSON body). |

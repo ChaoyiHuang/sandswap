@@ -439,32 +439,53 @@ func TestHandleHTTPRequest_MethodNotAllowed(t *testing.T) {
 
 // Unauthenticated requests must fail at HTTP level before parsing the body.
 func TestHandleHTTPRequest_Unauthorized(t *testing.T) {
-	env := newTestEnv(t)
 	for _, tc := range []struct {
-		name, key, challenge string
+		name, header, key, challenge string
+		storeUnavailable             bool
 	}{
-		{"missing", "", `Bearer realm="sandswap"`},
-		{"invalid", "sk-invalid", `Bearer realm="sandswap", error="invalid_token"`},
+		{"missing", "", "", `Bearer realm="sandswap"`, false},
+		{"invalid-bearer", "Authorization", "Bearer sk-invalid", `Bearer realm="sandswap", error="invalid_token"`, false},
+		{"invalid-custom", "X-Sandswap-Api-Key", "sk-invalid", `Bearer realm="sandswap", error="invalid_token"`, false},
+		{"missing-unready", "", "", `Bearer realm="sandswap"`, true},
 	} {
-		for _, body := range []string{`{"jsonrpc":"2.0","id":1,"method":"ping"}`, `{not valid json`} {
-			t.Run(tc.name+"/"+body, func(t *testing.T) {
-				// Malformed JSON would produce -32700 if pre-auth were bypassed.
-				w := doMCPRequest(t, env, tc.key, body)
+		for _, body := range []struct{ name, value string }{
+			{"valid-json", `{"jsonrpc":"2.0","id":1,"method":"ping"}`},
+			{"malformed-json", `{not valid json`},
+		} {
+			t.Run(tc.name+"/"+body.name, func(t *testing.T) {
+				env := newTestEnv(t)
+				if tc.storeUnavailable {
+					env.server.identityStore = nil
+				}
+				req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body.value))
+				if tc.header != "" {
+					req.Header.Set(tc.header, tc.key)
+				}
+				w := httptest.NewRecorder()
+				env.server.HandleHTTPRequest(w, req)
 				if w.Code != http.StatusUnauthorized {
 					t.Fatalf("status = %d, want 401", w.Code)
 				}
 				if got := w.Header().Get("WWW-Authenticate"); got != tc.challenge {
 					t.Fatalf("challenge = %q, want %q", got, tc.challenge)
 				}
-				var resp jsonRPCResponse
-				if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-					t.Fatal(err)
-				}
-				if resp.Error == nil || resp.Error.Code != -32001 {
-					t.Errorf("expected -32001, got: %+v", resp.Error)
-				}
+				assertPreAuthError(t, w)
 			})
 		}
+	}
+}
+
+func assertPreAuthError(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	if got := w.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+	var resp jsonRPCResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.JSONRPC != "2.0" || string(resp.ID) != "null" || resp.Error == nil || resp.Error.Code != -32001 {
+		t.Fatalf("unexpected pre-auth wire response: %s", w.Body.String())
 	}
 }
 
@@ -473,6 +494,7 @@ func TestHandleHTTPRequest_IdentityStoreUnavailable(t *testing.T) {
 	env := newTestEnv(t)
 	env.server.identityStore = nil
 	w := doMCPRequest(t, env, env.agentKey, `{not valid json`)
+	assertPreAuthError(t, w)
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", w.Code)
 	}
@@ -492,6 +514,10 @@ func TestHandleHTTPRequest_IdentityStoreUnavailable(t *testing.T) {
 func TestHandleHTTPRequest_ParseError(t *testing.T) {
 	env := newTestEnv(t)
 	w := doMCPRequest(t, env, env.agentKey, `{not valid json`)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
 
 	var resp jsonRPCResponse
 	json.Unmarshal(w.Body.Bytes(), &resp)
@@ -627,6 +653,10 @@ func TestHandleHTTPRequest_BodyLimit(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+env.agentKey)
 	w := httptest.NewRecorder()
 	env.server.HandleHTTPRequest(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
 
 	var resp jsonRPCResponse
 	json.Unmarshal(w.Body.Bytes(), &resp)
