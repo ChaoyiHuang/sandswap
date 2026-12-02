@@ -24,8 +24,8 @@ parent: Testing
 > [Storage Requirements §4](../operations/storage.md#4-production-storage-isolation-must--the-storage-service-is-not-a-tenant-network).
 
 Every suite script under `e2e/` — what it validates, how to run it, and
-what it needs. 68 files, each with exactly one row in
-`e2e/run-matrix.sh`'s SPEC: 65 suite scripts — 53 battery rows (class A,
+what it needs. 70 files, each with exactly one row in
+`e2e/run-matrix.sh`'s SPEC: 67 suite scripts — 55 battery rows (class A,
 executed in order by the runner's phase A) and 12 self-contained rows
 (class C, run outside the battery) — plus the libraries `common.sh` and
 `pin.sh` (CPU/NUMA pinning) and the runner `run-matrix.sh` itself
@@ -352,14 +352,31 @@ template's `/bin/sh` (a symlink to busybox, not the trojan) and the
 attacker's marker never runs. Also pins the warden seccomp fix that
 restored `setsid`.
 
-### 5.4 `sandfs-delete-lifecycle.sh` — deletion under concurrency
+### 5.4 `freeze-save-template.sh` — template-capture freeze contract
+
+Run `sudo bash e2e/freeze-save-template.sh` · KVM. The capture contract end
+to end through the exec gateway's ops route:
+
+- freeze gates exec/file ops (`409 SANDFS_FROZEN`), widens guest-created modes
+  through the prep sweep and drains before persisting `frozen`; unfreeze
+  resumes; save without a freeze is `409 FREEZE_REQUIRED`;
+- the saved ref boots as an overlay SandFS: widened content readable, private
+  content absent, `workspace`/`home` writable, template tree read-only; the
+  live volume's private modes are untouched and the stamp is stripped;
+- credential paths (a real `/root/.ssh` and a symlink at a denied name) and
+  an unreadable entry fail the save by name, and the capture succeeds once
+  the entry is removed;
+- the agent-delete cascade is refused while frozen; background execs need
+  `force`.
+
+### 5.5 `sandfs-delete-lifecycle.sh` — deletion under concurrency
 
 Run `sudo bash e2e/sandfs-delete-lifecycle.sh` · KVM. DELETE while a long
 sync exec runs (the exec finishes or fails cleanly, never a hang), while
 a warm lease holds the VM (clean teardown, no overlay mount residue in
 the node's mountinfo), and execs against the deleted sandfs resolve 404.
 
-### 5.5 `lifecycle-split-gateway.sh` — split-topology lifecycle
+### 5.6 `lifecycle-split-gateway.sh` — split-topology lifecycle
 
 Run `sudo bash e2e/lifecycle-split-gateway.sh` · KVM + etcd. A HUMAN
 gateway (no pool) and an EXEC gateway (pool + exec sandlot) on one etcd
@@ -368,7 +385,7 @@ the lifecycle machinery that single-node inline drains cannot reach —
 detach issued on the human gateway drains the exec gateway via its etcd
 identity watch, and the settled status is written back over etcd.
 
-### 5.6 `oci-registry.sh` — template lifecycle over a real registry
+### 5.7 `oci-registry.sh` — template lifecycle over a real registry
 
 Run `sudo bash e2e/oci-registry.sh` · KVM (+ local htpasswd-authenticated
 registry). Flat template → SandFS → save-as-template → push → delete
@@ -386,7 +403,7 @@ wrong-password push asserting the failure keeps the validated local
 tree and leaves no tag in the registry. The executable companion of
 [OCI Registry Integration](../integration/registry.md).
 
-### 5.7 `oci-template-import.sh` — offline image archive → template conversion
+### 5.8 `oci-template-import.sh` — offline image archive → template conversion
 
 Run `sudo bash e2e/oci-template-import.sh` · KVM. `template-tool import`
 over synthetic archives built with nothing but `tar` + `sha256sum` (no
@@ -409,7 +426,7 @@ lacks it, and the overlay leg must use it as a writable, persistent
 `HOME`. The executable companion of
 [Building Templates §2.1](../building/templates.md#21-automated-template-tool-import).
 
-### 5.8 `volume-seed-rotation.sh` — the seed-rotation window
+### 5.9 `volume-seed-rotation.sh` — the seed-rotation window
 
 Run `sudo bash e2e/volume-seed-rotation.sh` · KVM. The maintenance-window
 rotation, end to end on the real stack: maintenance ON refuses agent
@@ -418,7 +435,7 @@ reachable), the next seed generation is STAGED via the prov config
 hot-reload, volumes are renamed and records updated, PROMOTE completes,
 and traffic resumes with data and identity stamps intact.
 
-### 5.9 `volume-seed-injection.sh` — the seed channels and their guards
+### 5.10 `volume-seed-injection.sh` — the seed channels and their guards
 
 Run `sudo bash e2e/volume-seed-injection.sh` · KVM. The properties an
 INJECTOR (a Vault agent, an External Secrets Operator, a systemd credential,

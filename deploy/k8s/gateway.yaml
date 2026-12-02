@@ -105,6 +105,13 @@ spec:
                 [ -f "/etcdcerts-src/$f" ] && install -m 0644 "/etcdcerts-src/$f" "/etcd-certs/$f"
               done
               [ -f /etcdcerts-src/client.key ] && install -m 0400 /etcdcerts-src/client.key /etcd-certs/client.key
+              # Ops credential for the /ops/* endpoints (freeze): the
+              # sha256:<hex> DIGEST, never the plaintext bearer. Copied
+              # through the same init so the final mode is ours (Secret
+              # files land 0777 on this k3s; 0400 here is the pod uid's own
+              # file). The Secret's `token` key (plaintext) stays unmounted
+              # and is used only by host-side drills.
+              [ -f /opstoken-src/token.sha256 ] && install -m 0400 /opstoken-src/token.sha256 /ops-token/token
               echo "gateway certs: $(stat -c '%a %u:%g' /certs/stream.key 2>/dev/null)"
           volumeMounts:
             - name: gateway-certs-src
@@ -117,6 +124,11 @@ spec:
               mountPath: /certs
             - name: etcd-certs
               mountPath: /etcd-certs
+            - name: gateway-ops-token-src
+              mountPath: /opstoken-src
+              readOnly: true
+            - name: gateway-ops-token
+              mountPath: /ops-token
       containers:
         - name: gateway
           image: sandswap/gateway:latest
@@ -140,6 +152,9 @@ spec:
             # MCP HTTP TLS (no mTLS — kubelet probes don't have client certs)
             - --agent-tls-cert=/certs/agent.crt
             - --agent-tls-key=/certs/agent.key
+            # Ops bearer file: enables /stats, /metrics and the /ops/* freeze
+            # route on the agent listener (absent without it, fail-closed).
+            - --ops-token-file=/ops-token/token
             # Fixed gateway identity = pod name (stable across restart).
             - --gateway-id=$(POD_NAME)
             # Routing address registered in the /sandswap/gateway/{id} registry
@@ -183,6 +198,9 @@ spec:
             # handled by its file watcher).
             - name: gateway-mcp-instructions
               mountPath: /etc/sandswap
+              readOnly: true
+            - name: gateway-ops-token
+              mountPath: /ops-token
               readOnly: true
             - name: tmp
               mountPath: /tmp
@@ -228,6 +246,16 @@ spec:
         - name: gateway-mcp-instructions
           configMap:
             name: gateway-mcp-instructions
+        - name: gateway-ops-token
+          emptyDir: {}
+        - name: gateway-ops-token-src
+          secret:
+            secretName: gateway-ops-token
+            items:
+              # Project ONLY the digest: the plaintext `token` key (host-side
+              # drills) must never be readable by the gateway pod.
+              - key: token.sha256
+                path: token.sha256
         - name: tmp
           emptyDir: {}
 ---

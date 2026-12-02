@@ -98,8 +98,8 @@ template ref that is not in the local store reports `"pull_status":"pulled"`
 **Mode choice is also the security posture**: overlay drops all
 capabilities in-guest (language packages still install to `/home/agent`
 and persist); flat keeps ambient capabilities so `apt` works. The common
-pattern: build in a flat SandFS, `save-template`, run production instances
-in overlay.
+pattern: build in a flat SandFS, `freeze` then `save-template`, run production
+instances in overlay (the freeze is the point-in-time capture contract).
 
 ## 5. How ids stay unique
 
@@ -168,8 +168,10 @@ surface keeps the storage fields. The full model:
 
 ## 8. Day-2 operations from the control plane
 
-- **Templates**: pull/push/save-template/delete — the lifecycle and the
-  in-use guard are in [Registry](registry.md) and
+- **Templates**: save-template / pull / push / delete — the capture is
+  paired with the exec-plane `freeze` operation ([Ops API](../reference/ops-api.md#3-freeze-endpoint-template-capture));
+  the contract is in [Templates §1.3](../how-it-works/templates.md#13-capture-freeze-then-save),
+  the lifecycle and in-use guard in [Registry](registry.md) and
   [building/templates](../building/templates.md).
 - **Template upgrade in place**: `detach-template` → `attach-template`
   (or the one-shot `swap-template`) re-points an overlay SandFS at a new

@@ -421,33 +421,20 @@ self-contained).
 - kernel patch-set sha256: $KERNEL_PATCHSET
 - sha256 ($PKG.tar.gz): see SHA256SUMS
 
-## What's new since v0.1.0
+## What's new since v0.1.1
 
-- OCI image import as a template source: template-tool import <src>
-  --name N --version V [--out DIR] [--push REGISTRY/REPO] converts a
-  local OCI image archive (docker save ≥25 / skopeo / buildx / podman
-  oci-archive) or a plain rootfs tar (docker export, minirootfs) into a
-  validated Sandswap template — written as a local tree and/or pushed
-  straight to an OCI registry. No gateway, no running stack required.
-- OverlayFS read-only fix: read-only is now passed as a mount flag only;
-  kernels with older OverlayFS parsers rejected the previous "ro" inside
-  the mount data option (read-only volume mounts failed there).
-- systemd device-policy hardening on the sandlot units: explicit
-  DeviceAllow list for the VM devices under ProtectClock,
-  DevicePolicy=closed, ConditionPathExists guards (/dev/kvm,
-  /dev/vhost-vsock) on the instance template, and tun + vhost_vsock
-  boot persistence in host setup. security/verify-host-security.sh
-  asserts the policy statically and effectively (check 13c).
-- Uninstall/cleanup correctness: drop-ins, guest TCB and slices removed
-  item-wise with operator hooks preserved; self-verification extended to
-  unit files, drop-in dirs, installed-lib artifacts and mounts; bounded
-  umount retry for the volumes self-bind; live harness pidfiles are
-  never deleted (stale-only); /dev/vhost-vsock ownership restored after
-  the k8s vhost_vsock reload; the inet sandswap_baseline nft table is on
-  every teardown path.
-- Docs: isolation-and-swap rewritten around the four isolation layers;
-  templates documentation covers the OCI import path; tinyVM rename
-  across docs and configs (see Upgrade notes).
+- Template capture is explicit and quiesced: freeze a flat sandfs on the
+  exec gateway (POST /ops/sandfs/{id}/freeze), then save-template. Freeze
+  gates agent exec/file ops, prepares the rootfs and drains the volume; the
+  save never copies home/workspace contents and refuses well-known
+  credential paths. See docs/reference/ops-api.md.
+- Ops credential on the exec gateway is a SHA-256 digest at rest
+  (ops_token_file); the deployers provision it.
+- Flat-mode OS package installs work over virtio-fs (virtiofsd setattr).
+- MCP HTTP: authentication failures surface at the HTTP level; the CA
+  carries strict TLS extensions.
+- Examples: AgentScope, DeepSeek Harness, Claude Code MCP integrations.
+- Benchmark: VM startup and SandFS first-execution measurements.
 
 ## Quick start
 
@@ -467,6 +454,14 @@ GOOGLE_API_KEY) — the deployment itself does not.
 
 ## Upgrade notes
 
+- BREAKING capture contract: save-template now requires the sandfs to be
+  frozen first via the EXEC gateway's agent listener
+  (POST /ops/sandfs/{id}/freeze, presented with the ops bearer; the
+  gateway's ops_token_file holds only its SHA-256 digest; there is no
+  human-API freeze route). An unfrozen save is 409 FREEZE_REQUIRED, and
+  captures no longer carry home/workspace contents or credential-denylisted
+  paths (see the template-contract page). Existing automation must add the
+  freeze/unfreeze calls.
 - BREAKING config rename: the sandlot YAML section "microvm:" is now
   "tinyvm:" (one-to-one: every key inside the section kept its name; no CLI
   flag, binary, HTTP/MCP API, protocol field, or metric name changed).

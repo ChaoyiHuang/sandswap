@@ -214,3 +214,24 @@ remove Sandswap from the machine.
 - Same rename applies in `deploy/k8s/configmaps.yaml` and anywhere dotted
   paths are referenced (`microvm.*` → `tinyvm.*` — monitoring, hot-reload
   watchers; sandlot log lines now emit `tinyvm.*` field names).
+- **`save-template` now requires the freeze state.** Existing automation must
+  call the exec gateway's `POST /ops/sandfs/{id}/freeze` (agent listener, ops
+  bearer — [Ops API](../reference/ops-api.md#3-freeze-endpoint-template-capture))
+  with `{"on":true}` before `save-template` and `{"on":false}` afterwards; the
+  human API has no freeze route. Frozen records persist across restarts, so an
+  interrupted capture must be explicitly unfrozen.
+- **Captures no longer include `home/`/`workspace/` contents** and refuse
+  credential paths ([Template Contract §2.2](template-contract.md#22-template-capture-freeze--save)).
+  Inspect template consumers that relied on baked home content.
+- Every deployment with an exec plane (exec mode, and the single-node process
+  whose agent listener carries the same `/ops` route) must configure
+  `ops_token_file` (YAML) or `-ops-token-file` (the flag overrides); without
+  it the endpoint is absent (fail-closed). The gateway's file holds ONLY the
+  bearer's SHA-256 digest (`sha256:<64 hex>`; a plaintext value is refused),
+  so the gateway never holds a usable credential. The bare-metal deployers
+  mint the pair — `/etc/sandswap/ops.token` (plaintext client artifact,
+  root:root 0600) and `/etc/sandswap/ops.token.sha256` (digest,
+  root:gateway-group 0640) — name the plaintext in the sandctl client
+  contract (`ops_token_file=`) and the digest in the generated gateway
+  config; the k8s `gateway-ops-token` Secret carries both keys and only
+  `token.sha256` is mounted into the pod.

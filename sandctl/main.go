@@ -37,6 +37,7 @@ Global flags:
   --human-url URL      human listener (default http://127.0.0.1:3100)
   --dns-addr ADDR      DNS server (default 127.0.0.1:8053)
   --etcd URL           etcd endpoint (default http://127.0.0.1:2379)
+  --ops-token-file FILE  exec-gateway /ops PLAINTEXT bearer (NOT the gateway's digest file)
   --tls                enable TLS for the HTTPS listeners / etcd
   --ca FILE            CA bundle (absolute, or relative to <run-dir>/certs)
   --client-cert FILE   mTLS client certificate (caller-owned)
@@ -52,7 +53,7 @@ Commands:
   api <sub>            call the gateway HTTPS API:
     health | ready | stats
     agent create|list|delete
-    sandfs create|list|delete|save-template
+    sandfs create|list|delete|save-template|freeze
     template list|pull|push
     ownership release <id> | reap-stuck <gateway-id> [--dry-run] [--batch N] | reap-stuck-node <node-id> [--dry-run] [--batch N]
     execute | exec-status <id> | exec-kill <id>
@@ -70,7 +71,8 @@ var globalFlagSpec = map[string]bool{
 	// value flags
 	"run-dir": true, "bin-dir": true, "gateway-url": true, "human-url": true,
 	"dns-addr": true, "etcd": true, "ca": true,
-	"client-cert": true, "client-key": true,
+	"ops-token-file": true,
+	"client-cert":    true, "client-key": true,
 	// boolean flags
 	"tls": false, "insecure": false, "raw": false, "dry-run": false,
 }
@@ -197,6 +199,8 @@ func applyGlobalFlag(g *Global, explicit map[string]bool, name, val string) {
 		g.DNSAddr = val
 	case "etcd":
 		g.Etcd = val
+	case "ops-token-file":
+		g.OpsTokenFile = val
 	case "ca":
 		g.CA = val
 	case "client-cert":

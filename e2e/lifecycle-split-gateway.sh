@@ -88,13 +88,15 @@ cd "$ROOT/gateway" && go build -o "$GW_BIN" ./cmd/ || { echo "FAIL: gateway buil
 cd "$ROOT"
 
 # This script starts its exec gateway BY HAND (not tc_start_gateway), so the
-# ops token the battery helpers rely on (tc_wait_pool_ready polls this
+# ops credential the battery helpers rely on (tc_wait_pool_ready polls this
 # gateway's token-gated /stats) is minted here: same shape as
-# tc_start_gateway's mint. The gateway runs as root in this suite, so the
-# file only needs to be non-empty and readable.
+# tc_start_gateway's pair. The gateway reads the sha256:<hex> DIGEST file and
+# never the plaintext; TC_OPS_TOKEN carries the plaintext for curl.
 OPS_TOKEN_FILE="/tmp/sandswap-lcsplit-ops-main.token"
+OPS_TOKEN_HASH_FILE="$OPS_TOKEN_FILE.sha256"
 printf 'lcsplit-main-%s\n' "$(openssl rand -hex 16)" > "$OPS_TOKEN_FILE"
 chmod 600 "$OPS_TOKEN_FILE"
+printf 'sha256:%s\n' "$(printf '%s' "$(cat "$OPS_TOKEN_FILE")" | sha256sum | awk '{print $1}')" > "$OPS_TOKEN_HASH_FILE"
 export TC_OPS_TOKEN="$(cat "$OPS_TOKEN_FILE")"
 
 "$GW_BIN" -mode exec \
@@ -104,7 +106,7 @@ export TC_OPS_TOKEN="$(cat "$OPS_TOKEN_FILE")"
     -stream-tls-cert "$CERT_DIR/gateway.crt" \
     -stream-tls-key "$CERT_DIR/gateway.key" \
     -stream-tls-ca "$CERT_DIR/ca.crt" \
-    -ops-token-file "$OPS_TOKEN_FILE" \
+    -ops-token-file "$OPS_TOKEN_HASH_FILE" \
     >/tmp/sandswap-lcsplit-exec-gw.log 2>&1 &
 GW_EXEC_PID=$!
 "$GW_BIN" -mode human \
@@ -281,14 +283,15 @@ DETACH2=$(curl -s -o /dev/null -w '%{http_code}' -m 60 -X POST \
 tc_delete_sandfs "$SID"
 tc_delete_sandfs "$SID2"
 
-# ── Phase 6: ops token gate on the exec gateway's /stats + /metrics ──
+# ── Phase 6: ops credential gate on the exec gateway's /stats + /metrics ──
 # The exec-mode agent listener must never serve the fleet-wide ops views
 # unauthenticated: with no -ops-token-file the endpoints are ABSENT (404);
-# with the flag they sit behind the file's bearer token (rotation by file
-# write; a file that observably empties fails CLOSED). The MAIN exec gateway
-# carries the flag (minted above — the pool poll already needed it); two
-# throwaway gateways carry the negative controls (missing file must refuse
-# to boot; no flag must 404).
+# with the flag they verify the bearer against the file's SHA-256 digest
+# (rotation by file write; a digest file that observably empties fails
+# CLOSED). The MAIN exec gateway carries the flag (minted above — the pool
+# poll already needed it); throwaway gateways carry the negative controls
+# (missing file AND a plaintext bearer in the gateway's file must refuse to
+# boot; no flag must 404).
 log_section "Phase 6: exec-gateway ops token gate (/stats, /metrics)"
 OPS_GW_ADDR="127.0.0.1:13102"
 OPS_GW_HTTP="http://$OPS_GW_ADDR"
@@ -334,6 +337,28 @@ else
 fi
 OPS2_GW_PID=""
 
+# 2b. A PLAINTEXT bearer in the gateway's file must also refuse to boot: the
+#     gateway-side artifact is the digest, and the plaintext is a CLIENT file.
+"$GW_BIN" -mode exec -agent-addr "$OPS_GW_ADDR" -stream-addr 127.0.0.1:19994 \
+    -gateway-id "gw-exec-opstoken-plain" -etcd "$ETCD_ENDPOINT" -vol-root "$VOL_ROOT" \
+    -ops-token-file "$OPS_TOKEN_FILE" \
+    >/tmp/sandswap-lcsplit-ops-plain.log 2>&1 &
+OPS2_GW_PID=$!
+BOOT_RC=0
+for _ in $(seq 1 20); do
+    if ! kill -0 "$OPS2_GW_PID" 2>/dev/null; then
+        wait "$OPS2_GW_PID" 2>/dev/null || BOOT_RC=$?
+        break
+    fi
+    sleep 0.5
+done
+if [[ "$BOOT_RC" -ne 0 ]] && grep -q "invalid -ops-token-file" /tmp/sandswap-lcsplit-ops-plain.log; then
+    pass "plaintext bearer in the gateway file refuses to boot (named error, exit $BOOT_RC)"
+else
+    fail "plaintext bearer did not fail fast (rc=$BOOT_RC)"; kill "$OPS2_GW_PID" 2>/dev/null || true
+fi
+OPS2_GW_PID=""
+
 # 3. No-flag default: the endpoints are ABSENT, not open.
 "$GW_BIN" -mode exec -agent-addr "$OPS_GW_ADDR" -stream-addr 127.0.0.1:19994 \
     -gateway-id "gw-exec-opstoken-none" -etcd "$ETCD_ENDPOINT" -vol-root "$VOL_ROOT" \
@@ -347,28 +372,30 @@ S_NOFLAG=$(code_of "$OPS_GW_HTTP/stats"); M_NOFLAG=$(code_of "$OPS_GW_HTTP/metri
 kill "$OPS2_GW_PID" 2>/dev/null || true
 OPS2_GW_PID=""
 
-# 4. Rotation by file write (hot reload, no restart): different LENGTH so the
-#    mtime+size change is unambiguous under coarse mtime granularity.
+# 4. Rotation by file write (hot reload, no restart): rewrite the plaintext
+#    and its digest. The digest file's size is fixed, so the sleep makes the
+#    mtime change visible under coarse timestamp granularity.
 OLD_TOKEN="$TC_OPS_TOKEN"
 printf 'rotated-token-longer-%s\n' "$(openssl rand -hex 12)" > "$OPS_TOKEN_FILE"
+printf 'sha256:%s\n' "$(printf '%s' "$(cat "$OPS_TOKEN_FILE")" | sha256sum | awk '{print $1}')" > "$OPS_TOKEN_HASH_FILE"
 sleep 1.2
 S_OLD=$(code_of -H "Authorization: Bearer $OLD_TOKEN" "$EXEC_HTTP/stats")
 S_NEW=$(code_of -H "Authorization: Bearer $(cat "$OPS_TOKEN_FILE")" "$EXEC_HTTP/stats")
-[[ "$S_OLD" == "401" && "$S_NEW" == "200" ]] && pass "token rotation is a file write (old 401, new 200, no restart)" \
+[[ "$S_OLD" == "401" && "$S_NEW" == "200" ]] && pass "credential rotation is a file write (old 401, new 200, no restart)" \
     || fail "rotation: old=$S_OLD new=$S_NEW"
 
-# 5. Fail-closed: the file observably EMPTIES (credential withdrawn or a
-#    broken rotation) — the previously-valid token must stop working until a
-#    valid file returns.
+# 5. Fail-closed: the DIGEST file observably EMPTIES (credential withdrawn or
+#    a broken rotation) — the previously-valid token must stop working until
+#    a valid digest returns.
 PREV_TOKEN="$(cat "$OPS_TOKEN_FILE")"
-printf '   \n' > "$OPS_TOKEN_FILE"
+printf '   \n' > "$OPS_TOKEN_HASH_FILE"
 sleep 1.2
 # FAIL-CLOSED check: the PREVIOUSLY-valid token must stop working.
 S_EMPTIED=$(code_of -H "Authorization: Bearer $PREV_TOKEN" "$EXEC_HTTP/stats")
-printf 'restored-token-%s\n' "$(openssl rand -hex 12)" > "$OPS_TOKEN_FILE"
+printf 'sha256:%s\n' "$(printf '%s' "$(cat "$OPS_TOKEN_FILE")" | sha256sum | awk '{print $1}')" > "$OPS_TOKEN_HASH_FILE"
 sleep 1.2
-S_RESTORED=$(code_of -H "Authorization: Bearer $(cat "$OPS_TOKEN_FILE")" "$EXEC_HTTP/stats")
-[[ "$S_EMPTIED" == "401" && "$S_RESTORED" == "200" ]] && pass "emptied token file fails CLOSED; restored file reopens" \
+S_RESTORED=$(code_of -H "Authorization: Bearer $PREV_TOKEN" "$EXEC_HTTP/stats")
+[[ "$S_EMPTIED" == "401" && "$S_RESTORED" == "200" ]] && pass "emptied digest file fails CLOSED; restored file reopens" \
     || fail "empty-file window: emptied=$S_EMPTIED restored=$S_RESTORED"
 export TC_OPS_TOKEN="$(cat "$OPS_TOKEN_FILE")"
 

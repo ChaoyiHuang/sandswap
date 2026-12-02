@@ -1090,6 +1090,57 @@ k8s_local_node() {
     return 0
 }
 
+# k8s_ensure_ops_token upserts the gateway-ops-token Secret with BOTH the
+# plaintext bearer (key `token`, host-side drills) and its sha256 digest (key
+# `token.sha256`, the ONLY key mounted into the gateway pod). Upsert because a
+# Secret from an earlier deployment carries only `token`. The local
+# plaintext (output/k8s-certs/) is the source of truth when present;
+# deleting it and the Secret rotates the credential.
+k8s_ensure_ops_token() {
+    local token_file="$ROOT/output/k8s-certs/ops-token"
+    local digest_file="$ROOT/output/k8s-certs/ops-token.sha256"
+    local existing
+    mkdir -p "$(dirname "$token_file")"
+    # Distinguish "Secret absent" from "query failed": --ignore-not-found
+    # exits 0 with empty output when absent, while a transient API error is
+    # nonzero and must ABORT — minting over a live Secret would rotate the
+    # fleet credential on a flaky read.
+    existing=$($KUBECTL -n "$NAMESPACE" get secret gateway-ops-token \
+        --ignore-not-found -o name 2>/dev/null) \
+        || { log_error "cannot query the gateway-ops-token Secret"; return 1; }
+    if [[ -n "$existing" && ! -s "$token_file" ]]; then
+        $KUBECTL -n "$NAMESPACE" get secret gateway-ops-token \
+            -o jsonpath='{.data.token}' 2>/dev/null | base64 -d >"$token_file" \
+            || { log_error "gateway-ops-token Secret exists but its plaintext token could not be read"; return 1; }
+    fi
+    if [[ ! -s "$token_file" ]]; then
+        openssl rand -hex 32 >"$token_file" \
+            || { log_error "ops token mint failed"; return 1; }
+        log_pass "Ops token minted (plaintext: $token_file)"
+    fi
+    chmod 0600 "$token_file"
+    # Hash the TRIMMED token: openssl appends a newline, but clients present
+    # the value without it (k8s_ops_token's command substitution drops it).
+    printf 'sha256:%s\n' "$(printf '%s' "$(cat "$token_file")" | sha256sum | awk '{print $1}')" >"$digest_file"
+    chmod 0600 "$digest_file"
+    $KUBECTL -n "$NAMESPACE" create secret generic gateway-ops-token \
+        --from-file=token="$token_file" --from-file=token.sha256="$digest_file" \
+        --dry-run=client -o yaml 2>/dev/null \
+        | $KUBECTL -n "$NAMESPACE" apply -f - >/dev/null
+    log_pass "Ops token Secret ready (plaintext: $token_file)"
+}
+
+# k8s_ops_token prints the exec-gateway ops bearer: the local plaintext when
+# present, else the committed Secret.
+k8s_ops_token() {
+    local token_file="$ROOT/output/k8s-certs/ops-token"
+    if [[ -s "$token_file" ]]; then
+        cat "$token_file"
+        return 0
+    fi
+    $KUBECTL -n "$NAMESPACE" get secret gateway-ops-token -o jsonpath='{.data.token}' 2>/dev/null | base64 -d
+}
+
 k8s_phase_apply() {
     # NEVER rotate an existing PKI under a running cluster. The old
     # flow regenerated the entire CA on EVERY apply (executed: two runs, two
@@ -1146,6 +1197,10 @@ k8s_phase_apply() {
     if [[ "$regen" == "1" ]]; then
         echo "$CERTS_YAML" | $KUBECTL apply -f -
     fi
+
+    # The exec gateway mounts this bearer file; create it BEFORE the gateway
+    # StatefulSet is applied (the pod cannot start without the Secret).
+    k8s_ensure_ops_token
 
     # The sandlot ConfigMap carries the sandvmm identity-split keys
     # (tinyvm.vmm_uid/gid/groups/api_gid). The child's supplementary groups
@@ -1877,6 +1932,33 @@ k8s_human_post() {
     return 1
 }
 
+# k8s_exec_ops_post retries an exec-gateway /ops POST until the response
+# carries the required key. The bearer comes from the gateway-ops-token
+# Secret (falling back through k8s_ops_token).
+k8s_exec_ops_post() {
+    local path="$1" required_key="$2" payload="$3"
+    local attempt token resp
+    token=$(k8s_ops_token)
+    for attempt in 1 2 3; do
+        # -L: a freeze for a sandfs owned by another gateway pod is a 307 to
+        # that owner; the custom header is the redirect-safe bearer (curl
+        # strips Authorization across hosts, custom headers survive).
+        resp=$(curl -skL -X POST "$GATEWAY_URL$path" \
+            -H "Authorization: Bearer $token" \
+            -H "X-Sandswap-Ops-Token: $token" \
+            -H "Content-Type: application/json" \
+            -d "$payload" || echo '{}')
+        if echo "$resp" | python3 -c "import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get('$required_key') else 1)" 2>/dev/null; then
+            echo "$resp"
+            return 0
+        fi
+        log_warn "exec ops $path attempt $attempt missing '$required_key' (resp: $(echo "$resp" | head -c 120)); retrying"
+        sleep 3
+    done
+    echo "$resp"
+    return 1
+}
+
 k8s_phase_agents() {
     API_KEYS=()
     SANDFS_IDS=()
@@ -2002,9 +2084,23 @@ k8s_phase_overlay_template() {
     local ok=false
     ov_ref="verify-ov:v$(date +%s)"
 
+    # Template capture requires the explicit freeze state; the exec plane owns
+    # the sandlot streams, so this drill freezes through the exec gateway's
+    # ops route (force: the eino phases may still hold a background exec, and
+    # this drill cares about the overlay-template path, not the busy policy).
+    local freeze_resp unfreeze_resp save_rc
+    freeze_resp=$(k8s_exec_ops_post "/ops/sandfs/${SANDFS_IDS[0]}/freeze" "sandfs_id" \
+        '{"on":true,"force":true}') \
+        || { log_error "freeze before save-template failed: $freeze_resp"; exit 1; }
+    log_pass "SandFS frozen for template capture: ${SANDFS_IDS[0]}"
+
     save_resp=$(k8s_human_post "/human/sandfs/${SANDFS_IDS[0]}/save-template" "template_ref" \
-        "{\"template_ref\":\"$ov_ref\",\"description\":\"k8s drill overlay ref\"}") \
-        || { log_error "save-template failed: $save_resp"; exit 1; }
+        "{\"template_ref\":\"$ov_ref\",\"description\":\"k8s drill overlay ref\"}")
+    save_rc=$?
+    # Unfreeze on both paths: a frozen sandfs refuses deletion in teardown.
+    unfreeze_resp=$(k8s_exec_ops_post "/ops/sandfs/${SANDFS_IDS[0]}/freeze" "sandfs_id" '{"on":false}')
+    [[ $? -eq 0 ]] || log_warn "unfreeze after save-template failed: $unfreeze_resp"
+    [[ $save_rc -eq 0 ]] || { log_error "save-template failed: $save_resp"; exit 1; }
     log_pass "Overlay template saved: $ov_ref"
 
     # A dedicated agent keeps the overlay sandfs out of the eino phase's

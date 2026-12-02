@@ -80,6 +80,10 @@ type Limits struct {
 	// group-writable (the tree is normalized to the layer contract before
 	// publish).
 	RootMode os.FileMode
+	// SkipTopLevelDirs names top-level source directories whose CONTENTS are
+	// not copied (the entry is created, children never visited). A
+	// non-directory entry with a skipped name is skipped entirely.
+	SkipTopLevelDirs map[string]bool
 }
 
 func (l Limits) maxFileBytes() int64 {
@@ -247,6 +251,16 @@ func copyDirFD(ctx context.Context, dirFD int, srcDir, dstDir, absSrcRoot string
 				return nil
 			}
 			return &os.PathError{Op: "fstatat", Path: srcPath, Err: err}
+		}
+
+		// Private top-level trees (SaveAsTemplate's home/ and workspace/):
+		// keep the directory entry, never visit or copy its contents.
+		if depth == 0 && limits.SkipTopLevelDirs[name] {
+			if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+				return mkdirDestination(dstPath, &st, groupWritable)
+			}
+			slog.Warn("copyfs: skipping non-directory entry with a private top-level name", "path", srcPath)
+			return nil
 		}
 
 		switch st.Mode & unix.S_IFMT {

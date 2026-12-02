@@ -29,6 +29,7 @@ two cluster roles. A knob outside a mode's list is accepted but inert there.
 | §6 Unmount stats | ○ | ○ | — |
 | §7 Storage plane deadline | ○ | ○ | ○ |
 | §8 Authn (human endpoints) | ○ | — | ○ |
+| §8.1 Ops endpoints (exec token) | ○ | ○ | — |
 | §9 Sched (placement) | ○ | ○ | — |
 | §10 Shed (load shedding) | ○ (no peers → inert) | ○ | — |
 | §11 Selfload gate | — | ○ | — |
@@ -179,11 +180,6 @@ the storage plane; while no prov instance is connected they return a named
 | `-authn-mtls-trust-cert` | `authn.mtls_trust_cert` | false | single-node, human |
 | `-authn-scope-human` | `authn.scope_human` | `sandswap:human` | single-node, human |
 
-**Ops endpoints on the exec-mode agent listener** (`/stats`, `/metrics`) are never served unauthenticated. CLI-only, no YAML key (restart-required; the token FILE's content hot-reloads on mtime change — rotation is a file write):
-
-| CLI flag | Default | Semantics |
-|---|---|---|
-| `-ops-token-file` | "" (endpoints disabled: 404) | Root-owned file (0600, ≤256 bytes, non-empty — validated at startup) holding the bearer token. Requests without `Authorization: Bearer <token>` get 401. The agent API key is deliberately NOT accepted here: it is a tenant identity, and these are fleet-wide ops views. Single-node/human modes keep their OIDC/mTLS gate and ignore this flag. A file that becomes EMPTY after startup fails closed (401s) until a valid token returns — rotation by truncate-then-write keeps the closed window exactly as long as the file is broken. Prometheus `scrape_config` supports `bearer_token` natively. |
 | `-authn-scope-admin` | `authn.scope_admin` | `sandswap:admin` | single-node, human |
 | `-authn-scope-ops` | `authn.scope_ops` | `sandswap:ops` | single-node, human |
 
@@ -206,6 +202,21 @@ maps exactly: `role/admin` = fleet surface (human+admin+ops, namespace `*`),
 marker keeps the legacy full grant. Operator certificates must be minted
 with the URI SAN matching the intended surface.
 Conceptual model: [Namespaces](../../how-it-works/namespaces.md).
+
+## 8.1 Ops endpoints (exec plane) — restart-required
+**Scope:** single-node (`/ops/*`) and exec (`/stats`, `/metrics`, `/ops/*`).
+Human mode has no ops surface.
+
+The exec-plane agent listener carries fleet views (`/stats`, `/metrics`) and
+the template-capture freeze route (`/ops/sandfs/{id}/freeze`); none is served
+unauthenticated. Configured by the YAML key `ops_token_file` or the
+`-ops-token-file` flag (the flag overrides). Restart-required; the FILE's
+content hot-reloads on mtime change — rotation is a file write. Without a
+configured file all three are absent (404) — the fail-closed default.
+
+| CLI flag | YAML key | Default | Semantics |
+|---|---|---|---|
+| `-ops-token-file` | `ops_token_file` | "" (endpoints disabled: 404) | A regular file the gateway identity can read (≤256 bytes, non-empty — validated at startup) holding `sha256:<64 hex>`, the SHA-256 DIGEST of the bearer — never the plaintext (a plaintext value is refused by name). Requests carry the plaintext as `Authorization: Bearer <token>` (scheme case-insensitive) or the redirect-safe `X-Sandswap-Ops-Token: <token>` (custom headers survive the 307 owner hop; Authorization does not); neither → 401. The agent API key is deliberately NOT accepted here: it is a tenant identity, and these are fleet-wide ops surfaces. **Exec mode** gates `/stats`, `/metrics` and `/ops/*` on the agent listener; **single-node mode** gates `/ops/*` there (`/stats`/`/metrics` stay on the human listener under the OIDC scope); **human mode** ignores it. The deployers mint a plaintext/digest pair: bare metal `/etc/sandswap/ops.token` (plaintext client artifact, root:root 0600) + `/etc/sandswap/ops.token.sha256` (digest, root:<gateway group> 0640); k8s the `gateway-ops-token` Secret with keys `token` + `token.sha256` (only the digest is mounted into the pod) — and name the plaintext path in the sandctl client contract. A file that becomes EMPTY, unreadable or malformed after startup fails closed (401s) until a valid digest returns — rotation by truncate-then-write keeps the closed window exactly as long as the file is broken. On a plaintext, non-loopback agent listener the gateway logs a startup warning: an observed bearer is replayable, so configure agent TLS (`agent.tls_cert`/`agent.tls_key`) or restrict the listener network. Prometheus `scrape_config` supports `bearer_token`/`bearer_token_file` natively; sandctl reads the PLAINTEXT client artifact via `--ops-token-file` (or the contract's `ops_token_file`) to call `/ops/*`. |
 
 ## 9. Sched (node placement) — hot-reload
 **Scope:** single-node and exec — only modes that place VMs.

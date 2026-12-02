@@ -90,6 +90,13 @@ func (g Global) request(baseURL, method, path string, body any, bearer string, e
 			fmt.Fprintf(os.Stderr, "  Authorization: Bearer ***\n")
 		}
 		for k, v := range extraHeaders {
+			if isSensitiveHeader(k) {
+				// Dry-run output lands in terminals and CI logs; a credential
+				// header (the ops bearer rides X-Sandswap-Ops-Token for the
+				// owner-redirect hop) must be masked like the Authorization
+				// line above, never printed verbatim.
+				v = "***"
+			}
 			fmt.Fprintf(os.Stderr, "  %s: %s\n", k, v)
 		}
 		if bodyBytes != nil {
@@ -284,4 +291,17 @@ func (g Global) deleteJSONBody(baseURL, path string, body any, headers map[strin
 		os.Exit(1)
 	}
 	g.printResp(data, status)
+}
+
+// isSensitiveHeader reports whether a header's VALUE is a credential that must
+// never be printed verbatim (dry-run output, logs). The ops bearer travels as
+// X-Sandswap-Ops-Token on the owner-redirect hop; standard clients strip the
+// Authorization spelling across hosts, so that is the value the freeze path
+// passes as an extra header.
+func isSensitiveHeader(name string) bool {
+	switch http.CanonicalHeaderKey(name) {
+	case "Authorization", "Proxy-Authorization", "Cookie", "X-Sandswap-Ops-Token":
+		return true
+	}
+	return false
 }

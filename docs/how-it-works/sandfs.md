@@ -42,7 +42,7 @@ the template provides). The agent can modify anything — `/usr`, `/etc`,
 Flat is the **build** mode: it is where OS package managers run
 (`apt`/`dpkg`, `yum`/`dnf` — see [packages: OS vs language](#3-packages-os-vs-language)).
 A finished flat SandFS is frozen into a template with one call
-([save-as-template](templates.md#13-freeze-it-save-as-template)),
+([save-as-template](templates.md#13-capture-freeze-then-save)),
 and the new template then serves any number of overlay SandFS instances.
 
 ### 1.2 Overlay — read-only shared base + writable workspace
@@ -212,7 +212,9 @@ under the same seccomp deny list and `NO_NEW_PRIVS`.
 
 **What flat's install profile is for.** Flat is the template-build
 environment: it is the one place where OS packages are installed, and the
-result is frozen into a template with `save-template`. Building and saving
+result is frozen into a template with `freeze` + `save-template` (the freeze
+is the quiesce point; see [Templates](templates.md#13-capture-freeze-then-save)).
+Building and saving
 templates is an ops/admin capability — namespace users consume the resulting
 overlay templates, they do not create templates. A flat SandFS handed to a
 tenant therefore carries the install profile inside that tenant's sandbox:

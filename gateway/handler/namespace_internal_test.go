@@ -59,9 +59,13 @@ func TestNSSandFSViewIsStrictProjection(t *testing.T) {
 	viewFields := jsonNames(reflect.TypeOf(nsSandFSView{}))
 
 	adminOnly := map[string]bool{
-		"rootfs_path":  true,
-		"volume_epoch": true,
+		"rootfs_path":   true,
+		"volume_epoch":  true,
+		"freeze_reason": true, // operator note, not tenant state
 	}
+	// The save-lock fields are internal coordination: tagged json:"-" on the
+	// record, so they are neither tenant-projected nor serialized by the fleet
+	// API (the etcd codec carries them explicitly). jsonNames skips them.
 	viewOnly := map[string]bool{
 		"pull_status": true, // create response only; no record counterpart
 	}

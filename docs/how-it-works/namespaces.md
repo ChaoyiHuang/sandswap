@@ -96,7 +96,7 @@ projection:
 - The storage-plane maintenance and template-capture routes stay
   operator-only even inside a namespace: `rootfs-path` and `save-template`
   answer a human-only tenant token with `403` (`TEMPLATE_OPS_REQUIRED` for
-  the capture route).
+  `save-template`).
 
 Namespace names follow a DNS-label grammar — lowercase first letter,
 letters/digits/hyphens inside, no leading/trailing hyphen, ≤ 63 chars

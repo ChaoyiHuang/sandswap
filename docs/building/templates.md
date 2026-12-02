@@ -381,14 +381,18 @@ sandctl api execute --agent <id> --sandfs <sandfs_id> \
 ```
 
 ```bash
+# Freeze first (quiesce point; see Templates §1.3), then save, then resume.
+sandctl api sandfs freeze <sandfs_id> --on --reason "python-ml build"
 sandctl api sandfs save-template <sandfs_id> --name python-ml --version v1
+sandctl api sandfs freeze <sandfs_id> --off
 ```
 
 `save-template` (flat-mode SandFS only — an overlay rootfs is read-only and
-cannot be saved) snapshots the rootfs into the storage plane's template
-store and registers the ref **as an overlay template** — the gateway
-forwards the request and the prov instance does the copy; the frozen
-rootfs becomes a read-only base shared by every SandFS created from it.
+cannot be saved) snapshots the quiesced rootfs into the storage plane's
+template store and registers the ref **as an overlay template** — the
+gateway forwards the request and the prov instance does the copy; the frozen
+rootfs becomes a read-only base shared by every SandFS created from it. The
+capture policy is the [Template Contract §2.2](../operations/template-contract.md#22-template-capture-freeze--save).
 
 **Path B (offline).** Build a rootfs directory (§2's machinery) and place
 it under the template store the prov instance scans (`-templates-dir`;

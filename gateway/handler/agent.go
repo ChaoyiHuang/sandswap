@@ -53,6 +53,10 @@ type SandFSSummary struct {
 	// (template swap or deletion in progress) refuses execs/file ops with a
 	// retryable 409 — the agent should back off and retry.
 	Status string `json:"status,omitempty"`
+	// Frozen is the template-capture quiesce state: while true, exec/file
+	// requests are refused with a retryable 409 SANDFS_FROZEN. The agent
+	// should back off until the operator unfreezes the sandfs.
+	Frozen bool `json:"frozen,omitempty"`
 }
 
 // ListSandFS handles GET /agent/sandfs — list sandfs belonging to the authenticated agent.
@@ -90,6 +94,7 @@ func (h *AgentHandler) ListSandFS(w http.ResponseWriter, r *http.Request) {
 			Template:    sf.Template,
 			CreatedAt:   sf.CreatedAt,
 			Status:      sf.Status,
+			Frozen:      sf.Frozen,
 		})
 	}
 

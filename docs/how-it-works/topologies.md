@@ -37,10 +37,10 @@ sandlot ──UDS──► sandvmm ──KVM──► tinyVM (warden, PID 1)
 
 | Shape | Gateway | Nodes | etcd | sandns | Storage |
 |---|---|---|---|---|---|
-| [1. One machine — in-memory](#5-1-one-machine--in-memory-store) | 1 × single-node (MemoryStore) | co-located | — | — | local disk |
-| [2. One machine — etcd](#5-2-one-machine--etcd) | exec gateway + human gateway, co-located | co-located | local, single | — | local disk |
-| [3. Single gateway + N nodes](#5-3-single-gateway--n-nodes--etcd) | exec gateway + human gateway, co-located | N | on the GW host | — | shared FS |
-| [4. Multi-gateways + DNS](#5-4-production--multiple-gateways--dns) | 2+ exec gateway + 2+ human gateway | N | 3 hosts | sandns | shared FS |
+| [1. One machine — in-memory](#51-one-machine--in-memory-store) | 1 × single-node (MemoryStore) | co-located | — | — | local disk |
+| [2. One machine — etcd](#52-one-machine--etcd) | exec gateway + human gateway, co-located | co-located | local, single | — | local disk |
+| [3. Single gateway + N nodes](#53-single-gateway--n-nodes--etcd) | exec gateway + human gateway, co-located | N | on the GW host | — | shared FS |
+| [4. Multi-gateways + DNS](#54-production--multiple-gateways--dns) | 2+ exec gateway + 2+ human gateway | N | 3 hosts | sandns | shared FS |
 | [Kubernetes](#6-kubernetes) | any of the above, pod-packaged | DaemonSet | StatefulSet | optional | shared FS via PV |
 
 In the etcd shapes (2–4), SandFS volumes are often materialized from OCI

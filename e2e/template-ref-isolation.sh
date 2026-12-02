@@ -109,13 +109,20 @@ V_KEY=$(tc_json_val "$V_RESP" "api_key")
 [[ -n "$V_ID" && -n "$V_KEY" ]] || { fail "3.1: victim sandfs create failed: $V_RESP"; exit 1; }
 pass "3.1: victim sandfs $V_ID"
 
+# Template capture requires the explicit freeze state (it quiesces the volume
+# and runs the in-guest preparation sweep).
+FREEZE=$(tc_freeze_sandfs "$V_ID") || { fail "3.2: victim freeze failed: $FREEZE"; exit 1; }
+pass "3.2: victim frozen for template capture"
+
 SAVE=$(post_code "$HUMAN_URL/human/sandfs/$V_ID/save-template" "{\"template_ref\":\"$VICTIM_REF\"}")
 SAVE_CODE=${SAVE%% *}
-[[ "$SAVE_CODE" == "200" ]] || { fail "3.2: victim save-template returned $SAVE"; exit 1; }
+[[ "$SAVE_CODE" == "200" ]] || { fail "3.3: victim save-template returned $SAVE"; exit 1; }
 VICTIM_REF_FILE="$TEMPLATE_DIR/refs/refiso_victim_v1.overlay.json"
-[[ -f "$VICTIM_REF_FILE" ]] || { fail "3.2: victim ref file missing at $VICTIM_REF_FILE"; exit 1; }
+[[ -f "$VICTIM_REF_FILE" ]] || { fail "3.3: victim ref file missing at $VICTIM_REF_FILE"; exit 1; }
 VICTIM_LAYER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["layers"][0])' "$VICTIM_REF_FILE")
-pass "3.2: victim ref written (layer $VICTIM_LAYER)"
+pass "3.3: victim ref written (layer $VICTIM_LAYER)"
+tc_unfreeze_sandfs "$V_ID" >/dev/null || { fail "3.4: victim unfreeze failed"; exit 1; }
+pass "3.4: victim unfrozen"
 
 # ── Phase 4: attacker plants a trojan /bin/sh ───────────────────────
 log_step "4: attacker flat sandfs + trojan /bin/sh"
@@ -143,6 +150,8 @@ fi
 
 # ── Phase 5: both overwrite attempts must be refused ────────────────
 log_step "5: attacker save-template overwrite attempts"
+FREEZE=$(tc_freeze_sandfs "$A_ID") || { fail "5.0: attacker freeze failed: $FREEZE"; exit 1; }
+pass "5.0: attacker frozen for capture"
 for ref in "$COLLIDING_REF" "$VICTIM_REF"; do
     RESP=$(post_code "$HUMAN_URL/human/sandfs/$A_ID/save-template" "{\"template_ref\":\"$ref\"}")
     CODE=${RESP%% *}
@@ -173,6 +182,8 @@ then
 else
     fail "5.4: victim ref was modified by the attacker: $(cat "$VICTIM_REF_FILE")"
 fi
+tc_unfreeze_sandfs "$A_ID" >/dev/null || { fail "5.5: attacker unfreeze failed"; exit 1; }
+pass "5.5: attacker unfrozen"
 
 # ── Phase 6: victim overlay still serves the ORIGINAL template ──────
 log_step "6: victim overlay SandFS from $VICTIM_REF"

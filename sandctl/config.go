@@ -49,6 +49,10 @@ type Global struct {
 	HumanURL   string // human listener base URL
 	DNSAddr    string // DNS server address (no port → :53 implied)
 	Etcd       string // etcd client endpoint (pool / dns sticky)
+	// OpsTokenFile holds the PLAINTEXT ops bearer (the client artifact; the
+	// gateway's -ops-token-file holds only its digest). Required by
+	// `api sandfs freeze`, which refuses locally when it is unset.
+	OpsTokenFile string
 
 	// TLS for the HTTPS listeners and etcd. The client contract sets TLS=true
 	// together with https URLs; the CA is the PUBLIC trust anchor.
@@ -91,6 +95,23 @@ func (g Global) CertsDir() string { return filepath.Join(g.RunDir, "certs") }
 
 // AgentsFile is the local agent-key cache (0600, owned by the invoking user).
 func (g Global) AgentsFile() string { return filepath.Join(g.RunDir, "agents.json") }
+
+// OpsToken reads the PLAINTEXT ops bearer (surrounding whitespace ignored);
+// an unreadable or empty file is an error.
+func (g Global) OpsToken() (string, error) {
+	if g.OpsTokenFile == "" {
+		return "", fmt.Errorf("no --ops-token-file configured")
+	}
+	data, err := os.ReadFile(g.OpsTokenFile)
+	if err != nil {
+		return "", fmt.Errorf("read ops token file %s: %w", g.OpsTokenFile, err)
+	}
+	tok := strings.TrimSpace(string(data))
+	if tok == "" {
+		return "", fmt.Errorf("ops token file %s is empty", g.OpsTokenFile)
+	}
+	return tok, nil
+}
 
 // CertPath resolves a cert name under CertsDir (or an explicit path as-is).
 func (g Global) CertPath(name string) string {
@@ -163,6 +184,7 @@ func (g *Global) LoadEnv(explicitSet map[string]bool) error {
 	apply("human-url", "human_url", func(v string) { g.HumanURL = v })
 	apply("dns-addr", "dns_addr", func(v string) { g.DNSAddr = v })
 	apply("etcd", "etcd", func(v string) { g.Etcd = v })
+	apply("ops-token-file", "ops_token_file", func(v string) { g.OpsTokenFile = v })
 	apply("tls", "tls", func(v string) { g.TLS = v == "true" || v == "1" })
 	apply("ca", "ca", func(v string) { g.CA = v })
 	apply("client-cert", "client_cert", func(v string) { g.ClientCert = v })

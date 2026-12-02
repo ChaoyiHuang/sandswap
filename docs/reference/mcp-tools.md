@@ -101,7 +101,7 @@ document (or the guide text for `sandswap_guide`):
 | `file_mkdir`, `file_remove`, `file_rename` | `{"ok":true}` |
 | `exec_status` | `{"status","exit_code","stdout","stderr"}`; `status` is `running`/`done`/`killed`/`not_found`/`expired`, and `stdout`/`stderr` are the captured log tails. |
 | `exec_kill` | `{"status"}` — `killed`, `not_found` (idempotent: the exec is not in the registry), or `expired`. |
-| `list_sandfs` | `{"sandfs_list":[{"sandfs_id","name","description","template","created_at","status"?}]}` — `status` is present only for a non-active instance (template swap or deletion in progress). |
+| `list_sandfs` | `{"sandfs_list":[{"sandfs_id","name","description","template","created_at","status"?,"frozen"?}]}` — `status` is present only for a non-active instance (template swap or deletion in progress); `frozen` is present only while the instance is frozen for template capture. |
 | `sandswap_guide` | The rendered server instructions (plain text). |
 
 A `file_stat`/`file_list_dir` payload that is not valid JSON is returned
@@ -116,7 +116,8 @@ shapes appear there:
 
 1. **Structured resilience refusal** — JSON with `error`, `error_code`,
    `retryable`, and `retry_after_ms` (for example
-   `NO_AVAILABLE_SANDBOX`, `SHED_REBALANCE`, `OWNERSHIP_CONFLICT`). On
+   `NO_AVAILABLE_SANDBOX`, `SHED_REBALANCE`, `OWNERSHIP_CONFLICT`,
+   `SANDFS_FROZEN`). On
    `retryable: true`, retry the SAME request after `retry_after_ms`; do
    not modify the request body.
 2. **Named client-class refusal** — JSON with `error`, `error_code`,
@@ -140,12 +141,14 @@ cannot emit HTTP statuses, surfaces the same condition as a JSON-RPC
 
 ## JSON-RPC error codes
 
-On HTTP, missing/invalid keys receive `401` and `WWW-Authenticate: Bearer
-realm="sandswap"`; an invalid key also adds `error="invalid_token"`. The
-JSON body retains error code `-32001` and `id: null`: authentication runs
-before the request body is read. An unavailable identity store receives
-`503`, the same JSON-RPC error shape (`identity store unavailable`), and
-no authentication challenge. These errors use `Content-Type: application/json`.
+On HTTP, a request with no usable API key (`Authorization: Bearer` or
+`X-Sandswap-Api-Key`) receives `401` and `WWW-Authenticate: Bearer
+realm="sandswap"`; a key the identity store rejects also adds
+`error="invalid_token"`. The JSON body retains error code `-32001` and
+`id: null`: authentication runs before the request body is read. A request
+that presents a key while the identity store is unavailable receives `503`,
+the same JSON-RPC error shape (`identity store unavailable`), and no
+authentication challenge. These errors use `Content-Type: application/json`.
 This readiness error differs from load shedding: a load-shed `503` has
 `Retry-After` and no JSON-RPC body. Authenticated parse/body-limit errors
 remain HTTP `200` with the JSON-RPC codes below.

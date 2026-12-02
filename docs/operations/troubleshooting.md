@@ -16,7 +16,7 @@ concluding something is broken.
 `GET /stats` (on the human listener `:3100` in single-node and human modes —
 a classic gotcha for scripts probing `:3000`; an exec-mode gateway has no
 human listener and serves `/stats` on its agent listener `:3000` instead —
-gated by `-ops-token-file`, without which the endpoint is disabled)
+gated by `ops_token_file` / `-ops-token-file`, without which the endpoint is disabled)
 returns the full multi-gateway view: `curl -sk https://gw:3100/stats | jq .`.
 A healthy cluster looks like:
 

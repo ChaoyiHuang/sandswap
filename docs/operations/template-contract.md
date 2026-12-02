@@ -25,7 +25,7 @@ is what makes that possible; it is implemented once, in
 | 4 | Ownership inside the tree is irrelevant | materialization ignores tar uid/gid; the setgid store assigns the shared group. The TREE-level group is load-bearing — see §2.1: normalize grants the bits, the tree must carry the deployment's shared group for them to open anything |
 | 5 | Symlinks: tree-internal relative targets (absolute targets are rewritten at extraction) | extraction containment |
 | 6 | Device/FIFO/socket entries are not supported | inert under `nodev`; no template needs them |
-| 7 | Content that must stay private (SSH private keys, credentials) belongs in `home/` or `workspace/`, **never the read-only rootfs** | rootfs content is necessarily group-readable by the service identities |
+| 7 | Content that must stay private (SSH private keys, credentials) belongs in `home/` or `workspace/`, **never the read-only rootfs**. Capture enforces the common cases (§2.2): `home/`/`workspace/` contents are never copied and well-known credential paths fail the save. Arbitrary secrets that no path rule can recognize remain the author's responsibility | rootfs content is necessarily group-readable by the service identities |
 | 8 | **Group and other write bits are cleared** (the owner keeps write; sticky/setuid/setgid survive) | template trees are shared storage; a tenant-chmod'ed `0777` entry would let another local identity rewrite content every tenant executes. Flat materialization re-adds group write (the agent's shared-group path) but never other-write. |
 
 ## 2. Producing a conformant template
@@ -96,6 +96,31 @@ supplementary group and are never the tree's owner. Two consequences:
   the layer — run `template-tool normalize` on the source to fix it upstream.
 - Flat-template registration (`flat-templates/` scan) validates and warns (it does not
   refuse: flat seeding repairs modes at consume, so foreign content cannot brick startup).
+
+## 2.2 Template capture (freeze + save)
+
+`save-template` applies the private-content and credential policy on every
+save path (the human API and any future caller), implemented in
+`sandlot/provision/template` (rules shared with the gateway's freeze
+preparation through `common/templatepolicy`):
+
+- **Never copied**: the contents of top-level `home/` and `workspace/`. The
+  directory entries stay (the skeleton `workspace`, `home`, `home/agent` is
+  guaranteed). Guest-created private modes in those trees are therefore
+  neither exposed nor needed by the provision identity.
+- **Fail-closed credential denylist**: `/root/.ssh`, `/root/.aws`,
+  `/root/.config/gcloud`, `/root/.kube`, `/root/.gnupg`,
+  `/root/.docker/config.json`, `/root/.netrc`, `/root/.npmrc`,
+  `/root/.pypirc`, `/root/.git-credentials`, `/etc/apt/auth.conf`,
+  non-empty `/etc/apt/auth.conf.d`, non-empty `/etc/ssl/private`,
+  `/etc/ssh/ssh_host_*_key`, and any `.netrc` / `.git-credentials` elsewhere
+  in the copied subset. Stock base images ship the two `/etc` directories
+  EMPTY — that shape is accepted. `/etc/shadow` and `/etc/gshadow` are
+  explicitly allowed (every distro base carries them with locked hashes).
+- **Readability**: any other entry the provision identity cannot read or
+  traverse fails the save and is listed. The freeze preparation sweep widens
+  guest-created modes to the §1 contract (pruning the paths above, so no
+  secret is widened) — see [Ops API](../reference/ops-api.md#3-freeze-endpoint-template-capture).
 
 ## 3. Rootfs well-formedness: `template-tool validate`
 

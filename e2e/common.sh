@@ -471,6 +471,7 @@ tc_cleanup_deployed_artifacts() {
     # token gate reloads the file and revokes the token when it disappears.
     if [[ "${TC_OPS_TOKEN_MINTED:-}" == "1" && -n "${TC_OPS_TOKEN_FILE:-}" ]]; then
         rm -f "$TC_OPS_TOKEN_FILE" 2>/dev/null || true
+        [[ -z "${TC_OPS_TOKEN_HASH_FILE:-}" ]] || rm -f "$TC_OPS_TOKEN_HASH_FILE" 2>/dev/null || true
     fi
     # Never rmdir $DEPLOY_DIR itself (bind mount point / shared root).
 }
@@ -798,6 +799,50 @@ tc_create_agent_and_sandfs() {
 # Usage: tc_delete_sandfs <sandfs_id>
 tc_delete_sandfs() { ss_delete_sandfs "$HUMAN_URL" "$1"; }
 
+# tc_freeze_sandfs <sandfs_id> [force]
+# Freeze a flat SandFS for template capture. Freeze is an EXEC-PLANE ops
+# operation: the endpoint lives on the exec gateway's agent listener
+# (POST /ops/sandfs/{id}/freeze) behind the per-run ops token minted by
+# tc_start_gateway (TC_OPS_TOKEN_FILE/TC_OPS_TOKEN). There is no human-API
+# route. Prints the raw response body; returns non-zero on any non-2xx, with
+# the body on stderr.
+tc_freeze_sandfs() {
+    local id="$1" extra="${2:-}" body out code
+    body='{"on":true}'
+    [[ "$extra" == "force" ]] && body='{"on":true,"force":true}'
+    out=$(mktemp)
+    code=$(curl -s -m 180 $SS_CURL_TLS -o "$out" -w '%{http_code}' -X POST "$GATEWAY_URL/ops/sandfs/$id/freeze" \
+        -H "Authorization: Bearer $TC_OPS_TOKEN" \
+        -H "X-Sandswap-Ops-Token: $TC_OPS_TOKEN" \
+        -H 'Content-Type: application/json' -d "$body" 2>/dev/null || true)
+    if [[ "$code" != "200" ]]; then
+        echo "freeze $id failed (HTTP $code): $(cat "$out")" >&2
+        rm -f "$out"
+        return 1
+    fi
+    cat "$out"
+    rm -f "$out"
+}
+
+# tc_unfreeze_sandfs <sandfs_id>
+# Clear the freeze state so the sandfs accepts commands again (exec-plane ops
+# route, same auth as tc_freeze_sandfs).
+tc_unfreeze_sandfs() {
+    local id="$1" out code
+    out=$(mktemp)
+    code=$(curl -s -m 180 $SS_CURL_TLS -o "$out" -w '%{http_code}' -X POST "$GATEWAY_URL/ops/sandfs/$id/freeze" \
+        -H "Authorization: Bearer $TC_OPS_TOKEN" \
+        -H "X-Sandswap-Ops-Token: $TC_OPS_TOKEN" \
+        -H 'Content-Type: application/json' -d '{"on":false}' 2>/dev/null || true)
+    if [[ "$code" != "200" ]]; then
+        echo "unfreeze $id failed (HTTP $code): $(cat "$out")" >&2
+        rm -f "$out"
+        return 1
+    fi
+    cat "$out"
+    rm -f "$out"
+}
+
 # Aliases
 clean_environment() { tc_clean_environment "$@"; }
 gen_certs()               { tc_gen_certs "$@"; }
@@ -828,22 +873,28 @@ tc_start_gateway() {
     install -d -m 0700 -o "$SS_SERVICE_USER_GW" -g "$SS_SERVICE_USER_GW" \
         "$DEPLOY_DIR/state" 2>/dev/null || true
 
-    # Ops endpoints on an EXEC-mode agent listener are token-gated
-    # (-ops-token-file; empty flag = 404). The battery's pool-ready polls hit
-    # those endpoints, so every battery gateway carries a per-run token,
-    # exported for the ss_* stats helpers. Single-node/human modes ignore the
-    # flag entirely — harmless there. Mint once per run (idempotent).
+    # The agent listener's ops surface is credential-gated: the gateway
+    # reads the sha256 DIGEST file, the harness curls with the plaintext
+    # (TC_OPS_TOKEN). Mint once per run; re-derive the digest on every start.
     export TC_OPS_TOKEN_FILE="${TC_OPS_TOKEN_FILE:-$DEPLOY_DIR/ops.token}"
+    export TC_OPS_TOKEN_HASH_FILE="${TC_OPS_TOKEN_HASH_FILE:-$TC_OPS_TOKEN_FILE.sha256}"
     if [[ ! -s "$TC_OPS_TOKEN_FILE" ]]; then
-        (umask 027; openssl rand -hex 24 > "$TC_OPS_TOKEN_FILE") >/dev/null 2>&1 \
+        (umask 077; openssl rand -hex 24 > "$TC_OPS_TOKEN_FILE") >/dev/null 2>&1 \
             || { tc_log_error "ops token mint failed"; exit 1; }
-        chown "root:$SS_SERVICE_USER_GW" "$TC_OPS_TOKEN_FILE" 2>/dev/null || true
+        chown root:root "$TC_OPS_TOKEN_FILE" 2>/dev/null || true
+        chmod 0600 "$TC_OPS_TOKEN_FILE"
         # Minted here, so tc_cleanup_deployed_artifacts removes it again; a
         # file that was already there belongs to whoever put it there.
         TC_OPS_TOKEN_MINTED=1
     fi
+    # Hash the TRIMMED token (command substitution drops the newline openssl
+    # appends): TC_OPS_TOKEN below is the same trimmed value the gateway sees.
+    printf 'sha256:%s\n' "$(printf '%s' "$(cat "$TC_OPS_TOKEN_FILE")" | sha256sum | awk '{print $1}')" > "$TC_OPS_TOKEN_HASH_FILE" \
+        || { tc_log_error "ops token digest write failed: $TC_OPS_TOKEN_HASH_FILE"; exit 1; }
+    chown "root:$SS_SERVICE_USER_GW" "$TC_OPS_TOKEN_HASH_FILE" 2>/dev/null || true
+    chmod 0640 "$TC_OPS_TOKEN_HASH_FILE"
     export TC_OPS_TOKEN="$(cat "$TC_OPS_TOKEN_FILE")"
-    extra_flags+=(-ops-token-file "$TC_OPS_TOKEN_FILE")
+    extra_flags+=(-ops-token-file "$TC_OPS_TOKEN_HASH_FILE")
 
     # Dedicated-identity model: the gateway runs as the sandserv user (no
     # capabilities). The ss_service_exec call is backgrounded, so its exec

@@ -206,6 +206,22 @@ func RunSingleNodeMode(logger *slog.Logger, cfg *gwconfig.GatewayConfig) {
 	agentMux.Handle("/agent/file", fileHandler)
 	agentMux.HandleFunc("/agent/sandfs", agentHandler.ListSandFS)
 	agentMux.HandleFunc("/mcp", mcpServer.HandleHTTPRequest)
+	// Exec-plane ops surface on the agent listener, same endpoint and auth as
+	// a split exec gateway; without the ops token file it is absent
+	// (fail-closed). /stats and /metrics stay on the human listener here
+	// (fleet views behind the OIDC gate).
+	var freezeRoute http.Handler
+	if cfg.OpsTokenFile != "" {
+		gate, err := handler.NewOpsTokenGate(cfg.OpsTokenFile, logger)
+		if err != nil {
+			logger.Error("ops token gate failed to initialize; refusing to start", "path", cfg.OpsTokenFile, "error", err)
+			os.Exit(1)
+		}
+		freezeRoute = gate.Wrap(http.HandlerFunc(execHandler.HandleFreeze))
+	} else {
+		freezeRoute = http.HandlerFunc(handler.OpsEndpointsDisabled)
+	}
+	agentMux.Handle("/ops/sandfs/", freezeRoute)
 	// NOTE: /human/* and /stats are NOT registered on the agent listener.
 	// They are served on the human listener with authn middleware.
 	// Registering them here would bypass authentication (CRITICAL security fix).

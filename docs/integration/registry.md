@@ -62,12 +62,14 @@ only because the registry is on localhost.
 
 ## 3. The template lifecycle
 
-| Step | Endpoint (`:3100`) | sandctl |
+| Step | Endpoint | sandctl |
 |---|---|---|
-| Publish a local template | `POST /human/templates/{ref}/push` | `sandctl api template push <ref>` |
-| Pull into the storage plane's local store | `POST /human/templates/{ref}` | `sandctl api template pull <ref>` |
-| List what's cached locally | `GET /human/templates` | `sandctl api template list` |
-| Freeze a running flat SandFS first | `POST /human/sandfs/{id}/save-template` | `sandctl api sandfs save-template` |
+| Publish a local template | `POST /human/templates/{ref}/push` (human gateway) | `sandctl api template push <ref>` |
+| Pull into the storage plane's local store | `POST /human/templates/{ref}` (human gateway) | `sandctl api template pull <ref>` |
+| List what's cached locally | `GET /human/templates` (human gateway) | `sandctl api template list` |
+| Freeze a running flat SandFS first | `POST /ops/sandfs/{id}/freeze {"on":true}` (exec gateway agent listener, ops bearer) | `sandctl api sandfs freeze <id> --on` |
+| Capture the frozen SandFS | `POST /human/sandfs/{id}/save-template` (human gateway) | `sandctl api sandfs save-template` |
+| Resume after the capture | `POST /ops/sandfs/{id}/freeze {"on":false}` (exec gateway) | `sandctl api sandfs freeze <id> --off` |
 
 - **Push** uploads the template's layers as an OCI image manifest with the
   Sandswap artifact type (`application/vnd.sandswap.template.v1+json`).
@@ -94,9 +96,9 @@ only because the registry is on localhost.
 
 ## 4. Typical flows
 
-**Build here, run there**: save-template on deployment A (freezes a flat
-SandFS into A's store) → push `ref` to the registry → create a SandFS from
-`ref` on deployment B (auto-pull) → serve. Push accepts a `mode`
+**Build here, run there**: freeze + save-template on deployment A (captures
+a quiesced flat SandFS into A's store) → push `ref` to the registry → create
+a SandFS from `ref` on deployment B (auto-pull) → serve. Push accepts a `mode`
 (`sandctl api template push <ref> --mode=flat`) — a flat push/pull
 round-trips flat templates, and a flat SandFS created from a pulled flat
 ref materializes by streaming the blobs directly into its volume.

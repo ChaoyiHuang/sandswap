@@ -95,6 +95,16 @@ type snapshotRecord struct {
 	// Namespace is the record's tenancy label. Dropping it would move every
 	// namespaced record to `default` on the next load.
 	Namespace string `json:"namespace,omitempty"`
+	// Freeze state and the save-in-progress lock. Like Status, they must
+	// survive a restart: a frozen sandfs that comes back active would accept
+	// execs against a volume an operator believes is quiesced, and a save lock
+	// whose gateway died must keep blocking unfreeze until its deadline.
+	// Pointers keep the at-rest snapshot compact (nil omits the field and
+	// avoids the zero-timestamp omitempty trap for time.Time).
+	Frozen       bool       `json:"frozen,omitempty"`
+	FrozenAt     *time.Time `json:"frozen_at,omitempty"`
+	FreezeReason string     `json:"freeze_reason,omitempty"`
+	SaveLock     *SaveLock  `json:"save_lock,omitempty"`
 }
 
 // storeSnapshot is the envelope. SavedAt is informational only — never used
@@ -302,19 +312,23 @@ func (s *MemoryStore) restoreLocked(snap *storeSnapshot, volRoot string, logger 
 				logger.Warn("identity store snapshot: sandfs owner agent missing, keeping record", "sandfs_id", sr.ID, "agent_id", sr.AgentID)
 			}
 			s.sandfs[sr.ID] = &Record{
-				ID:          sr.ID,
-				AgentID:     sr.AgentID,
-				Name:        sr.Name,
-				Description: sr.Description,
-				RootFSPath:  sr.RootFSPath,
-				Template:    sr.Template,
-				Mode:        sr.Mode,
-				MinVCPUs:    sr.MinVCPUs,
-				MinMemoryMB: sr.MinMemoryMB,
-				CreatedAt:   sr.CreatedAt,
-				Status:      sr.Status,
-				VolumeEpoch: sr.VolumeEpoch,
-				Namespace:   sr.Namespace,
+				ID:           sr.ID,
+				AgentID:      sr.AgentID,
+				Name:         sr.Name,
+				Description:  sr.Description,
+				RootFSPath:   sr.RootFSPath,
+				Template:     sr.Template,
+				Mode:         sr.Mode,
+				MinVCPUs:     sr.MinVCPUs,
+				MinMemoryMB:  sr.MinMemoryMB,
+				CreatedAt:    sr.CreatedAt,
+				Status:       sr.Status,
+				VolumeEpoch:  sr.VolumeEpoch,
+				Namespace:    sr.Namespace,
+				Frozen:       sr.Frozen,
+				FrozenAt:     sr.FrozenAt,
+				FreezeReason: sr.FreezeReason,
+				SaveLock:     sr.SaveLock,
 			}
 			if sr.AgentID != "" {
 				s.sandfsByAgent[sr.AgentID] = append(s.sandfsByAgent[sr.AgentID], sr.ID)
@@ -371,19 +385,23 @@ func (s *MemoryStore) snapshotLocked() *storeSnapshot {
 	sort.Slice(snap.Agents, func(i, j int) bool { return snap.Agents[i].AgentID < snap.Agents[j].AgentID })
 	for _, r := range s.sandfs {
 		snap.SandFS = append(snap.SandFS, snapshotRecord{
-			ID:          r.ID,
-			AgentID:     r.AgentID,
-			Name:        r.Name,
-			Description: r.Description,
-			RootFSPath:  r.RootFSPath,
-			Template:    r.Template,
-			Mode:        r.Mode,
-			MinVCPUs:    r.MinVCPUs,
-			MinMemoryMB: r.MinMemoryMB,
-			CreatedAt:   r.CreatedAt,
-			Status:      r.Status,
-			VolumeEpoch: r.VolumeEpoch,
-			Namespace:   r.Namespace,
+			ID:           r.ID,
+			AgentID:      r.AgentID,
+			Name:         r.Name,
+			Description:  r.Description,
+			RootFSPath:   r.RootFSPath,
+			Template:     r.Template,
+			Mode:         r.Mode,
+			MinVCPUs:     r.MinVCPUs,
+			MinMemoryMB:  r.MinMemoryMB,
+			CreatedAt:    r.CreatedAt,
+			Status:       r.Status,
+			VolumeEpoch:  r.VolumeEpoch,
+			Namespace:    r.Namespace,
+			Frozen:       r.Frozen,
+			FrozenAt:     r.FrozenAt,
+			FreezeReason: r.FreezeReason,
+			SaveLock:     r.SaveLock,
 		})
 	}
 	sort.Slice(snap.SandFS, func(i, j int) bool { return snap.SandFS[i].ID < snap.SandFS[j].ID })
