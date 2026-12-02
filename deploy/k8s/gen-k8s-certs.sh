@@ -43,6 +43,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 CERT_DIR="$ROOT/output/k8s-certs"
 DAYS="${CERT_DAYS:-365}"
+# Explicit identifiers keep strict TLS verification independent of openssl.cnf.
+LEAF_ID_EXT='\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer'
 
 # Node identities to mint stream client pairs for. Explicit list wins (deploys
 # on a host whose kubectl context is not the target cluster); otherwise ask the
@@ -126,6 +128,9 @@ openssl req -new -x509 -days "$DAYS" -nodes \
     -keyout "$CERT_DIR/ca.key" \
     -out "$CERT_DIR/ca.crt" \
     -subj "/O=Sandswap/CN=Sandswap Internal CA" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "subjectKeyIdentifier=hash" \
     2>/dev/null
 
 echo "  Generating etcd CA..." >&2
@@ -134,6 +139,9 @@ openssl req -new -x509 -days "$DAYS" -nodes \
     -keyout "$CERT_DIR/ca-etcd.key" \
     -out "$CERT_DIR/ca-etcd.crt" \
     -subj "/O=Sandswap/CN=Sandswap etcd CA" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "subjectKeyIdentifier=hash" \
     2>/dev/null
 
 # ── etcd server cert ───────────────────────────────────────────────
@@ -149,7 +157,7 @@ openssl x509 -req -days "$DAYS" \
     -CA "$CERT_DIR/ca-etcd.crt" -CAkey "$CERT_DIR/ca-etcd.key" -CAcreateserial \
     -in "$CERT_DIR/etcd-server.csr" \
     -out "$CERT_DIR/etcd-server.crt" \
-    -extfile <(printf "subjectAltName=DNS:$ETCD_HOST,DNS:etcd-0,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth") \
+    -extfile <(printf "subjectAltName=DNS:$ETCD_HOST,DNS:etcd-0,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth${LEAF_ID_EXT}") \
     2>/dev/null
 
 # ── etcd client cert (for gateway/sandlot to connect to etcd) ─────
@@ -165,7 +173,7 @@ openssl x509 -req -days "$DAYS" \
     -CA "$CERT_DIR/ca-etcd.crt" -CAkey "$CERT_DIR/ca-etcd.key" -CAcreateserial \
     -in "$CERT_DIR/etcd-client.csr" \
     -out "$CERT_DIR/etcd-client.crt" \
-    -extfile <(printf "extendedKeyUsage=clientAuth") \
+    -extfile <(printf "extendedKeyUsage=clientAuth${LEAF_ID_EXT}") \
     2>/dev/null
 
 # ── Gateway stream server cert (gRPC mTLS) ────────────────────────
@@ -184,7 +192,7 @@ openssl x509 -req -days "$DAYS" \
     -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" -CAcreateserial \
     -in "$CERT_DIR/gateway-stream.csr" \
     -out "$CERT_DIR/gateway-stream.crt" \
-    -extfile <(printf "subjectAltName=DNS:$GW_STREAM_HOST,DNS:$GW_POD_WILDCARD,DNS:$GW_HUMAN_HOST,DNS:*.gateway-human.sandswap.svc.cluster.local,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth") \
+    -extfile <(printf "subjectAltName=DNS:$GW_STREAM_HOST,DNS:$GW_POD_WILDCARD,DNS:$GW_HUMAN_HOST,DNS:*.gateway-human.sandswap.svc.cluster.local,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth${LEAF_ID_EXT}") \
     2>/dev/null
 
 # ── Gateway MCP server cert (HTTP TLS) ────────────────────────────
@@ -200,7 +208,7 @@ openssl x509 -req -days "$DAYS" \
     -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" -CAcreateserial \
     -in "$CERT_DIR/gateway-agent.csr" \
     -out "$CERT_DIR/gateway-agent.crt" \
-    -extfile <(printf "subjectAltName=DNS:$GW_MCP_HOST,DNS:$GW_POD_WILDCARD,DNS:$SANDFS_WILDCARD,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth") \
+    -extfile <(printf "subjectAltName=DNS:$GW_MCP_HOST,DNS:$GW_POD_WILDCARD,DNS:$SANDFS_WILDCARD,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth${LEAF_ID_EXT}") \
     2>/dev/null
 
 # ── Gateway admin server cert (HTTP TLS for /human/* endpoints) ───
@@ -216,7 +224,7 @@ openssl x509 -req -days "$DAYS" \
     -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" -CAcreateserial \
     -in "$CERT_DIR/gateway-human.csr" \
     -out "$CERT_DIR/gateway-human.crt" \
-    -extfile <(printf "subjectAltName=DNS:$GW_HUMAN_HOST,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth") \
+    -extfile <(printf "subjectAltName=DNS:$GW_HUMAN_HOST,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth${LEAF_ID_EXT}") \
     2>/dev/null
 
 # ── Sandlot client certs — ONE PER NODE (mTLS for gRPC stream) ────
@@ -242,7 +250,7 @@ mint_client_pair() { # <cert-base-name> <CN> <roles-csv>
         -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" -CAcreateserial \
         -in "$CERT_DIR/${base}.csr" \
         -out "$CERT_DIR/${base}.crt" \
-        -extfile <(printf "extendedKeyUsage=clientAuth\nsubjectAltName=%s" "$san") \
+        -extfile <(printf "extendedKeyUsage=clientAuth\nsubjectAltName=%s${LEAF_ID_EXT}" "$san") \
         2>/dev/null
 }
 NODE_SECRETS=()   # "<secret-name> <cert-base>" per minted pair

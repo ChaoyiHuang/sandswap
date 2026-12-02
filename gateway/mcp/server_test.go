@@ -437,15 +437,76 @@ func TestHandleHTTPRequest_MethodNotAllowed(t *testing.T) {
 	}
 }
 
-// TestHandleHTTPRequest_MissingAPIKey verifies a missing API key yields -32001.
-func TestHandleHTTPRequest_MissingAPIKey(t *testing.T) {
-	env := newTestEnv(t)
-	w := doMCPRequest(t, env, "", `{"jsonrpc":"2.0","id":1,"method":"ping"}`)
+// Unauthenticated requests must fail at HTTP level before parsing the body.
+func TestHandleHTTPRequest_Unauthorized(t *testing.T) {
+	for _, tc := range []struct {
+		name, header, key, challenge string
+		storeUnavailable             bool
+	}{
+		{"missing", "", "", `Bearer realm="sandswap"`, false},
+		{"invalid-bearer", "Authorization", "Bearer sk-invalid", `Bearer realm="sandswap", error="invalid_token"`, false},
+		{"invalid-custom", "X-Sandswap-Api-Key", "sk-invalid", `Bearer realm="sandswap", error="invalid_token"`, false},
+		{"missing-unready", "", "", `Bearer realm="sandswap"`, true},
+	} {
+		for _, body := range []struct{ name, value string }{
+			{"valid-json", `{"jsonrpc":"2.0","id":1,"method":"ping"}`},
+			{"malformed-json", `{not valid json`},
+		} {
+			t.Run(tc.name+"/"+body.name, func(t *testing.T) {
+				env := newTestEnv(t)
+				if tc.storeUnavailable {
+					env.server.identityStore = nil
+				}
+				req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body.value))
+				if tc.header != "" {
+					req.Header.Set(tc.header, tc.key)
+				}
+				w := httptest.NewRecorder()
+				env.server.HandleHTTPRequest(w, req)
+				if w.Code != http.StatusUnauthorized {
+					t.Fatalf("status = %d, want 401", w.Code)
+				}
+				if got := w.Header().Get("WWW-Authenticate"); got != tc.challenge {
+					t.Fatalf("challenge = %q, want %q", got, tc.challenge)
+				}
+				assertPreAuthError(t, w)
+			})
+		}
+	}
+}
 
+func assertPreAuthError(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	if got := w.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q", got)
+	}
 	var resp jsonRPCResponse
-	json.Unmarshal(w.Body.Bytes(), &resp)
-	if resp.Error == nil || resp.Error.Code != -32001 {
-		t.Errorf("expected -32001 missing api key, got: %+v", resp.Error)
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.JSONRPC != "2.0" || string(resp.ID) != "null" || resp.Error == nil || resp.Error.Code != -32001 {
+		t.Fatalf("unexpected pre-auth wire response: %s", w.Body.String())
+	}
+}
+
+// Unready authentication must be a transport failure, not an invalid-key challenge.
+func TestHandleHTTPRequest_IdentityStoreUnavailable(t *testing.T) {
+	env := newTestEnv(t)
+	env.server.identityStore = nil
+	w := doMCPRequest(t, env, env.agentKey, `{not valid json`)
+	assertPreAuthError(t, w)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", w.Code)
+	}
+	if w.Header().Get("WWW-Authenticate") != "" {
+		t.Fatal("unavailable store must not challenge valid credentials")
+	}
+	var resp jsonRPCResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Error == nil || resp.Error.Code != -32001 || resp.Error.Message != "identity store unavailable" {
+		t.Fatalf("unexpected error: %+v", resp.Error)
 	}
 }
 
@@ -453,6 +514,10 @@ func TestHandleHTTPRequest_MissingAPIKey(t *testing.T) {
 func TestHandleHTTPRequest_ParseError(t *testing.T) {
 	env := newTestEnv(t)
 	w := doMCPRequest(t, env, env.agentKey, `{not valid json`)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
 
 	var resp jsonRPCResponse
 	json.Unmarshal(w.Body.Bytes(), &resp)
@@ -465,6 +530,9 @@ func TestHandleHTTPRequest_ParseError(t *testing.T) {
 func TestHandleHTTPRequest_Ping(t *testing.T) {
 	env := newTestEnv(t)
 	w := doMCPRequest(t, env, env.agentKey, `{"jsonrpc":"2.0","id":1,"method":"ping"}`)
+	if w.Code != http.StatusOK || w.Header().Get("WWW-Authenticate") != "" {
+		t.Fatalf("valid key must return 200 without a challenge: %d %v", w.Code, w.Header())
+	}
 
 	var resp jsonRPCResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
@@ -586,6 +654,10 @@ func TestHandleHTTPRequest_BodyLimit(t *testing.T) {
 	w := httptest.NewRecorder()
 	env.server.HandleHTTPRequest(w, req)
 
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+
 	var resp jsonRPCResponse
 	json.Unmarshal(w.Body.Bytes(), &resp)
 	// an OVERSIZE body is answered distinctly from a parse error —
@@ -610,6 +682,10 @@ func TestHandleHTTPRequest_APIKeyFromCustomHeader(t *testing.T) {
 	req.Header.Set("X-Sandswap-Api-Key", env.agentKey)
 	w := httptest.NewRecorder()
 	env.server.HandleHTTPRequest(w, req)
+
+	if w.Code != http.StatusOK || w.Header().Get("WWW-Authenticate") != "" {
+		t.Fatalf("valid custom key must return 200 without a challenge: %d %v", w.Code, w.Header())
+	}
 
 	var resp jsonRPCResponse
 	json.Unmarshal(w.Body.Bytes(), &resp)

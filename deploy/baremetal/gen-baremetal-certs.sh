@@ -56,6 +56,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DAYS="${CERT_DAYS:-365}"
+# Explicit identifiers keep strict TLS verification independent of openssl.cnf.
+LEAF_ID_EXT='\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer'
 
 # Parse arguments: an optional positional cert dir + optional flags (in any
 # order). The CN of the PRIMARY client pair is the node id this host's sandlot
@@ -147,6 +149,9 @@ openssl req -new -x509 -days "$DAYS" -nodes \
     -keyout "$CERT_DIR/ca.key" \
     -out "$CERT_DIR/ca.crt" \
     -subj "/O=Sandswap/CN=Sandswap Internal CA" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "subjectKeyIdentifier=hash" \
     2>/dev/null
 
 # ── etcd server cert ───────────────────────────────────────────────
@@ -179,7 +184,7 @@ openssl x509 -req -days "$DAYS" \
     -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" -CAcreateserial \
     -in "$CERT_DIR/etcd-server.csr" \
     -out "$CERT_DIR/etcd-server.crt" \
-    -extfile <(printf "subjectAltName=DNS:localhost,IP:127.0.0.1${ETCD_EXTRA_SAN}\nextendedKeyUsage=serverAuth") \
+    -extfile <(printf "subjectAltName=DNS:localhost,IP:127.0.0.1${ETCD_EXTRA_SAN}\nextendedKeyUsage=serverAuth${LEAF_ID_EXT}") \
     2>/dev/null
 
 # ── etcd client cert (for gateway/sandlot/sandns to connect to etcd) ─────
@@ -195,7 +200,7 @@ openssl x509 -req -days "$DAYS" \
     -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" -CAcreateserial \
     -in "$CERT_DIR/etcd-client.csr" \
     -out "$CERT_DIR/etcd-client.crt" \
-    -extfile <(printf "extendedKeyUsage=clientAuth") \
+    -extfile <(printf "extendedKeyUsage=clientAuth${LEAF_ID_EXT}") \
     2>/dev/null
 
 # ── Gateway stream server cert (gRPC mTLS) ────────────────────────
@@ -211,7 +216,7 @@ openssl x509 -req -days "$DAYS" \
     -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" -CAcreateserial \
     -in "$CERT_DIR/stream.csr" \
     -out "$CERT_DIR/stream.crt" \
-    -extfile <(printf "subjectAltName=${STREAM_SAN}\nextendedKeyUsage=serverAuth") \
+    -extfile <(printf "subjectAltName=${STREAM_SAN}\nextendedKeyUsage=serverAuth${LEAF_ID_EXT}") \
     2>/dev/null
 
 # ── Gateway MCP server cert (HTTP TLS) ────────────────────────────
@@ -227,7 +232,7 @@ openssl x509 -req -days "$DAYS" \
     -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" -CAcreateserial \
     -in "$CERT_DIR/mcp.csr" \
     -out "$CERT_DIR/mcp.crt" \
-    -extfile <(printf "subjectAltName=${MCP_SAN}\nextendedKeyUsage=serverAuth") \
+    -extfile <(printf "subjectAltName=${MCP_SAN}\nextendedKeyUsage=serverAuth${LEAF_ID_EXT}") \
     2>/dev/null
 
 # ── Gateway human server cert (HTTP TLS for /human/* endpoints) ───
@@ -243,7 +248,7 @@ openssl x509 -req -days "$DAYS" \
     -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" -CAcreateserial \
     -in "$CERT_DIR/human.csr" \
     -out "$CERT_DIR/human.crt" \
-    -extfile <(printf "subjectAltName=${HUMAN_SAN}\nextendedKeyUsage=serverAuth") \
+    -extfile <(printf "subjectAltName=${HUMAN_SAN}\nextendedKeyUsage=serverAuth${LEAF_ID_EXT}") \
     2>/dev/null
 
 # Also create admin.crt/key as symlink alias for backward compatibility
@@ -266,7 +271,7 @@ openssl x509 -req -days "$DAYS" \
     -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" -CAcreateserial \
     -in "$CERT_DIR/sandlot.csr" \
     -out "$CERT_DIR/sandlot.crt" \
-    -extfile <(printf "extendedKeyUsage=clientAuth\nsubjectAltName=%s" "$CLIENT_ROLE_SAN") \
+    -extfile <(printf "extendedKeyUsage=clientAuth\nsubjectAltName=%s${LEAF_ID_EXT}" "$CLIENT_ROLE_SAN") \
     2>/dev/null
 
 # ── Extra per-node client certs (--client-cn, repeatable) ─────────
@@ -291,7 +296,7 @@ for spec in ${CLIENT_CN_EXTRA[@]+"${CLIENT_CN_EXTRA[@]}"}; do
         -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" -CAcreateserial \
         -in "$CERT_DIR/sandlot-${cn}.csr" \
         -out "$CERT_DIR/sandlot-${cn}.crt" \
-        -extfile <(printf "extendedKeyUsage=clientAuth\nsubjectAltName=%s" "$san") \
+        -extfile <(printf "extendedKeyUsage=clientAuth\nsubjectAltName=%s${LEAF_ID_EXT}" "$san") \
         2>/dev/null
 done
 

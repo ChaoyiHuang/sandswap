@@ -67,6 +67,12 @@ PROV_CERT_BASE="sandlot-${PROV_NODE_ID}"
 # keeps the default role/exec.
 SANDLOT_NODE_ID="$EXEC_CERT_CN" \
     bash "$GEN" "$STAGE" --client-cn "${PROV_NODE_ID}:prov" >/dev/null 2>&1 || { tc_fail "cert generation failed"; exit 1; }
+for leaf in "$STAGE"/*.crt; do
+    [[ "$(basename "$leaf")" == ca.crt ]] && continue
+    openssl verify -x509_strict -CAfile "$STAGE/ca.crt" "$leaf" || {
+        tc_fail "strict certificate verification failed: $(basename "$leaf")"; exit 1;
+    }
+done
 NEW_ETCD=$(fp "$STAGE/etcd-server.crt")
 [[ "$NEW_ETCD" != "$BEFORE_ETCD" ]] || { tc_fail "generator produced the SAME etcd cert (rotation is a no-op?)"; exit 1; }
 tc_pass "new PKI generated (etcd ${NEW_ETCD:0:16}… ≠ baseline)"

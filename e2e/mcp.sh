@@ -69,6 +69,13 @@ log_section "Phase 2: Start Gateway + Sandlot"
 # ══════════════════════════════════════════════════════════════════
 
 tc_start_gateway
+tc_wait_health
+AUTH_STATUS=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' \
+    -X POST "$GATEWAY_URL/mcp" -H 'Content-Type: application/json' \
+    -H 'Authorization: Bearer invalid-mcp-test-key' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"ping"}')
+[[ "$AUTH_STATUS" == 401 ]] || { log_error "wrong MCP key returned HTTP $AUTH_STATUS, want 401"; exit 1; }
+log_pass "wrong MCP key rejected with HTTP 401"
 tc_attach_vsockguard
 tc_start_sandlot
 tc_wait_health
