@@ -231,7 +231,7 @@ output/sandctl api execute --agent "$CLAUDE_CODE_AGENT_ID" --sandfs "$CLAUDE_COD
 The second call is several times cheaper, on the identical Sandswap path.
 That difference is **process startup inside the guest** (the interpreters
 and tools the first call starts), not Sandswap — and it is the whole story
-of making an agent fast here (Step 9).
+of what a tool call costs here (Step 9).
 
 ## Step 6 — Seed the demo task
 
@@ -309,54 +309,43 @@ python3 examples/claude-code/analyze_session.py             # newest TASK.md ses
 python3 examples/claude-code/analyze_session.py <session.jsonl>
 ```
 
-The analyzer prints the coding loop, the model-response intervals, and tool
-execution by layer. It includes the initial prompt wait, groups streamed
-blocks by provider message ID, and counts parallel tool waits once. Each
-client interval starts at its own recorded `tool_use` and ends at its result.
-Tools can run while later model blocks arrive, so the additive task breakdown
-counts only tool wait **after model emission**. Table 3 separately sums
-individual client intervals, which can overlap model time and double-count
-parallel calls.
+The analyzer rebuilds the turn from the transcript as thinking→tool rounds
+and answers one question: **of the turn's wall clock, how much waited on the
+LLM and how much on the tools — and within the tool wait, how much is
+Sandswap?** It includes the initial prompt wait, groups streamed blocks by
+provider message ID, and counts parallel tool waits once; the additive
+breakdown books tool wait only **after** the model's last block, so the
+parts sum to the turn.
 
-For `execute`, the gateway reports gateway, sandlot and guest durations. The
-analyzer measures 30 `sh -c :` calls on the same sandbox to estimate the guest
-process-start floor. Without usable sandbox exports or a reachable gateway,
-it prints `NOT MEASURED` with the reason instead of assuming a baseline.
-Certificate and hostname verification remain enabled; set `NODE_EXTRA_CA_CERTS`
-to the deployment CA and `CLAUDE_CODE_SANDBOX_MCP_URL` to the actual endpoint.
+Within the tool wait, `execute` reports the gateway's own stage timings
+(gateway / sandlot / guest exec), and the analyzer additionally measures the
+median of 30 `sh -c :` calls on the same sandbox as the guest process-start
+floor — the part of every exec Sandswap charges for. Without usable sandbox
+exports or a reachable gateway it prints `NOT MEASURED` with the reason
+instead of assuming a baseline; set `NODE_EXTRA_CA_CERTS` to the deployment
+CA and `CLAUDE_CODE_SANDBOX_MCP_URL` to the actual endpoint.
 
-**Timing boundaries.** Client time minus gateway time is a residual containing
-client scheduling, serialization, connection handling and transport. It is
-not an independently measured network RTT or TLS handshake. File/list tools
-have no separate server timing fields, so their client intervals cannot be
-attributed wholly to Sandswap. Model API time includes the external provider
-path even when Claude Code and Sandswap share a host.
-
-For repeatable comparisons, record client/server placement, virtualization,
-transport (HTTP/HTTPS, direct/SSH), connection reuse, model/version, task and
-sandbox template. Measure network RTT separately if attributing network cost.
-A Mac→SSH→remote-host run is a useful integration check, but its client/tool
-ratios are specific to that network path. Do not compare them directly with
-a same-host server-latency benchmark.
+Two boundaries when reading the numbers: client time minus gateway time is a
+residual (client scheduling, serialization, transport — not a measured
+network RTT), and file/list tools report no server timings, so their client
+intervals are not booked as Sandswap's. Model API time includes the external
+provider path even when Claude Code and Sandswap share a host.
 
 ### Bare metal
 
-On 2026-11-29, the interactive steps 7–8 ran three times on the SandSwap host
-using Claude Code 2.1.77 and GLM-5.3-flash, with source `b9a66cf` and the
-reviewed printing-only analyzer patch. Tables 1–3 show the first run; all
-three results appear below. The normal project settings allowed local `Read`
-of `TASK.md`; all sandbox work used MCP. The first run made five successful
-MCP calls. In all three runs, the five original tests remained unchanged and
-passed, independent function checks passed, and `fix calc` was committed
-with a clean worktree.
-
-The host had two Xeon Gold 6248R CPUs (48 cores / 96 threads), Linux
-`6.8.0-149-generic`, and no host virtualization. The single-node deployment
-used a `medium:3` pool (4 vCPUs / 1 GiB per VM) and flat Ubuntu 24.04 SandFS.
-MCP connected to `https://localhost:3000/mcp` with CA/hostname verification;
-the model endpoint remained external. A passive loopback capture confirmed
-reuse of one TCP connection for the MCP calls within each run. CPU
-affinity/cache state were not controlled.
+On 2026-11-29, the interactive steps 7–8 ran three times on the Sandswap
+host — bare metal (two Xeon Gold 6248R, Linux `6.8.0-149-generic`), Claude
+Code 2.1.77, GLM-5.3-flash, source `b9a66cf`, single-node `medium:3` pool,
+flat Ubuntu 24.04 SandFS, MCP over `https://localhost:3000/mcp` with
+CA/hostname verification, model endpoint external. Local `Read` of `TASK.md`
+used the normal project settings; all sandbox work used MCP. In all three
+runs the task completed: suite green, function checks passed, `fix calc`
+committed with a clean worktree. Tables 1–3 show the first run — and that is
+the headline: a **28.13 s turn, 27.79 s (98.8%) of it waiting on the LLM,
+0.34 s (1.2%) on tools**, of which only ~3 ms per execute is Sandswap
+itself, the rest the guest commands the model chose to run. The other two
+runs landed the same way (LLM 97–99%, Sandswap overhead 3.2–3.4 ms per
+execute).
 
 **Table 1 — the loop, in time order.** The local prompt read, then the sandbox coding loop.
 
@@ -442,86 +431,23 @@ call  tool            client  residual   gateway  dispatch  exec floor   command
   charged to Sandswap; 'command' = exec − floor.
 ```
 
-The description columns quote the model: its final text says three executes,
-but the recorded tool events contain **two**. The tables use the recorded
-calls and timings, not the model's own count.
-
-The three consecutive runs reset the same seed and used the same prompt,
-model and settings. All passed; the slower third run is included. Values
-are rounded independently. Run 3 also read `tests/test_calc.py`, so its six
-MCP calls are not the same tool mix as the first two runs' five calls.
-
-| Run | Turn / LLM (s) | Exclusive tool wait (s) | MCP client intervals, summed (s) | `core.py` read (ms) |
-|-----|----------------|-------------------------|----------------------------------|--------------------|
-| 1 (Tables 1–3) | 28.13 / 27.79 | 0.34 | 0.32 | 52 |
-| 2 | 30.87 / 30.59 | 0.29 | 0.28 | 56 |
-| 3 | 33.42 / 32.54 | 0.89 | 1.42 | 543 |
-
-**Why a file read can look slow.** Aligning the transcript with passive
-loopback TCP timestamps gives the following breakdown for `core.py`.
-Request→response includes transport and server work; it is not an isolated
-file-I/O timer. Each request reused the established TLS connection.
-
-| Run | `tool_use`→request (ms) | Request→response (ms) | Response→`tool_result` (ms) |
-|-----|------------------------|-----------------------|----------------------------|
-| 1 | 48.8 | 2.3 | 0.9 |
-| 2 | 52.0 | 2.3 | 1.7 |
-| 3 | 538.6 | 2.4 | 1.9 |
-
-Most of these client intervals elapsed before the HTTP request was sent.
-The **536 ms** is the difference between two `tool_use` row timestamps in
-Claude Code's transcript (the `core.py` and `test_calc.py` reads). It is a
-client-side model-streaming interval, not a gateway timer or HTTP round trip;
-it does not prove that Claude Code waited for an incomplete tool block. The
-**543 ms** is the first read's full client interval: 538.6 ms before sending,
-2.4 ms request→response, and 1.9 ms until the recorded result. The reused
-connection had no new TLS handshake for this request. File reads expose no
-separate gateway duration, so 2.4 ms is a captured request→response interval,
-not an exact measurement of gateway processing. These observations do not
-show a hundreds-of-milliseconds file-read delay inside Sandswap. The earlier
-2026-11-28 sample's **187 ms** was a real transcript interval, but had no
-packet capture; its precise cause remains unknown.
-
-A separate standard-library HTTPS client repeatedly read the original
-317-byte `calc/core.py` through MCP and directly through `/agent/file`.
-The table reports median / nearest-rank P95 in ms; each response's bytes
-were checked, with zero errors. The burst cases alternated MCP and direct
-requests (five warmups per route excluded). New-TLS samples include a fresh
-TCP/TLS connection per read; reused samples keep one connection. Idle
-samples use `execute(:)` followed by 1.1 s idle before each read.
-
-| Condition | Samples per route | MCP median / P95 (ms) | Direct API median / P95 (ms) |
-|-----------|-------------------|-----------------------|------------------------------|
-| Reused TLS, consecutive reads | 100 | 0.55 / 0.58 | 0.52 / 0.56 |
-| New TLS connection per read | 100 | 2.85 / 2.91 | 2.81 / 2.87 |
-| Reused TLS, after execute + idle | 20 | 1.70 / 2.40 | 1.84 / 2.08 |
-
-These controlled reads did not reproduce a 187 ms server-path delay. They
-measure HTTP calls without the model or Claude Code scheduling, so they
-must not replace the interactive tool intervals. The earlier 0.49 s tool
-wait and this round's 0.29–0.89 s include command execution and client waits,
-not just Sandswap overhead. Run 3's first execute alone spent 603.6 ms before
-sending its request (92.6 ms request→response). Its server-reported
-`gateway_duration_ns` was **92.244198 ms**, including guest command work,
-measured from entry to `ExecuteDirect` through construction of its result;
-it excludes the outer HTTP/MCP handling and response encoding. Table 3's
-`gateway` column is only gateway duration minus sandlot duration, not this
-whole server-side interval. Overlapping model/tool time is counted once in
-exclusive wait. The measured guest shell floor remained
-2.5 ms (30 probes per run); estimated server overhead was 3.2–3.4 ms per
-execute, excluding commands, file/list calls and client residual. These
-measurements explain why faster guest execution need not translate into a
-proportional reduction in the complete agent loop.
+That split is the takeaway, and it matches the Step 5 observation at full
+scale: the loop is LLM-bound, so the way to make an agent faster is fewer,
+bigger tool calls (one survey `execute`, one test-and-commit `execute` — the
+shape `TASK.md` asks for), which removes whole LLM round trips. And with the
+tool share of the turn about 1%, the sandbox occupies host resources for
+only a sliver of each turn — the same host has room for many more agents,
+and between calls the same tinyVM is free for other agents to reuse, which
+is what keeps every agent's sandbox cost down.
 
 ### Nested virtualization
 
-The reviewer supplied the [complete regenerated output](https://github.com/ChaoyiHuang/sandswap/pull/71#issuecomment-7275454239)
-for the upstream interactive Ubuntu-template run recorded on 2026-11-24:
-Claude Code **2.1.318**, model **GLM-5.4**, local `Read` of `TASK.md` and six
-MCP calls. Both environment sections use the analyzer at `e5bc0ef`. For this
-nested output, the reviewer injected the original run's recorded 30-call
-median exec floor, **8.7 ms**; it was not remeasured because that sandbox no
-longer exists.
+The same task on a nested-virtualization host (2026-11-24, Claude Code
+**2.1.318**, model **GLM-5.4**, analyzer at `e5bc0ef`): local `Read` of
+`TASK.md`, six MCP calls. The exec floor, **8.7 ms**, is the
+original run's recorded 30-call median, injected rather than remeasured —
+that sandbox no longer exists. The contrast holds under nesting: a 75.29 s
+turn, **74.65 s (99.1%) of it waiting on the LLM**, 0.64 s (0.8%) on tools.
 
 **Table 1 — the loop, in time order.** Each model response followed by its tools.
 
@@ -608,10 +534,9 @@ call  tool            client  residual   gateway  dispatch  exec floor   command
   charged to Sandswap; 'command' = exec − floor.
 ```
 
-Both table sets now use the corrected accounting. The nested server-overhead
-estimate covers measured executes only; file/list client intervals are not
-booked as server time. The hosts, Claude Code versions and models differ, so
-task totals do not isolate the effect of virtualization.
+The hosts, Claude Code versions and models differ between the two table
+sets, so task totals do not isolate the effect of virtualization; what
+carries over is the split — the LLM owns ~99% of the turn in both.
 
 ## Step 10 — Clean up
 
