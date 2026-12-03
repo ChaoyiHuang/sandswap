@@ -228,7 +228,7 @@ echo "  ✓ /etc/sandswap removed"
 
 # ── 7. Remove binaries ──────────────────────────────────────────────
 echo "[7/11] Binaries"
-for bin in sandswap-gateway sandswap-sandlot sandswap-sandvmm sandns vsockguardctl sandswap-setup-network; do
+for bin in sandswap-gateway sandswap-sandlot sandswap-sandvmm sandns vsockguardctl sandswap-setup-network sandswap-vsockguard-attest; do
     rm -f "/usr/local/bin/$bin" "/usr/local/bin/${bin}.prev" 2>/dev/null || true
 done
 # The shared runtime the installed sandswap-setup-network copy resolves
@@ -256,6 +256,13 @@ echo "  ✓ Binaries removed"
 
 # ── 8. Remove runtime state ─────────────────────────────────────────
 echo "[8/11] Runtime state"
+if [[ -r /run/sandswap-harness.pid ]]; then
+    read -r _hp _hc < /run/sandswap-harness.pid 2>/dev/null || true
+    if [[ -z "${_hp:-}" ]] || ! kill -0 "$_hp" 2>/dev/null; then
+        rm -f /run/sandswap-harness.pid 2>/dev/null || true
+    fi
+fi
+unset _hp _hc
 if [[ $KEEP_DATA -eq 0 ]]; then
 # /var/lib/sandswap may be a bind mount (nosuid,nodev) — unmount it BEFORE
 # removing the tree, or the delete leaves a dangling mount point (and the
@@ -442,11 +449,23 @@ echo "    Loaded sandswap slices: $remaining_slices"
 remaining_libart=0
 for _p in "$SANDSWAP_GUEST_DIR" \
           /usr/local/lib/sandswap/runtime.sh \
-          /usr/local/lib/sandswap/apply-prov-ownership; do
+          /usr/local/lib/sandswap/apply-prov-ownership \
+          /usr/local/bin/sandswap-vsockguard-attest; do
     [[ -e "$_p" ]] && remaining_libart=$((remaining_libart + 1))
 done
 echo "    Remaining installed-lib artifacts (guest TCB / runtime helpers): $remaining_libart"
 unset _p
+# Harness pidfile: only a STALE entry counts as residue — a live one is
+# guarded state another run still owns (same stale-only rule as step 8).
+remaining_harnesspid=0
+if [[ -r /run/sandswap-harness.pid ]]; then
+    read -r _hp _hc < /run/sandswap-harness.pid 2>/dev/null || true
+    if [[ -z "${_hp:-}" ]] || ! kill -0 "$_hp" 2>/dev/null; then
+        remaining_harnesspid=1
+    fi
+fi
+unset _hp _hc
+echo "    Remaining stale harness pidfiles: $remaining_harnesspid"
 # Mounts: a surviving nosuid,nodev self-bind on the volumes root outlived a
 # "clean" uninstall verdict (the step-8 single-shot umount failed silently),
 # so the check names it instead of laundering it.
@@ -455,7 +474,8 @@ echo "    Remaining sandswap mounts: $remaining_mounts"
 echo ""
 if [[ "$remaining_procs" == "0" && "$remaining_ports" == "0" \
       && "$remaining_units" == "0" && "$remaining_slices" == "0" \
-      && "$remaining_libart" == "0" && "$remaining_mounts" == "0" ]]; then
+      && "$remaining_libart" == "0" && "$remaining_mounts" == "0" \
+      && "$remaining_harnesspid" == "0" ]]; then
     echo "  ✓ Environment is clean"
 else
     echo "  ⚠ Some residue remains - manual cleanup may be needed"
