@@ -48,7 +48,7 @@ Listener addresses and TLS are configurable per listener:
 
 | Listener | Default addr | Serves | TLS flag | mTLS (client cert) |
 |----------|--------------|--------|----------|--------------------|
-| Agent HTTP | `-agent-addr :3000` | `/agent/*`, `/mcp`, `/health`, `/ready`; exec mode additionally `/stats`, `/metrics` (`-ops-token-file`-gated, disabled without the flag) | `-agent-tls-cert` / `-agent-tls-key` | `-agent-tls-ca` (TLS 1.2+) |
+| Agent HTTP | `-agent-addr :3000` | `/agent/*`, `/mcp`, `/health`, `/ready`; exec mode additionally `/stats`, `/metrics` (`ops_token_file`/`-ops-token-file`-gated, disabled without it) | `-agent-tls-cert` / `-agent-tls-key` | `-agent-tls-ca` (TLS 1.2+) |
 | Human HTTP | `-human-addr :3100` | `/human/*`, `/health`, `/ready`, `/stats`, `/metrics` | `-human-tls-cert` / `-human-tls-key` | `-human-tls-ca` (TLS 1.2+) |
 | gRPC stream (sandlot) | `-stream-addr :9998` | node streams (roles per mode, above) | `-stream-tls-cert` / `-stream-tls-key` | `-stream-tls-ca` (TLS 1.3 only) |
 
@@ -211,13 +211,18 @@ curl -sS "$GW/human/agent?limit=100" "${AUTH[@]}"
 
 Deletes the agent **and** all SandFS instances it owns (storage volumes + identity
 records). Per-sandfs teardown failures are logged with the orphaned paths but do
-not fail the call — the agent record is deleted regardless.
+not fail the call — the agent record is deleted regardless. The one exception is
+a **frozen** SandFS: the cascade tears each instance down through the same path
+as a direct delete, so if ANY owned SandFS is frozen for template capture the
+whole call is refused up front (nothing is torn down, the agent stays), the body
+names the frozen `sandfs_id`, and the unfreeze lets the retry proceed.
 
 **Response** (`204`).
 
 **Status codes:** `204`; `400` invalid id (path separators/traversal); `404`
-malformed path; `500` store failure — including an unknown agent (delete is
-not a silent no-op); `401`/`403`.
+malformed path; `409 SANDFS_FROZEN` — an owned SandFS is frozen for template
+capture (`sandfs_id` in the body); `500` store failure — including an unknown
+agent (delete is not a silent no-op); `401`/`403`.
 
 ```bash
 curl -sS -X DELETE "$GW/human/agent/$AGENT" "${AUTH[@]}"
@@ -314,6 +319,9 @@ default 100 / max 1000, `cursor` continues after the previous page's last ID).
 | `min_memory_mb` | uint64 | Minimum memory MB (omitted when 0). |
 | `created_at` | string | RFC 3339 timestamp. |
 | `status` | string | Lifecycle state (omitted when active: `""`; see [Template swap](#template-swap-detach--attach--swap-template)). |
+| `frozen` | bool | Template-capture freeze state (omitted when false). While true, agent exec/file ops are refused with a retryable 409 `SANDFS_FROZEN`. |
+| `frozen_at` | string | RFC 3339 timestamp of the current freeze (omitted when not frozen). |
+| `freeze_reason` | string | Operator note from the freeze request (admin-only; never tenant-projected). |
 | `namespace` | string | Owning namespace (omitted for legacy records, treated as `default`). |
 
 **Status codes:** `200`; `400` invalid `limit`; `500` store failure; `401`/`403`.
@@ -340,7 +348,8 @@ curl -sS "$GW/human/sandfs/$SF" "${AUTH[@]}"
 **Scope:** `sandswap:ops` or `sandswap:admin`, on both the unscoped route
 and `/human/ns/{ns}/sandfs/{id}/rootfs-path`. A human-only token gets the
 generic `403`; this is a storage-plane maintenance operation, not namespace
-SandFS CRUD.
+SandFS CRUD. A frozen sandfs refuses the repoint with `409 SANDFS_FROZEN` (its
+volume is the capture source; unfreeze first).
 
 Exists for operations that MOVE a volume directory on the host — the
 volume-name seed rotation renames every directory to the next generation and
@@ -388,16 +397,23 @@ after the poll surfaces as an error naming it rather than a silent `204`.
 
 **Response** (`204`).
 
-**Status codes:** `204`; `400` invalid id; `409 VOLUME_IDENTITY_MISMATCH`;
-`503` no prov instance connected; `500` a terminal failure, including an
-unknown id (delete is not a silent no-op) and a failed ownership-key release;
-`401`/`403`.
+**Status codes:** `204`; `400` invalid id; `409 SANDFS_FROZEN` — the sandfs
+is frozen for template capture (the volume is the capture source; unfreeze
+it on the exec gateway first); `409 VOLUME_IDENTITY_MISMATCH`;
+`503` no prov instance connected, or the identity store could not be read
+(the frozen gate is never skipped on a read failure); `500` a terminal
+failure, including an unknown id (delete is not a silent no-op) and a failed
+ownership-key release; `401`/`403`.
 
 ```bash
 curl -sS -X DELETE "$GW/human/sandfs/$SF" "${AUTH[@]}"
 ```
 
 ## Template swap (detach / attach / swap-template)
+
+A frozen sandfs refuses detach/attach/swap with `409 SANDFS_FROZEN`: the
+volume is the source of an in-progress (or pending) capture, so a template
+swap must wait for the operator to unfreeze it.
 
 An **overlay** SandFS can change its read-only template while keeping every
 byte of agent work: `workspace/` and `home/` live in the volume, independent
@@ -507,22 +523,35 @@ rootfs is a read-only overlay). **Request** (`SaveAsTemplateRequest`, body limit
 
 **Response** (`200`, `SaveAsTemplateResponse`): `{template_ref, path, size_kb}`.
 
-The save copies the live volume as-is: quiesce the SandFS first (stop agent
-executions / wait for background execs to finish) if you need a
-point-in-time-consistent template — concurrent writes during the copy can be
-torn across the snapshot.
+**The SandFS must be frozen first** (exec-plane ops:
+[freeze endpoint](ops-api.md#3-freeze-endpoint-template-capture)); an unfrozen
+save is refused with `409 FREEZE_REQUIRED`. The capture policy (private
+content never copied, credential denylist, readability) is the
+[Template Contract §2.2](../operations/template-contract.md#22-template-capture-freeze--save).
 
 **Status codes:** `200`; `400` invalid JSON, a missing `template_ref`, or a
 `template_ref` outside the ref charset rule (the gateway validates it before any
-storage round trip); `409` the sandfs is not active (mid swap/deletion); `503`
-no prov instance connected; `500` storage-plane failures, including an overlay
-sandfs, an unknown sandfs, a volume whose verified identity stamp names a
-different sandfs, or an unwritable target; `401`/`403`.
+storage round trip); `409` `SANDFS_NOT_ACTIVE` — the sandfs is not active (mid
+swap/deletion); `409` `FREEZE_REQUIRED` — the sandfs is not frozen; `409`
+`SAVE_IN_PROGRESS` — another capture holds the save lock; `409`
+`TEMPLATE_CREDENTIAL_DENIED` / `TEMPLATE_UNREADABLE` — the capture policy
+refused the rootfs and the body names the paths; `404` unknown sandfs; `502`
+the capture lost its save lock mid-copy (the sandfs was unfrozen or removed
+under it) — the template WAS published but is not guaranteed to be a
+point-in-time snapshot; the body names the ref so it can be verified or
+deleted before use; `503` no prov instance connected, or the capture slot
+could not be reserved (store failure — retry); `500` other storage-plane
+failures, including an overlay sandfs, a volume whose verified identity stamp
+names a different sandfs, or an unwritable target; `401`/`403`.
 
 ```bash
+# The sandfs must already be frozen on the EXEC gateway (Ops API):
+#   POST https://<exec-gw>/ops/sandfs/$SF/freeze  {"on":true}
+# Capture here on the human gateway:
 curl -sS -X POST "$GW/human/sandfs/$SF/save-template" "${AUTH[@]}" \
   -H 'Content-Type: application/json' \
   -d '{"template_ref":"sqlite:v2","description":"after setup","vcpus":2,"memory_mb":512}'
+# Then unfreeze on the exec gateway: {"on":false}
 ```
 
 ## Namespaces
@@ -545,10 +574,11 @@ routes one level deeper. Full model and rules:
 | `POST` | `/human/ns/{ns}/sandfs/{sandfs_id}/rootfs-path` | Namespace gate **plus `sandswap:ops`/`sandswap:admin`** — the repoint is a storage-plane maintenance operation. A human-only token gets `403`. |
 
 **Tenant response projection.** Namespaced SandFS create, get, list and
-lifecycle (`detach`/`attach`/`swap`) responses carry tenant metadata only:
-`sandfs_id`, `agent_id`, `name`, `description`, `template`, `mode`,
-`min_vcpus`, `min_memory_mb`, `created_at`, `status`, `namespace` (plus
-`pull_status` on create). The storage-side fields **`rootfs_path`** (the host
+lifecycle (`detach`/`attach`/`swap`) responses carry tenant metadata
+only: `sandfs_id`, `agent_id`, `name`, `description`, `template`, `mode`,
+`min_vcpus`, `min_memory_mb`, `created_at`, `status`, `frozen`, `frozen_at`,
+`namespace` (plus `pull_status` on create). The storage-side fields
+**`rootfs_path`** (the host
 volume directory — the operator's storage layout) and **`volume_epoch`** (the
 mount-identity secret that rides the cold-mount stamp) are omitted. The
 unscoped fleet surface keeps both — they are its documented admin contract.
@@ -1068,7 +1098,7 @@ a partial `/stats` report, not an error.
 Returns a unified `StatsReport` — identical shape in single-node (MemoryStore)
 and distributed (etcd) modes. The human listener requires `sandswap:ops`; in
 `exec` mode the endpoint rides the agent listener behind the
-`-ops-token-file` bearer gate (disabled without the flag) with
+`ops_token_file` / `-ops-token-file` bearer gate (disabled without it) with
 per-tenant identifiers redacted. In distributed mode it aggregates every
 gateway's `/sandswap/{load,health,gateway,unmount-stats}/` etcd keys, so a
 query to any gateway's `/stats` returns the full multi-gateway cluster view,

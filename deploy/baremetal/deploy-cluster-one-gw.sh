@@ -348,6 +348,15 @@ prepare_stage() {
     [[ $DRY_RUN -eq 1 ]] && { log "  (dry-run: skipping config generation)"; return 0; }
     mkdir -p "$STAGE"
 
+    # Ops credential pair (see sandswap_ensure_ops_token): SHIP ONLY THE
+    # DIGEST in the stage; install_gateway installs it before the unit starts.
+    sandswap_ensure_ops_token
+    # A stage produced by an earlier build carries the plaintext ops.token;
+    # never ship the usable bearer to gateway hosts.
+    rm -f "$STAGE/ops.token"
+    cp "$SANDSWAP_ETC/ops.token.sha256" "$STAGE/ops.token.sha256"
+    chmod 0600 "$STAGE/ops.token.sha256"
+
     # exec gateway: routing addresses (etcd registry key: 307 redirect target,
     # sandlot last-gateway reconnect target) are the gateway service address
     # itself — no DNS in this topology.
@@ -487,6 +496,11 @@ install_gateway() {
     chmod 2750 "$SHARED_MOUNT/templates" 2>/dev/null || true
     chown "$SS_PROV_USER":"$SS_SHARED_GROUP" "$SHARED_MOUNT/flat-templates" 2>/dev/null || true
     chmod 2750 "$SHARED_MOUNT/flat-templates" 2>/dev/null || true
+
+    # The generated config names the DIGEST file (ops_token_file).
+    [[ -f "$STAGE/ops.token.sha256" ]] || err "stage is missing ops.token.sha256 (run --role prepare on the control host; the gateway unit cannot start without it)"
+    install -m 0640 "$STAGE/ops.token.sha256" /etc/sandswap/ops.token.sha256
+    chown root:"${SS_SERVICE_GROUP:-sandserv}" /etc/sandswap/ops.token.sha256 2>/dev/null || true
 
     # Binaries (from the tree; on a release-tree host these are prebuilt).
     install -m 0755 "$OUTPUT/gateway" /usr/local/bin/sandswap-gateway
@@ -717,7 +731,7 @@ verify_local() {
     # Sandlot presence: node_count on the gateway (reachable over plain https
     # from this host when it is not the gateway host itself).
     if [[ "$ROLE" == "all" || "$ROLE" == "sandlot" ]]; then
-        # The exec gateway's /stats is gated by -ops-token-file (empty =
+        # The exec gateway's /stats is gated by ops_token_file/-ops-token-file (empty =
         # DISABLED); the human gateway serves the etcd-aggregated fleet view,
         # including every exec gateway's node_count.
         local gw_url="https://${GW_HOST}:3100" ok=0 nc
@@ -750,10 +764,12 @@ if [[ "$ROLE" == "prepare" ]]; then
     exit 0
 fi
 
-# Installs consume the stage; prepare it first when missing (control-host
-# convenience — the one-command single-box path).
-if [[ ! -f "$STAGE/.prepared" && $DRY_RUN -eq 0 ]]; then
-    log "Stage dir missing or incomplete (no .prepared marker) — running prepare first."
+# Installs consume the stage; prepare it first when missing or STALE
+# (control-host convenience — the one-command single-box path). The ops digest
+# is part of the stage contract: a stage produced by an older release carries
+# .prepared but no digest, and the gateway unit cannot start without it.
+if { [[ ! -f "$STAGE/.prepared" ]] || [[ ! -f "$STAGE/ops.token.sha256" ]]; } && [[ $DRY_RUN -eq 0 ]]; then
+    log "Stage dir missing or incomplete (.prepared marker or ops.token.sha256 absent) — running prepare first."
     prepare_stage
 fi
 

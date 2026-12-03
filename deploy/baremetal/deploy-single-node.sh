@@ -304,6 +304,25 @@ done
 [[ $GW_DEAD -eq 0 ]] || err "gateway/sandlot unit not active — deployment incomplete (journal above)"
 sandswap_wait_for_pool "localhost:3100" "$((${POOL##*:}))" 120
 
+# Ops endpoint gate: the generated gateway config names the digest file
+# (ops.token.sha256) and the deployer minted the plaintext/digest pair. The
+# probe presents the plaintext bearer; an unknown-sandfs freeze must reach the
+# handler (404 "sandfs not found"). 401 or the disabled-404 means the
+# credential wiring regressed (config key / digest format / file mode).
+ops_proto=http
+[[ $NO_TLS -eq 1 ]] || ops_proto=https
+ops_probe_out=$(mktemp)
+ops_probe_code=$(curl -sk -m 10 -o "$ops_probe_out" -w '%{http_code}' -X POST \
+    "$ops_proto://localhost:3000/ops/sandfs/ops-deploy-probe/freeze" \
+    -H "Authorization: Bearer $(cat "$SANDSWAP_ETC/ops.token")" \
+    -H 'Content-Type: application/json' -d '{"on":true}' 2>/dev/null || true)
+ops_probe_body=$(cat "$ops_probe_out" 2>/dev/null || true)
+rm -f "$ops_probe_out"
+if [[ "$ops_probe_code" != "404" || "$ops_probe_body" != *"sandfs not found"* ]]; then
+    err "ops endpoint probe failed (HTTP $ops_probe_code): $ops_probe_body — check ops_token_file in $SANDSWAP_ETC/gateway.yaml (must name $SANDSWAP_ETC/ops.token.sha256) and the minted pair $SANDSWAP_ETC/ops.token{,.sha256}"
+fi
+log "  Ops endpoint gate: bearer accepted (unknown sandfs -> 404)"
+
 # Publish the client contract ONLY after the health gate: sandctl points at a
 # deployment that is proven alive, and a failed deploy never advertises one.
 if [[ $NO_TLS -eq 1 ]]; then

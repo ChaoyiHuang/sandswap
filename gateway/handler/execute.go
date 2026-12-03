@@ -257,6 +257,12 @@ func recheckLifecycleGate(store identity.Store, id *ResolvedIdentity) error {
 			return errNotActive(rec.Status)
 		}
 	}
+	// Freeze re-checked under the cold-mount lock: a request admitted before
+	// the freeze commit must not mount a quiesced volume. The local view is
+	// enough (the prep command runs before its own commit).
+	if rec.Frozen {
+		return errFrozen()
+	}
 	// Refresh the snapshot the rest of the cold path uses (the attach may have
 	// landed a new template while this request waited).
 	id.Status = rec.Status
@@ -322,25 +328,10 @@ type ExecuteDirectResult struct {
 // mountLock → MountRootfsAndExecute → lease management. Exported for MCP server use.
 func (h *ExecuteHandler) ExecuteDirect(ctx context.Context, apiKey string, req ExecuteRequest) (*ExecuteDirectResult, error) {
 	start := time.Now()
-	// 0. Wire-size gate( sweep, same class as the file-op gates):
-	// the wrapped command is the single large field of the mount+exec gRPC
-	// message, so an oversize one breaches the stream's message limit on the
-	// Send — which CLOSES the node stream and kills every co-tenant in-flight
-	// command on that sandlot. The HTTP transport's 10MB body cap keeps
-	// requests far below the gate; the MCP transport's 50MB body cap does not,
-	// so without this check a large `code` argument reaches the wire. Gated on
-	// the WRAPPED command because shQuote inflates each embedded single quote
-	// to 4 bytes — the code length alone under-counts the payload. Named
-	// client-class refusal (4xx): HTTP renders the 413, MCP a structured tool
-	// error (error_code EXEC_TOO_LARGE, retryable:false).
-	if len(req.Code) > maxFileOpDataBytes {
-		// Cheap lower bound first: the wrap is never shorter than the code, so
-		// an oversize code is refused without allocating the wrapped copy.
-		return nil, commandTooLargeErr(len(req.Code))
-	}
-	command := wrapCommand(req.Language, req.Code)
-	if len(command) > maxFileOpDataBytes {
-		return nil, commandTooLargeErr(len(command))
+	// 0. Wire-size gate + interpreter wrapping.
+	command, err := prepareExecCommand(req)
+	if err != nil {
+		return nil, err
 	}
 
 	// 1. Validate request. lease_duration is the background exec's absolute
@@ -383,6 +374,20 @@ func (h *ExecuteHandler) ExecuteDirect(ctx context.Context, apiKey string, req E
 	if err := gateActive(h.identityStore, identity); err != nil {
 		return nil, err
 	}
+
+	// 4. Hand off to the admitted core (the freeze prep path enters it below
+	// the gate on purpose — see executeAdmitted).
+	return h.executeAdmitted(ctx, identity, req, command, start)
+}
+
+// executeAdmitted is the post-auth, post-gate core of ExecuteDirect. The
+// freeze preparation path also calls it directly (it engages the process-local
+// freeze gate itself, so this function must not re-check that gate). Keeping
+// both on one implementation is deliberate: ownership, mount lock, dispatch
+// coverage and lease bookkeeping are invariants a separate path would drift
+// from.
+func (h *ExecuteHandler) executeAdmitted(ctx context.Context, identity *ResolvedIdentity, req ExecuteRequest, command string, start time.Time) (*ExecuteDirectResult, error) {
+	var err error
 
 	// 4. Resilience: check sandfsState (AVAILABLE/CLEANING)
 	if h.sandfsState != nil && !h.sandfsState.IsAvailable(identity.SandfsID) {
@@ -893,6 +898,9 @@ type execHTTPError struct {
 	// (currently the wire-size gate) that the MCP transport projects
 	// into a structured tool error. Empty = plain HTTP-shaped error.
 	errorCode string
+	// cause is the internal error behind a 5xx whose text must not reach the
+	// client (it can embed store endpoints/keys); the HTTP writer logs it.
+	cause error
 }
 
 func (e *execHTTPError) Error() string { return e.msg }
@@ -1309,6 +1317,34 @@ func (h *ExecuteHandler) HandleExecKill(w http.ResponseWriter, r *http.Request) 
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(ExecStatusResponse{Status: result.Status})
+}
+
+// prepareExecCommand applies the exec wire-size gate and wraps the code with
+// its language interpreter. Shared by the agent path and the freeze
+// preparation command (a server-generated shell script) so both obey the same
+// wire limit.
+//
+// The wrapped command is the single large field of the mount+exec gRPC
+// message, so an oversize one breaches the stream's message limit on the
+// Send — which CLOSES the node stream and kills every co-tenant in-flight
+// command on that sandlot. The HTTP transport's 10MB body cap keeps requests
+// far below the gate; the MCP transport's 50MB body cap does not, so without
+// this check a large `code` argument reaches the wire. Gated on the WRAPPED
+// command because shQuote inflates each embedded single quote to 4 bytes — the
+// code length alone under-counts the payload. Named client-class refusal
+// (4xx): HTTP renders the 413, MCP a structured tool error (error_code
+// EXEC_TOO_LARGE, retryable:false).
+func prepareExecCommand(req ExecuteRequest) (string, error) {
+	// Cheap lower bound first: the wrap is never shorter than the code, so an
+	// oversize code is refused without allocating the wrapped copy.
+	if len(req.Code) > maxFileOpDataBytes {
+		return "", commandTooLargeErr(len(req.Code))
+	}
+	command := wrapCommand(req.Language, req.Code)
+	if len(command) > maxFileOpDataBytes {
+		return "", commandTooLargeErr(len(command))
+	}
+	return command, nil
 }
 
 // wrapCommand wraps code with the appropriate interpreter based on language.

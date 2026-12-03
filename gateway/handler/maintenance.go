@@ -14,11 +14,13 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
+	"gateway/identity"
 	"gateway/maintenance"
 	"gateway/registry"
 	"gateway/storage"
@@ -206,9 +208,14 @@ func (h *HumanHandler) handleSetRootFSPath(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	rec, err := h.identityStore.GetSandFS(sandfsID)
+	rec, err := freshRecord(h.identityStore, sandfsID)
 	if err != nil || rec == nil {
 		writeJSONError(w, "sandfs not found", http.StatusNotFound)
+		return
+	}
+	// A frozen sandfs is the source of a capture: moving its volume out from
+	// under the save would copy the wrong directory (or race the rotation).
+	if frozenLifecycleRefusal(w, rec) {
 		return
 	}
 	// the shape check above only proves the path LOOKS like a volume
@@ -228,6 +235,13 @@ func (h *HumanHandler) handleSetRootFSPath(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := h.identityStore.SetRootFSPath(sandfsID, path); err != nil {
+		if errors.Is(err, identity.ErrSandfsFrozen) {
+			// A freeze committed between the pre-check above and this write:
+			// the store seam's refusal is authoritative (and the volume was
+			// verified but not repointed — nothing changed).
+			writeFrozenRefusal(w, &identity.Record{ID: sandfsID, Frozen: true}, "")
+			return
+		}
 		h.writeStorageErr(w, err, "set rootfs_path")
 		return
 	}

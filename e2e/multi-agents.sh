@@ -595,13 +595,21 @@ log_pass "Flat SandFS created: $ID_D"
 
 # Write some data to the flat SandFS
 log_step "Writing data to flat SandFS..."
-exec_code "$KEY_D" "echo 'saved-template-data' > /workspace/saved.txt && cat /workspace/saved.txt" "Write data to flat SandFS" >/dev/null
+# Rootfs content is captured; /workspace content is private by contract and
+# must NOT be. Write both so the save can pin both halves of the policy.
+exec_code "$KEY_D" "mkdir -p /var/lib && echo 'saved-template-data' > /var/lib/saved.txt && echo 'workspace-private' > /workspace/saved.txt && cat /var/lib/saved.txt" "Write data to flat SandFS" >/dev/null
 assert_contains "Data written to flat SandFS" "$(cat /tmp/sandswap-last-stdout.txt 2>/dev/null || echo '')" "saved-template-data"
 
 log_step "Saving flat SandFS state as template sqlite:v2..."
+if ! FREEZE_RESP=$(tc_freeze_sandfs "$ID_D"); then
+    log_error "freeze before save-template failed: $FREEZE_RESP"
+    exit 1
+fi
+log_pass "SandFS frozen for template capture"
 SAVE_RESP=$(curl -s -X POST "$HUMAN_URL/human/sandfs/$ID_D/save-template" \
     -H "Content-Type: application/json" \
     -d '{"template_ref":"sqlite:v2","description":"Flat SandFS with saved data"}')
+tc_unfreeze_sandfs "$ID_D" >/dev/null || log_warn "unfreeze after save-template failed"
 echo "  Response: $SAVE_RESP"
 SAVE_PATH=$(echo "$SAVE_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('path',''))" 2>/dev/null || echo "")
 SAVE_SIZE=$(echo "$SAVE_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('size_kb',0))" 2>/dev/null || echo "0")
@@ -746,7 +754,14 @@ log_info "  space bookkeeping: overlay=$TOTAL_OVERLAY copies=$TOTAL_COPY saved=$
 # 5. SaveAsTemplate verification
 log_step "Checking SaveAsTemplate result..."
 if [[ -n "$SAVE_PATH" && -d "$SAVE_PATH" ]]; then
-    [[ -f "$SAVE_PATH/workspace/saved.txt" ]] && pass "sqlite:v2 contains flat SandFS data (workspace/ captured)" || fail "sqlite:v2 missing saved.txt"
+    if [[ -f "$SAVE_PATH/var/lib/saved.txt" ]] && grep -q saved-template-data "$SAVE_PATH/var/lib/saved.txt"; then
+        pass "sqlite:v2 captured rootfs content (var/lib/saved.txt)"
+    else
+        fail "sqlite:v2 missing the rootfs content written before the save"
+    fi
+    [[ ! -e "$SAVE_PATH/workspace/saved.txt" ]] \
+        && pass "sqlite:v2 excluded private workspace content (capture policy)" \
+        || fail "sqlite:v2 captured private workspace content"
     V2_SIZE=$(du -sb "$SAVE_PATH" 2>/dev/null | cut -f1 || echo "0")
     log_info "  sqlite:v2 template: $(( V2_SIZE / 1024 ))KB (includes Agent A's modifications)"
     log_info "  Available to all hosts via distributed FS at $SAVE_PATH"

@@ -365,7 +365,7 @@ log "Started provision instance: sandlot-prov (roles=prov, human gw :9996)"
 # ──── [6/6] Wait for pool + verify ────
 log "[6/6] Waiting for pool..."
 pool_target="${POOL##*:}"
-# The exec gateway's /stats is gated by -ops-token-file (empty = DISABLED on
+# The exec gateway's /stats is gated by ops_token_file/-ops-token-file (empty = DISABLED on
 # the agent listener), so a fresh deploy cannot read it. The human gateway's
 # /stats is the etcd-aggregated fleet view; sum the healthy members' CLEAN
 # counts. Scheme follows the HTTP-listener TLS shape.
@@ -405,6 +405,19 @@ else
     log "       Check: systemctl status sandswap-sandlot-prov; journalctl -u sandswap-sandlot-prov -n 50"
     exit 1
 fi
+
+# Ops endpoint gate (exec mode): the generated exec-gateway config names the
+# digest file; its agent-listener /stats verifies the plaintext bearer and
+# must answer 200. 404 (disabled) or 401 (auth) means the credential wiring
+# regressed.
+ops_proto=https
+[[ "$NO_TLS" == "1" ]] && ops_proto=http
+ops_probe_out=$(mktemp)
+ops_probe_code=$(curl -sk -m 10 -o "$ops_probe_out" -w '%{http_code}' "$ops_proto://localhost:3000/stats" \
+    -H "Authorization: Bearer $(cat "$SANDSWAP_ETC/ops.token")" 2>/dev/null || true)
+rm -f "$ops_probe_out"
+[[ "$ops_probe_code" == "200" ]] || err "ops endpoint probe failed (HTTP $ops_probe_code) — check ops_token_file in the generated exec gateway config (must name $SANDSWAP_ETC/ops.token.sha256) and the minted pair $SANDSWAP_ETC/ops.token{,.sha256}"
+log "  Ops endpoint gate: bearer accepted (/stats -> 200)"
 
 # Publish the client contract ONLY after both gates (pool + provision plane).
 if [[ "$NO_TLS" == "1" ]]; then

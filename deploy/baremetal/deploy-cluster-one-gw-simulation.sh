@@ -330,7 +330,7 @@ log "Started provision instance: sandlot-prov (roles=prov, human gw :9996)"
 # ──── [6/6] Wait for pool + verify ────
 log "[6/6] Waiting for pool..."
 pool_target=$((SANSLOT_COUNT * 1))
-# The exec gateway's /stats is gated by -ops-token-file (empty = DISABLED),
+# The exec gateway's /stats is gated by ops_token_file/-ops-token-file (empty = DISABLED),
 # so a fresh deploy reads the human gateway's etcd-aggregated fleet view and
 # sums the healthy members' CLEAN counts.
 pool_wait=0

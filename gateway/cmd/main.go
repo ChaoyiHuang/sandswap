@@ -57,7 +57,7 @@ func main() {
 		// agent listener at all; set = served behind this bearer token. The
 		// file's CONTENT is hot-reloaded on mtime change (token rotation is a
 		// file write).
-		opsTokenFile = flag.String("ops-token-file", "", "Root-owned file holding the bearer token that gates /stats and /metrics on the exec-mode agent listener (empty = those endpoints are disabled there; single-node/human modes keep their OIDC/mTLS gate and ignore this flag)")
+		opsTokenFile = flag.String("ops-token-file", "", "File holding sha256:<64 hex>, the digest of the ops bearer (never the bearer itself), gating the agent listener's /stats, /metrics and /ops/* in exec mode and /ops/* in single-node; overrides ops_token_file; empty disables them. See docs/operations/configuration/gateway.md")
 
 		// Top-level
 		volRoot  = flag.String("vol-root", gwconfig.DefaultVolRoot, "Shared storage mount for sandfs volumes")
@@ -448,14 +448,24 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Ops token gate (exec mode's agent listener): a configured-but-broken
-	// ops credential must refuse to boot — failing later would mean either
-	// serving the ops endpoints open or crashing mid-serve. The gate itself
-	// re-validates at construction inside RunExecMode.
-	if cfg.OpsTokenFile != "" && cfg.Mode == "exec" {
+	// Ops token gate (the exec-plane agent listener: mode "exec" and the
+	// default single-node mode): a configured-but-broken ops credential must
+	// refuse to boot — failing later would mean either serving the ops
+	// endpoints open or crashing mid-serve. The gate itself re-validates at
+	// construction inside the run mode.
+	if cfg.OpsTokenFile != "" && (cfg.Mode == "exec" || cfg.Mode == "") {
 		if _, err := handler.NewOpsTokenGate(cfg.OpsTokenFile, logger); err != nil {
 			logger.Error("invalid -ops-token-file", "path", cfg.OpsTokenFile, "error", err)
 			os.Exit(1)
+		}
+		// A static bearer on a plaintext, network-reachable listener can be
+		// replayed by anyone who can observe the traffic. The gate is still
+		// fail-closed and the credential is a digest at rest, but the
+		// deployment shape must close the transport gap (TLS or network
+		// scoping) — name it instead of leaving it implicit.
+		if cfg.AgentListenerPlaintextNonLoopback() {
+			logger.Warn("ops endpoints are enabled on a plaintext, non-loopback agent listener: the ops bearer can be replayed by anyone who can observe the traffic; configure agent TLS (agent.tls_cert/tls_key) or restrict the listener network",
+				"addr", cfg.Agent.Addr)
 		}
 	}
 

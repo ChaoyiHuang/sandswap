@@ -353,15 +353,16 @@ func RunExecMode(logger *slog.Logger, cfg *gwconfig.GatewayConfig) {
 	execStatsHandler := handler.NewStatsHandler(pm, logger)
 	execStatsHandler.SetStatsClient(etcdStore.Client(), gatewayID)
 	execStatsHandler.SetUnmountStats(unmountStats)
-	// this listener is the AGENT listener: /stats and /metrics are fleet-wide
-	// ops views on a tenant-reachable address, so they are NEVER served
-	// unauthenticated here. With -ops-token-file they sit behind a static
-	// bearer token (the ops audience is separate from tenant API keys; the
-	// human API keeps its OIDC/mTLS gate). Without the flag the endpoints
-	// are absent — the fail-closed default. Redaction
-	// (SetRedactTenantIDs) stays on as the second layer.
+	// this listener is the AGENT listener: /stats, /metrics and the
+	// /ops/* admin endpoints (freeze) are fleet-wide ops surfaces on a
+	// tenant-reachable address, so they are NEVER served unauthenticated
+	// here. With -ops-token-file they sit behind a static bearer token
+	// verified against the SHA-256 digest in that file (the ops audience is
+	// separate from tenant API keys; the human API keeps its OIDC/mTLS
+	// gate). Without the flag the endpoints are absent — the fail-closed
+	// default. Redaction (SetRedactTenantIDs) stays on as the second layer.
 	execStatsHandler.SetRedactTenantIDs(true)
-	var statsRoute, metricsRoute http.Handler
+	var statsRoute, metricsRoute, freezeRoute http.Handler
 	if cfg.OpsTokenFile != "" {
 		gate, err := handler.NewOpsTokenGate(cfg.OpsTokenFile, logger)
 		if err != nil {
@@ -373,12 +374,17 @@ func RunExecMode(logger *slog.Logger, cfg *gwconfig.GatewayConfig) {
 		}
 		statsRoute = gate.Wrap(execStatsHandler)
 		metricsRoute = gate.Wrap(http.HandlerFunc(execStatsHandler.Metrics))
+		freezeRoute = gate.Wrap(http.HandlerFunc(execHandler.HandleFreeze))
 	} else {
 		statsRoute = http.HandlerFunc(handler.OpsEndpointsDisabled)
 		metricsRoute = http.HandlerFunc(handler.OpsEndpointsDisabled)
+		freezeRoute = http.HandlerFunc(handler.OpsEndpointsDisabled)
 	}
 	mux.Handle("/stats", statsRoute)
 	mux.Handle("/metrics", metricsRoute)
+	// Template-capture freeze (handler.FreezeDirect); a non-owner gateway
+	// answers the exec pipeline's normal owner 307.
+	mux.Handle("/ops/sandfs/", freezeRoute)
 
 	server := &http.Server{
 		Addr: cfg.Agent.Addr,

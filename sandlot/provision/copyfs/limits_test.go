@@ -66,6 +66,64 @@ func TestCopyRootModeOverridesSource(t *testing.T) {
 	}
 }
 
+// TestCopySkipsPrivateTopLevelDirs pins SaveAsTemplate's private-content
+// limit: the home/ and workspace/ directory entries survive, their contents
+// are never visited (they need not even be readable by the copier), and a
+// non-directory entry with a skipped name is not smuggled into the layer.
+func TestCopySkipsPrivateTopLevelDirs(t *testing.T) {
+	src := t.TempDir()
+	for _, d := range []string{"home/agent/.ssh", "workspace/project"} {
+		if err := os.MkdirAll(filepath.Join(src, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(src, "home/agent/.ssh/id_ed25519"), []byte("PRIVATE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "workspace/project/app.py"), []byte("print()"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "etc/os-release"), []byte("ID=test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A symlink with a private top-level name must be skipped, not copied.
+	if err := os.Symlink("/etc", filepath.Join(src, "private")); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := t.TempDir()
+	limits := Limits{RootMode: 0o700, SkipTopLevelDirs: map[string]bool{"home": true, "workspace": true, "private": true}}
+	if err := CopyDirArchiveContextLimit(context.Background(), src, dst, limits); err != nil {
+		t.Fatalf("copy: %v", err)
+	}
+
+	for _, d := range []string{"home", "workspace"} {
+		info, err := os.Stat(filepath.Join(dst, d))
+		if err != nil {
+			t.Fatalf("%s must exist as a directory entry: %v", d, err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("%s must stay a directory", d)
+		}
+		entries, err := os.ReadDir(filepath.Join(dst, d))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("%s contents were copied: %v", d, entries)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dst, "etc/os-release")); err != nil {
+		t.Fatalf("ordinary rootfs content must be copied: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dst, "private")); !os.IsNotExist(err) {
+		t.Fatalf("a non-directory entry named like a private tree must be skipped, got err=%v", err)
+	}
+}
+
 // TestCopyEntryCap pins the entry-count bound: the free-space budget alone
 // admits millions of empty files, so a copy past the cap fails loudly instead
 // of filling the shared store's metadata.

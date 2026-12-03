@@ -108,7 +108,12 @@ implementation, both modes). By default the run **deploys and keeps**:
    hello's `node_id` to the presented certificate's CN by exact match, so the
    generator mints `sandlot-certs-<node>` per node (CN = node name) and
    `sandlot-certs-prov` for the provision Deployment; the node list comes from
-   `SANDSWAP_K8S_NODES` or `kubectl get nodes`.
+   `SANDSWAP_K8S_NODES` or `kubectl get nodes`. The run also creates the
+   `gateway-ops-token` Secret with two keys: `token` (the plaintext bearer,
+   also kept under `output/k8s-certs/ops-token` for host-side drills) and
+   `token.sha256` (its `sha256:<hex>` digest — the only key mounted into the
+   gateway pod, so the pod never holds a usable credential; it backs the exec
+   gateway's `/ops/*` freeze surface).
 4. Applies the manifests (§3.1) — including the
    `gateway-mcp-instructions` ConfigMap seeded from
    `output/gateway -print-mcp-instructions` (the gateway container cannot

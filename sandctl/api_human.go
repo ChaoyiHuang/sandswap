@@ -20,6 +20,11 @@ import (
 	"strings"
 )
 
+// opsTokenHeader is the redirect-safe spelling of the exec-plane ops bearer:
+// a 307 to the owner gateway preserves custom headers but strips
+// Authorization across hosts, so sandctl sends both.
+const opsTokenHeader = "X-Sandswap-Ops-Token"
+
 // ── namespace routing (api agent + api sandfs) ─────────────────
 
 // extractNSFlag pulls --namespace VALUE (or -ns VALUE / --namespace=VALUE)
@@ -108,7 +113,7 @@ func apiAgent(g Global, args []string) {
 
 func apiSandFS(g Global, args []string) {
 	if len(args) == 0 {
-		fail("api sandfs <create|list|get|delete|save-template|detach-template|attach-template|swap-template>")
+		fail("api sandfs <create|list|get|delete|save-template|freeze|detach-template|attach-template|swap-template>")
 	}
 	ns, args := extractNSFlag(args)
 	base := nsJoin(ns, "/human/sandfs")
@@ -204,6 +209,40 @@ func apiSandFS(g Global, args []string) {
 			body["wait_sec"] = *waitSec
 		}
 		g.postJSON(g.HumanURL, base+"/"+args[1]+"/swap-template", body, "", apiHeader(g))
+	case "freeze":
+		if len(args) < 2 {
+			fail(`api sandfs freeze <sandfs-id> --on|--off [--force] [--reason "..."]`)
+		}
+		fs := newFlagSet("api sandfs freeze")
+		on := fs.Bool("on", false, "freeze for template capture: gate agent execs, run the in-guest preparation sweep, drain the volume")
+		off := fs.Bool("off", false, "unfreeze: resume agent execution (next command cold-mounts)")
+		force := fs.Bool("force", false, "with --on: kill active background execs (the capture is then crash-consistent)")
+		reason := fs.String("reason", "", "operator reason (stored on the sandfs record)")
+		fs.Parse(args[2:])
+		if *on == *off {
+			fail("exactly one of --on / --off is required")
+		}
+		body := map[string]any{"on": *on}
+		if *force {
+			body["force"] = true
+		}
+		if *reason != "" {
+			body["reason"] = *reason
+		}
+		// Freeze runs on the exec gateway's /ops route (ops bearer); there is
+		// no human-API route, so refuse locally without the client token.
+		if g.OpsTokenFile == "" {
+			fail("api sandfs freeze requires --ops-token-file (the PLAINTEXT ops bearer)")
+		}
+		bearer, err := g.OpsToken()
+		if err != nil {
+			fail("%s", err.Error())
+		}
+		// Send BOTH spellings: a 307 to the owner gateway preserves custom
+		// headers but strips Authorization across hosts (Go's net/http), so
+		// the redirect-safe header is what keeps the credential on the hop.
+		opsHeaders := map[string]string{opsTokenHeader: bearer}
+		g.postJSON(g.GatewayURL, "/ops/sandfs/"+args[1]+"/freeze", body, bearer, opsHeaders)
 	case "save-template":
 		if len(args) < 2 {
 			fail("api sandfs save-template <sandfs-id>")

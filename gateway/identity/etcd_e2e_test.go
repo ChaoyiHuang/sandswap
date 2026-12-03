@@ -24,14 +24,38 @@ package identity
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 	"testing"
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
+
+// TestMain fails fast when the external etcd the tagged suite requires is not
+// running. Without it a dead endpoint surfaces as an etcd client's internal
+// retry loop that hangs each call until the go-test timeout (observed: the
+// suite stalls minutes into a subtest with no usable message).
+func TestMain(m *testing.M) {
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:   []string{etcdEndpoint},
+		DialTimeout: 3 * time.Second,
+	})
+	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, err = cli.Get(ctx, "/sandswap-identity-e2e-probe")
+		cancel()
+		cli.Close()
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "identity_e2e requires a reachable etcd at %s (start sandswap-etcd or an equivalent): %v\n", etcdEndpoint, err)
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
 
 const etcdEndpoint = "http://127.0.0.1:2379"
 
@@ -567,5 +591,154 @@ settled_check:
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("watcher never fired for the settle write")
+	}
+}
+
+// TestEtcdFreezeStateAndSaveLock pins the split-plane freeze contract: the
+// durable state written by the exec gateway propagates to a peer's watch
+// cache, while the save lock's checks/writes are linearizable (fresh etcd
+// reads under the per-sandfs distributed lock), so two gateways cannot both
+// reserve a capture.
+func TestEtcdFreezeStateAndSaveLock(t *testing.T) {
+	store1 := newTestEtcdStore(t)
+	store2, err := NewEtcdStore([]string{etcdEndpoint}, store1.prefix, "/tmp/nonexistent-volroot", nil, slog.Default())
+	if err != nil {
+		t.Fatalf("store2: %v", err)
+	}
+	defer store2.Close()
+
+	agent, _, err := store1.CreateAgent(CreateAgentRequest{Name: "freeze-agent"})
+	if err != nil {
+		t.Fatalf("CreateAgent: %v", err)
+	}
+	rec, err := store1.CreateSandFS(agent.ID, CreateSandFSRequest{Name: "freeze-sf", Template: "t:v1", Mode: "flat"})
+	if err != nil {
+		t.Fatalf("CreateSandFS: %v", err)
+	}
+
+	if err := store1.SetSandfsFrozen(rec.ID, true, "e2e capture"); err != nil {
+		t.Fatalf("SetSandfsFrozen: %v", err)
+	}
+	time.Sleep(2 * time.Second) // watch propagation to store2
+	got, err := store2.GetSandFS(rec.ID)
+	if err != nil {
+		t.Fatalf("store2 GetSandFS: %v", err)
+	}
+	if !got.Frozen || got.FreezeReason != "e2e capture" || got.FrozenAt.IsZero() {
+		t.Fatalf("freeze state did not propagate: %+v", got)
+	}
+	// The linearizable read returns the same fully-populated shape (display
+	// meta merged), so the human-API refusals can name the freeze time.
+	fresh0, err := store1.GetSandFSFresh(rec.ID)
+	if err != nil || !fresh0.Frozen || fresh0.FreezeReason != "e2e capture" || fresh0.FrozenAt == nil {
+		t.Fatalf("GetSandFSFresh lacks the merged freeze meta: %+v (err %v)", fresh0, err)
+	}
+	// An idempotent re-freeze through a stale-cache caller (store2 may not
+	// have the flag yet) keeps the ORIGINAL reason/timestamp — the same
+	// contract the MemoryStore gives — instead of overwriting the display
+	// meta before discovering the record was already frozen.
+	if err := store2.SetSandfsFrozen(rec.ID, true, "should not replace"); err != nil {
+		t.Fatalf("idempotent re-freeze: %v", err)
+	}
+	fresh0, err = store1.GetSandFSFresh(rec.ID)
+	if err != nil || fresh0.FreezeReason != "e2e capture" {
+		t.Fatalf("idempotent re-freeze replaced the reason: %+v (err %v)", fresh0, err)
+	}
+	// Frozen ceiling at the store seam: a CLOSING lifecycle transition is
+	// refused atomically by both status writers while the record is frozen
+	// (the delete gate the sandfs-delete and agent-delete cascades go
+	// through), so a handler pre-check cannot be raced by a freeze commit.
+	for _, status := range []string{SandfsStatusDetaching, SandfsStatusDetached, SandfsStatusDeleting} {
+		if err := store1.SetSandfsStatus(rec.ID, status); !errors.Is(err, ErrSandfsFrozen) {
+			t.Fatalf("SetSandfsStatus(%q) on frozen err = %v, want ErrSandfsFrozen", status, err)
+		}
+		if applied, current, err := store1.CompareAndSetSandfsStatus(rec.ID, "", status); !errors.Is(err, ErrSandfsFrozen) || applied || current != "" {
+			t.Fatalf("CAS(->%q) on frozen = applied=%v current=%q err=%v, want refused", status, applied, current, err)
+		}
+	}
+	if fresh0, _ = store1.GetSandFSFresh(rec.ID); fresh0.Status != "" {
+		t.Fatalf("a refused transition mutated the record: %+v", fresh0)
+	}
+	// Same fence for the volume identity: the record's volume path is the
+	// capture source, so a repoint while frozen is refused atomically.
+	if err := store1.SetRootFSPath(rec.ID, "/moved/elsewhere"); !errors.Is(err, ErrSandfsFrozen) {
+		t.Fatalf("repoint while frozen err = %v, want ErrSandfsFrozen", err)
+	}
+	if fresh0, _ = store1.GetSandFSFresh(rec.ID); fresh0.RootFSPath == "/moved/elsewhere" {
+		t.Fatalf("a refused repoint mutated the record: %+v", fresh0)
+	}
+	// And the unfreeze's display clear must not wipe a NEWER freeze's meta:
+	// the conditional clear the unfreeze path issues is skipped while the hot
+	// record is frozen (the meta then belongs to the newer freeze).
+	if err := store1.updateSandfsMeta(rec.ID, func(hot *Record) bool { return hot.Frozen }, func(m *sandfsMetaInfo) {
+		m.FrozenAt = ""
+		m.FreezeReason = ""
+	}); err != nil {
+		t.Fatalf("conditional meta clear: %v", err)
+	}
+	if fresh0, _ = store1.GetSandFSFresh(rec.ID); fresh0.FreezeReason != "e2e capture" || fresh0.FrozenAt == nil {
+		t.Fatalf("conditional clear wiped a live freeze's meta: %+v", fresh0)
+	}
+
+	until := time.Now().Add(time.Hour)
+	if err := store2.AcquireSaveLock(rec.ID, "tok-a", until); err != nil {
+		t.Fatalf("AcquireSaveLock: %v", err)
+	}
+	// A second gateway's reservation is refused from the committed record,
+	// not its watch cache.
+	if err := store1.AcquireSaveLock(rec.ID, "tok-b", until); !errors.Is(err, ErrSaveLockBusy) {
+		t.Fatalf("second save lock err = %v, want ErrSaveLockBusy", err)
+	}
+	// A stale holder cannot clear or extend the live lock.
+	if err := store1.ClearSaveLock(rec.ID, "tok-b"); err != nil {
+		t.Fatalf("stale clear: %v", err)
+	}
+	fresh, err := store1.GetSandFSFresh(rec.ID)
+	if err != nil || fresh.SaveLock == nil || fresh.SaveLock.Token != "tok-a" {
+		t.Fatalf("stale clear clobbered the live lock: %+v (err %v)", fresh, err)
+	}
+	if err := store1.ExtendSaveLock(rec.ID, "tok-b", until); !errors.Is(err, ErrSaveLockBusy) {
+		t.Fatalf("wrong-token extend err = %v, want ErrSaveLockBusy", err)
+	}
+	later := time.Now().Add(2 * time.Hour)
+	if err := store2.ExtendSaveLock(rec.ID, "tok-a", later); err != nil {
+		t.Fatalf("extend: %v", err)
+	}
+	fresh, _ = store1.GetSandFSFresh(rec.ID)
+	if fresh.SaveLock == nil || !fresh.SaveLock.Until.Equal(later) {
+		t.Fatalf("extend: lock = %+v, want until %v", fresh.SaveLock, later)
+	}
+	if err := store2.ClearSaveLock(rec.ID, "tok-a"); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	fresh, _ = store1.GetSandFSFresh(rec.ID)
+	if fresh.SaveLock != nil {
+		t.Fatalf("clear left the lock: %+v", fresh.SaveLock)
+	}
+
+	// Unfreeze clears the hot gate and the display metadata. The merged view
+	// is the contract: a stale meta reason is hidden while the hot flag is off.
+	if err := store1.SetSandfsFrozen(rec.ID, false, ""); err != nil {
+		t.Fatalf("unfreeze: %v", err)
+	}
+	fresh, _ = store1.GetSandFSFresh(rec.ID)
+	if fresh.Frozen {
+		t.Fatalf("unfreeze left the hot gate on: %+v", fresh)
+	}
+	// Lifecycle transitions win the other way: once unfrozen the closing
+	// transition applies again, and a detaching record then refuses a freeze.
+	if err := store1.SetSandfsStatus(rec.ID, SandfsStatusDetaching); err != nil {
+		t.Fatalf("SetSandfsStatus after unfreeze: %v", err)
+	}
+	if err := store1.SetSandfsFrozen(rec.ID, true, ""); !errors.Is(err, ErrSandfsNotActive) {
+		t.Fatalf("freeze on detaching err = %v, want ErrSandfsNotActive", err)
+	}
+	time.Sleep(2 * time.Second) // meta clear + watch propagation to store2
+	got, err = store2.GetSandFS(rec.ID)
+	if err != nil {
+		t.Fatalf("store2 GetSandFS after unfreeze: %v", err)
+	}
+	if got.Frozen || got.FreezeReason != "" || got.FrozenAt != nil {
+		t.Fatalf("unfreeze left display state: %+v", got)
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -416,6 +417,106 @@ func TestManager_SaveAsTemplate(t *testing.T) {
 	}
 	if tmpl.Name != "saved" || tmpl.Version != "v1" {
 		t.Errorf("Template: got name=%s version=%s", tmpl.Name, tmpl.Version)
+	}
+}
+
+// TestSaveAsTemplateDeniesCredentialPaths pins the fail-closed credential
+// policy: a well-known secret path in the rootfs fails the save with the path
+// named, and no template ref is published.
+func TestSaveAsTemplateDeniesCredentialPaths(t *testing.T) {
+	templatesDir := t.TempDir()
+	overlayBase := t.TempDir()
+	m, err := NewManager(Config{
+		TemplatesDir:  templatesDir,
+		OverlayBase:   overlayBase,
+		ResolveVolume: legacyResolver(overlayBase),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	sandfsDir := filepath.Join(overlayBase, "deny-agent")
+	if err := os.MkdirAll(filepath.Join(sandfsDir, "root", ".ssh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createMockRootfs(t, sandfsDir)
+	if err := os.WriteFile(filepath.Join(sandfsDir, "root", ".ssh", "id_test"), []byte("PRIVATE KEY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = m.SaveAsTemplate(context.Background(), "deny-agent", SaveAsTemplateRequest{TemplateRef: "deny:v1"})
+	if err == nil {
+		t.Fatal("SaveAsTemplate accepted a rootfs carrying /root/.ssh")
+	}
+	if !errors.Is(err, ErrCaptureCredentialDenied) {
+		t.Fatalf("error is not ErrCaptureCredentialDenied: %v", err)
+	}
+	if !strings.Contains(err.Error(), "root/.ssh") {
+		t.Fatalf("error does not name the denied path: %v", err)
+	}
+	if m.refFileExists("deny:v1", "overlay") {
+		t.Fatal("a template ref was published for a denied save")
+	}
+}
+
+// TestSaveAsTemplateSkipsPrivateContent pins the private-content policy:
+// home/ and workspace/ directory entries survive (the skeleton guarantees
+// them) but their contents are never copied, and the live volume's modes are
+// not touched by the save.
+func TestSaveAsTemplateSkipsPrivateContent(t *testing.T) {
+	templatesDir := t.TempDir()
+	overlayBase := t.TempDir()
+	m, err := NewManager(Config{
+		TemplatesDir:  templatesDir,
+		OverlayBase:   overlayBase,
+		ResolveVolume: legacyResolver(overlayBase),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	sandfsDir := filepath.Join(overlayBase, "private-agent")
+	if err := os.MkdirAll(filepath.Join(sandfsDir, "home", "agent", ".ssh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createMockRootfs(t, sandfsDir)
+	// Stock empty credential dir: must not deny the save.
+	if err := os.MkdirAll(filepath.Join(sandfsDir, "etc", "ssl", "private"), 0o710); err != nil {
+		t.Fatal(err)
+	}
+	homeKey := filepath.Join(sandfsDir, "home", "agent", ".ssh", "id_ed25519")
+	if err := os.WriteFile(homeKey, []byte("PRIVATE KEY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wsSecret := filepath.Join(sandfsDir, "workspace", "private.txt")
+	if err := os.WriteFile(wsSecret, []byte("tenant data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := m.SaveAsTemplate(context.Background(), "private-agent", SaveAsTemplateRequest{TemplateRef: "private:v1"})
+	if err != nil {
+		t.Fatalf("SaveAsTemplate: %v", err)
+	}
+
+	// The skeleton directories exist in the layer; their private contents do not.
+	for _, d := range []string{"workspace", "home", "home/agent"} {
+		info, err := os.Stat(filepath.Join(resp.Path, d))
+		if err != nil || !info.IsDir() {
+			t.Fatalf("saved layer is missing skeleton dir %s: %v", d, err)
+		}
+	}
+	for _, p := range []string{"home/agent/.ssh", "workspace/private.txt"} {
+		if _, err := os.Lstat(filepath.Join(resp.Path, p)); !os.IsNotExist(err) {
+			t.Fatalf("private content %s leaked into the template (err=%v)", p, err)
+		}
+	}
+	// The live sandbox's private modes are untouched.
+	for _, p := range []string{homeKey, wsSecret} {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("live mode changed for %s: %o", p, got)
+		}
 	}
 }
 
@@ -2650,5 +2751,41 @@ func TestSaveAsTemplateUsesSignedStampMode(t *testing.T) {
 	m3 := newMgr(base3, func(string) (VolumeStamp, bool, error) { return VolumeStamp{}, false, nil })
 	if _, err := m3.SaveAsTemplate(context.Background(), "legacy-overlay", SaveAsTemplateRequest{TemplateRef: "saved-legacy:v1"}); err == nil {
 		t.Fatal("unsigned legacy volume with a .template marker was accepted")
+	}
+}
+
+// TestSaveAsTemplateUnreadableClass pins the second capture refusal class:
+// an entry the provision identity cannot read fails with ErrCaptureUnreadable
+// and the path named. Root can read mode-000 entries, so the test is
+// meaningful only as an unprivileged identity.
+func TestSaveAsTemplateUnreadableClass(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read mode-000 entries; the check is only meaningful as an unprivileged identity")
+	}
+	templatesDir := t.TempDir()
+	overlayBase := t.TempDir()
+	m, err := NewManager(Config{
+		TemplatesDir:  templatesDir,
+		OverlayBase:   overlayBase,
+		ResolveVolume: legacyResolver(overlayBase),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	sandfsDir := filepath.Join(overlayBase, "unreadable-agent")
+	createMockRootfs(t, sandfsDir)
+	p := filepath.Join(sandfsDir, "var-secret")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.SaveAsTemplate(context.Background(), "unreadable-agent", SaveAsTemplateRequest{TemplateRef: "unreadable:v1"})
+	if !errors.Is(err, ErrCaptureUnreadable) {
+		t.Fatalf("SaveAsTemplate err = %v, want ErrCaptureUnreadable", err)
+	}
+	if !strings.Contains(err.Error(), "var-secret") {
+		t.Fatalf("error does not name the unreadable path: %v", err)
 	}
 }

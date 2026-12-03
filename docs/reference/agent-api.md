@@ -109,9 +109,10 @@ taken (same agent, within the sticky window).
 negative `timeout`/`lease_duration`, `lease_duration` above the cap, invalid
 JSON); `401` missing/invalid API key; `404` sandfs not found **or owned by
 another agent** (identical response by design); `409 SANDFS_NOT_ACTIVE` (the
-sandfs is mid template-swap or deletion — retryable); `413` body > 10 MB, or
+sandfs is mid template-swap or deletion — retryable); `409 SANDFS_FROZEN` (the
+sandfs is frozen for template capture — retryable); `413` body > 10 MB, or
 the wrapped command exceeds the single-op wire cap (see
-[size limits](#request-size-limits--timeouts); over MCP this carries
+[size limits](#request-size-limits--timeouts-summary); over MCP this carries
 `error_code: EXEC_TOO_LARGE`); `502` RPC-level failure; `503` resilience error
 (retryable — see [Error model](#error-model)); `307` ownership redirect (see
 [Redirects](#redirects-307)).
@@ -280,8 +281,9 @@ released on these); `401`; `404` sandfs not found or owned by another agent
 (identical response); `413` body > 50 MB, a read `length` / write payload
 above the single-op wire cap (over MCP this carries
 `error_code: FILE_TOO_LARGE`), or a path above PATH_MAX−1
-(`FILE_PATH_TOO_LONG`); `500` unexpected handler/RPC error;
-`503`/`307` as above.
+(`FILE_PATH_TOO_LONG`); `409 SANDFS_NOT_ACTIVE` / `SANDFS_FROZEN` (the same
+lifecycle/freeze gates as execute — retryable); `500` unexpected handler/RPC
+error; `503`/`307` as above.
 
 ```bash
 curl -sS -X POST "$GW/agent/file" \
@@ -319,6 +321,7 @@ gateway's own address).
 | `sandfs_list[].template` | string | Template ref (omitted when empty). |
 | `sandfs_list[].created_at` | string | RFC 3339 timestamp. |
 | `sandfs_list[].status` | string | Lifecycle state (omitted when active: `""`). |
+| `sandfs_list[].frozen` | bool | Template-capture freeze state (omitted when false); exec/file ops are refused with `SANDFS_FROZEN` while true. |
 
 `status` is the lifecycle state (`""` = active). A non-empty value means the
 sandbox is mid template-swap or deletion: execs and file ops are refused with
@@ -408,7 +411,7 @@ curl -sS "$GW/ready"
 ## Stats and metrics (exec mode)
 
 In `-mode exec` the gateway has no human listener, so `GET /stats` and
-`GET /metrics` ride the agent listener, gated by `-ops-token-file` (a bearer
+`GET /metrics` ride the agent listener, gated by `ops_token_file` / `-ops-token-file` (a bearer
 token; without the flag both endpoints are disabled). The exec
 `/stats` projection blanks per-tenant identifiers (`sandfs_id` and command
 excerpts in `top_slow`) from every gateway's unmount stats; aggregate counters
@@ -483,6 +486,7 @@ Two recovery classes sit behind these codes:
 | `error_code` | HTTP | Meaning | `retry_after_ms` |
 |--------------|------|---------|------------------|
 | `SANDFS_NOT_ACTIVE` | 409 | SandFS mid template-swap or deletion (lifecycle gate) — wait for the operator's swap to settle, then retry. | 1000 |
+| `SANDFS_FROZEN` | 409 | SandFS frozen for template capture (freeze is on) — exec/file ops are gated until the operator unfreezes it; retry after. | 1000 |
 | `SANDBOX_CLEANING` | 503 | SandFS in CLEANING state after a failure. | 10000 |
 | `UNMOUNT_IN_PROGRESS` | 503 | A switch/unmount is in flight (dual-mount guard). | 1000 |
 | `CONCURRENT_MOUNT` | 503 | Another cold mount for this sandfs is in progress. | 1000 |

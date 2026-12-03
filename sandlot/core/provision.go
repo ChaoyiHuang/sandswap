@@ -317,6 +317,10 @@ func classifyErr(err error) string {
 		return "TEMPLATE_EXISTS"
 	case errors.Is(err, volume.ErrTemplateIdentityMismatch):
 		return "TEMPLATE_IDENTITY_MISMATCH"
+	case errors.Is(err, template.ErrCaptureCredentialDenied):
+		return "TEMPLATE_CREDENTIAL_DENIED"
+	case errors.Is(err, template.ErrCaptureUnreadable):
+		return "TEMPLATE_UNREADABLE"
 	case errors.Is(err, volume.ErrVolumeIdentityMismatch):
 		// named class on the wire (was: empty code + raw text that
 		// embedded the seed-derived path). The gateway maps it to a 409.

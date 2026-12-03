@@ -405,7 +405,8 @@ def check_error_codes():
         return "errors: nothing extracted"
     pages = [ROOT / "docs/reference/agent-api.md",
              ROOT / "docs/reference/human-api.md",
-             ROOT / "docs/reference/mcp-tools.md"]
+             ROOT / "docs/reference/mcp-tools.md",
+             ROOT / "docs/reference/ops-api.md"]
     documented = set()
     for page in pages:
         documented |= set(DOC_CAP_CODE_RE.findall(read(page)))

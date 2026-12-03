@@ -286,10 +286,16 @@ fi
 log_section "Phase 5: SaveAsTemplate → PushTemplate"
 # ══════════════════════════════════════════════════════════════════
 
-# Save the SandFS as a template
+# Save the SandFS as a template. Capture requires the explicit freeze state:
+# quit the agent loop, run the preparation sweep, drain the volume.
+FREEZE_RESP=$(tc_freeze_sandfs "$SANDFS_ID") || fail_ "freeze before save-template failed: $FREEZE_RESP"
+log_pass "SandFS frozen for template capture"
 SAVE_RESP=$(curl -s -X POST "$HUMAN_URL/human/sandfs/$SANDFS_ID/save-template" \
     -H "Content-Type: application/json" \
     -d '{"template_ref":"myapp:v1","description":"Test template from OCI integration test"}')
+# Unfreeze before any exit path: the later phases keep using this sandfs, and
+# a frozen sandfs refuses deletion in cleanup.
+tc_unfreeze_sandfs "$SANDFS_ID" >/dev/null || fail_ "unfreeze after save-template failed"
 SAVE_REF=$(echo "$SAVE_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('template_ref',''))" 2>/dev/null)
 
 if [[ "$SAVE_REF" == "myapp:v1" ]]; then
@@ -658,9 +664,12 @@ if [[ "$AUTOPULL_WRITE_CODE" != "0" ]]; then
     fail_ "failed to write unique content into $SANDFS_ID before save-template: $EXEC_RESP"
 fi
 
+FREEZE_RESP=$(tc_freeze_sandfs "$SANDFS_ID") || fail_ "freeze before autopull save failed: $FREEZE_RESP"
+log_pass "SandFS frozen for autopull capture"
 AUTOPULL_SAVE=$(curl -s -X POST "$HUMAN_URL/human/sandfs/$SANDFS_ID/save-template" \
     -H "Content-Type: application/json" \
     -d '{"template_ref":"autopull:v1","description":"auto-pull-on-create fixture"}')
+tc_unfreeze_sandfs "$SANDFS_ID" >/dev/null || fail_ "unfreeze after autopull save failed"
 AUTOPULL_REF=$(echo "$AUTOPULL_SAVE" | python3 -c "import sys,json; print(json.load(sys.stdin).get('template_ref',''))" 2>/dev/null)
 if [[ "$AUTOPULL_REF" == "autopull:v1" ]]; then
     log_pass "SaveAsTemplate succeeded: autopull:v1"

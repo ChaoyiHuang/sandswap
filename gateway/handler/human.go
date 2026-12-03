@@ -209,6 +209,31 @@ func (h *HumanHandler) writeStorageErr(w http.ResponseWriter, err error, action 
 		})
 		return
 	}
+	// Template-capture policy refusals. The node's message carries only
+	// rootfs-relative paths (never a seed-derived host path), so returning it
+	// is the actionable answer: remove the credential / fix the unreadable
+	// entry, then retry. 409: the state (the volume) conflicts with a template
+	// capture, not a server failure.
+	if strings.Contains(err.Error(), "TEMPLATE_CREDENTIAL_DENIED") {
+		h.logger.Warn(action+" refused: credential-denylisted path in the rootfs", "error", err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]string{
+			"error":      strings.TrimPrefix(err.Error(), "TEMPLATE_CREDENTIAL_DENIED: "),
+			"error_code": "TEMPLATE_CREDENTIAL_DENIED",
+		})
+		return
+	}
+	if strings.Contains(err.Error(), "TEMPLATE_UNREADABLE") {
+		h.logger.Warn(action+" refused: unreadable rootfs entry", "error", err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]string{
+			"error":      strings.TrimPrefix(err.Error(), "TEMPLATE_UNREADABLE: "),
+			"error_code": "TEMPLATE_UNREADABLE",
+		})
+		return
+	}
 	// TEMPLATE_IDENTITY_MISMATCH: the ref file names a different
 	// name:version than the caller asked for — the filename-collision or a
 	// tampered ref. Never serve/delete it through the colliding name.
@@ -755,6 +780,21 @@ func (h *HumanHandler) deleteAgent(w http.ResponseWriter, r *http.Request, agent
 		writeJSONError(w, "failed to list agent sandfs", http.StatusInternalServerError)
 		return
 	}
+	// Frozen ceiling, checked for EVERY owned sandfs BEFORE any teardown: a
+	// frozen sandfs is a capture source (possibly mid save-template), and the
+	// cascade reaches teardownSandfs directly — without this the agent delete
+	// would be the one path that pulls a frozen volume out from under a copy.
+	// All-or-nothing on purpose: refusing after some sandfs were torn down
+	// would leave a half-deleted agent. The cached Frozen flag is reliable in
+	// the refusing direction (true was committed; only an unfreeze can lag),
+	// and the store seam refuses the closing status write atomically for the
+	// freeze that commits inside the window (the loop below maps it).
+	for _, sf := range sandfsList {
+		if sf.Frozen {
+			writeFrozenRefusal(w, sf, "agent delete refused: ")
+			return
+		}
+	}
 	// Partial failures leave orphaned volume directories on shared storage (the
 	// identity record and agent are deleted regardless — the operator asked for
 	// the agent to go). Collect them for ONE aggregate log carrying the exact
@@ -767,6 +807,19 @@ func (h *HumanHandler) deleteAgent(w http.ResponseWriter, r *http.Request, agent
 	var orphans []orphan
 	for _, sf := range sandfsList {
 		if delErr := h.teardownSandfs(sf.ID, agentDeleteWaitSec); delErr != nil {
+			if errors.Is(delErr, identity.ErrSandfsFrozen) {
+				// A freeze committed between the pre-check above and this
+				// teardown: the store seam refused the deleting gate. STOP —
+				// the agent stays (with this and any later sandfs), the ones
+				// already torn down are gone as asked; unfreeze and retry.
+				h.logger.Warn("agent delete stopped at a frozen sandfs", "sandfsID", sf.ID, "agentID", agentID)
+				frozen := &identity.Record{ID: sf.ID, Frozen: true}
+				if fresh, ferr := freshRecord(h.identityStore, sf.ID); ferr == nil && fresh != nil {
+					frozen = fresh
+				}
+				writeFrozenRefusal(w, frozen, "agent delete refused: ")
+				return
+			}
 			h.logger.Warn("failed to delete sandfs during agent deletion",
 				"sandfsID", sf.ID, "agentID", agentID, "error", delErr)
 			orphans = append(orphans, orphan{id: sf.ID, path: filepath.Join(h.registry.VolRoot(), sf.ID), err: delErr})
@@ -1139,7 +1192,25 @@ type OwnershipSyncReleaser interface {
 const ownershipReleaseAttempts = 5
 
 func (h *HumanHandler) deleteSandFS(w http.ResponseWriter, r *http.Request, sandfsID string) {
+	// A frozen sandfs is the source of a (possibly running) capture: deletion
+	// mid-freeze/save would pull the volume out from under it. Unfreeze first.
+	// A transient read failure fails closed (503) rather than skipping the
+	// gate; a missing record falls through to the teardown's own error.
+	if rec, err := freshRecord(h.identityStore, sandfsID); err == nil && rec != nil {
+		if frozenLifecycleRefusal(w, rec) {
+			return
+		}
+	} else if err != nil && !errors.Is(err, identity.ErrSandFSNotFound) {
+		writeJSONError(w, "identity store unavailable; retry", http.StatusServiceUnavailable)
+		return
+	}
 	if err := h.teardownSandfs(sandfsID, defaultDetachWaitSec); err != nil {
+		if errors.Is(err, identity.ErrSandfsFrozen) {
+			// A freeze committed between the pre-check above and the deleting
+			// gate: the store seam's refusal is authoritative.
+			writeFrozenRefusal(w, &identity.Record{ID: sandfsID, Frozen: true}, "")
+			return
+		}
 		// Through the ONE storage-error mapping table: DeleteVolume raises the
 		// same VOLUME_IDENTITY_MISMATCH class as the create/swap paths (its
 		// node text embeds the volume path and the foreign sandfs id), and an
@@ -1399,9 +1470,11 @@ func (h *HumanHandler) settleDetached(sandfsID, trigger string) (bool, string) {
 // drain every mount, settle to "detached". Idempotent; re-issue resumes a
 // drain that outlived its budget (202).
 func (h *HumanHandler) detachTemplate(w http.ResponseWriter, r *http.Request, sandfsID string) {
-	rec, err := h.identityStore.GetSandFS(sandfsID)
-	if err != nil {
-		writeJSONError(w, "sandfs not found", http.StatusNotFound)
+	rec, ok := freshRecordOrError(w, h.identityStore, sandfsID)
+	if !ok {
+		return
+	}
+	if frozenLifecycleRefusal(w, rec) {
 		return
 	}
 	if rec.Mode != "overlay" {
@@ -1489,9 +1562,11 @@ type attachResult struct {
 // SwapTemplate on the storage plane, record completion. Returns ok=false
 // after writing the HTTP error when validation or the op fails.
 func (h *HumanHandler) attachFlow(w http.ResponseWriter, r *http.Request, sandfsID string) (*attachResult, bool) {
-	rec, err := h.identityStore.GetSandFS(sandfsID)
-	if err != nil {
-		writeJSONError(w, "sandfs not found", http.StatusNotFound)
+	rec, ok := freshRecordOrError(w, h.identityStore, sandfsID)
+	if !ok {
+		return nil, false
+	}
+	if frozenLifecycleRefusal(w, rec) {
 		return nil, false
 	}
 	if rec.Mode != "overlay" {
@@ -1619,9 +1694,11 @@ func (h *HumanHandler) swapTemplate(w http.ResponseWriter, r *http.Request, sand
 		return
 	}
 
-	rec, err := h.identityStore.GetSandFS(sandfsID)
-	if err != nil {
-		writeJSONError(w, "sandfs not found", http.StatusNotFound)
+	rec, ok := freshRecordOrError(w, h.identityStore, sandfsID)
+	if !ok {
+		return
+	}
+	if frozenLifecycleRefusal(w, rec) {
 		return
 	}
 	if rec.Mode != "overlay" {
@@ -1929,13 +2006,28 @@ func (h *HumanHandler) saveAsTemplate(w http.ResponseWriter, r *http.Request, sa
 		})
 		return
 	}
-	// Lifecycle gate: snapshotting a sandfs mid swap/deletion would capture a
-	// half-transitioned volume. Detached state is fine to snapshot (the volume
-	// is quiesced) — but save-template is flat-only anyway, and flat sandfs
-	// never enter the lifecycle states; the check is defense in depth.
-	if rec, err := h.identityStore.GetSandFS(sandfsID); err == nil && !rec.IsActive() {
-		writeJSONError(w, fmt.Sprintf("sandfs is not active (status %q)", rec.Status), http.StatusConflict)
+	// Template capture requires the explicit freeze state. The record is read
+	// LINEARIZABLY: a stale "frozen" after an unfreeze is the dangerous
+	// direction (the copy would race live writes), so the watch cache is not
+	// enough here. The store seam re-checks frozen atomically with the save
+	// lock below; this read is the fast, explanatory refusal. A missing record
+	// is left to the storage plane / save-lock seam (the historical unknown-id
+	// behavior).
+	rec, rerr := freshRecord(h.identityStore, sandfsID)
+	if rerr != nil && !errors.Is(rerr, identity.ErrSandFSNotFound) {
+		writeJSONError(w, "identity store unavailable; retry", http.StatusServiceUnavailable)
 		return
+	}
+	if rerr == nil && rec != nil {
+		// Defense in depth: flat sandfs never enter the lifecycle states.
+		if !rec.IsActive() {
+			writeSandfsNotActive(w, rec.Status)
+			return
+		}
+		if !rec.Frozen {
+			writeFreezeRequired(w)
+			return
+		}
 	}
 	ops := h.storageOps()
 	if ops == nil {
@@ -1977,6 +2069,17 @@ func (h *HumanHandler) saveAsTemplate(w http.ResponseWriter, r *http.Request, sa
 		}
 	}
 
+	// Reserve the capture slot BEFORE the prov copy. AcquireSaveLock re-checks
+	// the frozen state atomically with the reservation (the fresh read above
+	// can be stale by a freeze(off)), and its renewal keeps the slot live for
+	// the whole copy so an unfreeze cannot race it. The frozen flag itself is
+	// NOT cleared by the save: the operator unfreezes explicitly.
+	lock, ok := h.acquireSaveLock(w, sandfsID)
+	if !ok {
+		return
+	}
+	defer lock.release()
+
 	resp, err := ops.SaveAsTemplate(sandfsID, storage.SaveAsRequest{
 		TemplateRef: req.TemplateRef,
 		Description: req.Description,
@@ -1985,6 +2088,19 @@ func (h *HumanHandler) saveAsTemplate(w http.ResponseWriter, r *http.Request, sa
 	})
 	if err != nil {
 		h.writeStorageErr(w, err, "save as template")
+		return
+	}
+	// The copy published, but the slot was lost under it (the record was
+	// unfrozen or deleted mid-copy): the capture is no longer guaranteed to
+	// be a point-in-time snapshot, so this is NOT reported as a clean save.
+	// The template is on disk — name it so the operator can verify or delete
+	// it instead of trusting a 200.
+	if lock.lost.Load() {
+		h.logger.Error("template published without holding the capture slot; treat as inconsistent",
+			"sandfsID", sandfsID, "template", req.TemplateRef, "path", resp.Path)
+		writeJSONError(w, fmt.Sprintf(
+			"template %q was published, but the capture lost its reservation mid-copy (the sandfs was unfrozen or changed under it): verify it or delete it before use",
+			req.TemplateRef), http.StatusBadGateway)
 		return
 	}
 

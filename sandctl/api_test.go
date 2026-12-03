@@ -24,6 +24,7 @@ import (
 // apiRecorder records the last request seen by the fake gateway/human server.
 type apiRecorder struct {
 	method, path, auth string
+	opsToken           string
 	body               map[string]any
 }
 
@@ -34,6 +35,7 @@ func newRecordingServer(t *testing.T) (*httptest.Server, *apiRecorder) {
 		rec.method = r.Method
 		rec.path = r.URL.Path
 		rec.auth = r.Header.Get("Authorization")
+		rec.opsToken = r.Header.Get(opsTokenHeader)
 		var m map[string]any
 		json.NewDecoder(r.Body).Decode(&m)
 		if m == nil {
@@ -316,8 +318,8 @@ func TestDryRunPagedLists(t *testing.T) {
 		call func()
 		path string
 	}{
-		{"agent list", func() { apiAgent(g, []string{"list"})}, "/human/agent"},
-		{"sandfs list", func() { apiSandFS(g, []string{"list"})}, "/human/sandfs"},
+		{"agent list", func() { apiAgent(g, []string{"list"}) }, "/human/agent"},
+		{"sandfs list", func() { apiSandFS(g, []string{"list"}) }, "/human/sandfs"},
 	} {
 		if out := captureStdout(t, tc.call); strings.TrimSpace(out) != "" {
 			t.Errorf("%s: --dry-run printed a body: %q", tc.name, out)
@@ -325,5 +327,33 @@ func TestDryRunPagedLists(t *testing.T) {
 		if errs := captureStderr(t, tc.call); !strings.Contains(errs, "GET "+g.HumanURL+tc.path) {
 			t.Errorf("%s: --dry-run did not print the request, got %q", tc.name, errs)
 		}
+	}
+}
+
+// TestAPISandFSFreeze pins the exec-plane transport: freeze posts to the exec
+// gateway's /ops route carrying the ops bearer. There is no human-API
+// fallback (the endpoint does not exist on the human listener).
+func TestAPISandFSFreeze(t *testing.T) {
+	srv, rec := newRecordingServer(t)
+	tok := filepath.Join(t.TempDir(), "ops-token")
+	if err := os.WriteFile(tok, []byte("sekret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g := Global{GatewayURL: srv.URL, OpsTokenFile: tok, RunDir: t.TempDir()}
+	captureStdout(t, func() {
+		apiSandFS(g, []string{"freeze", "sf-1", "--on", "--force", "--reason", "build snapshot"})
+	})
+	if rec.method != "POST" || rec.path != "/ops/sandfs/sf-1/freeze" || rec.auth != "Bearer sekret" {
+		t.Errorf("ops freeze: %s %s auth=%q", rec.method, rec.path, rec.auth)
+	}
+	if rec.opsToken != "sekret" {
+		t.Errorf("ops freeze redirect-safe header = %q, want the bearer", rec.opsToken)
+	}
+	if rec.body["on"] != true || rec.body["force"] != true || rec.body["reason"] != "build snapshot" {
+		t.Errorf("ops freeze body: %v", rec.body)
+	}
+	captureStdout(t, func() { apiSandFS(g, []string{"freeze", "sf-1", "--off"}) })
+	if rec.body["on"] != false {
+		t.Errorf("ops unfreeze body: %v", rec.body)
 	}
 }

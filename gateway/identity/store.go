@@ -35,6 +35,47 @@ import (
 // must never degrade into "the record is missing, delete the volume anyway".
 var ErrSandFSNotFound = errors.New("sandfs not found")
 
+// Freeze/save-lock sentinels: stable classes the handlers map to named HTTP
+// refusals.
+var (
+	ErrSandfsNotActive  = errors.New("sandfs is not active")
+	ErrSandfsNotFlat    = errors.New("sandfs is not a flat sandfs")
+	ErrSandfsNotFrozen  = errors.New("sandfs is not frozen")
+	ErrSandfsFrozen     = errors.New("sandfs is frozen for template capture")
+	ErrSaveLockBusy     = errors.New("sandfs save is already in progress")
+	errSaveLockMismatch = errors.New("save lock token does not match")
+)
+
+// errFrozenTransition refuses a lifecycle CLOSING transition on a frozen
+// record (the volume is a capture source). Enforced inside the status write
+// in both stores — a handler pre-check alone can race a freeze commit — so
+// every teardown caller is fenced by one rule. Opening transitions (to "")
+// are never refused.
+func errFrozenTransition(sandfsID, to string, rec *Record) error {
+	if to != "" && rec.Frozen {
+		return fmt.Errorf("%w: %s", ErrSandfsFrozen, sandfsID)
+	}
+	return nil
+}
+
+// FreezeStore is the write seam for the freeze state and the save lock. A
+// store without it refuses the freeze flow (fail-closed).
+type FreezeStore interface {
+	// SetSandfsFrozen sets/clears the quiesce state. Setting true requires an
+	// active flat record; clearing refuses while a live save lock exists and
+	// clears an expired one. Both checks run inside the record write.
+	SetSandfsFrozen(sandfsID string, frozen bool, reason string) error
+	// AcquireSaveLock atomically checks Frozen + active and reserves the save
+	// slot. Returns ErrSandfsNotFrozen / ErrSandfsNotActive / ErrSaveLockBusy.
+	AcquireSaveLock(sandfsID, token string, until time.Time) error
+	// ExtendSaveLock renews the caller's lock (a long copy must not let the
+	// deadline expire under it). ErrSaveLockBusy when the token was replaced.
+	ExtendSaveLock(sandfsID, token string, until time.Time) error
+	// ClearSaveLock releases the lock when the token still matches; a stale
+	// holder's clear is a no-op, never a clobber.
+	ClearSaveLock(sandfsID, token string) error
+}
+
 // Agent represents an AI agent caller with a connection-level API key.
 // An agent owns one or more SandFS instances.
 //
@@ -77,6 +118,22 @@ func cloneAgent(a *Agent) *Agent {
 // MaxDescriptionRunes is the shared description limit for Agent and SandFS
 // records. It is a character (rune) limit, not a byte limit.
 const MaxDescriptionRunes = 200
+
+// MaxFreezeReasonRunes bounds the freeze reason (display meta kept for the
+// whole freeze); 200 runes matches the description class.
+const MaxFreezeReasonRunes = MaxDescriptionRunes
+
+// validateFreezeReason is the store-side guard (the HTTP handler gives the
+// named 400 first).
+func validateFreezeReason(reason string) error {
+	if !utf8.ValidString(reason) {
+		return fmt.Errorf("freeze reason is not valid UTF-8")
+	}
+	if utf8.RuneCountInString(reason) > MaxFreezeReasonRunes {
+		return fmt.Errorf("freeze reason exceeds %d characters", MaxFreezeReasonRunes)
+	}
+	return nil
+}
 
 // ValidateDescription enforces the shared 200-rune, valid-UTF-8 rule.
 func ValidateDescription(desc string) error {
@@ -130,6 +187,29 @@ type Record struct {
 	// records only (the same reasoning that put Status here). The exec
 	// plane ignores it entirely.
 	Namespace string `json:"namespace,omitempty"`
+	// Frozen is the template-capture quiesce state: while true agent
+	// operations are refused (409 SANDFS_FROZEN) and save-template may run.
+	// Written only after a successful drain, so true means the volume is a
+	// safe copy source. Orthogonal to Status (see handler.FreezeDirect).
+	Frozen bool `json:"frozen,omitempty"`
+	// FrozenAt is when the current freeze began. Display metadata on the
+	// EtcdStore (merged into human-API reads only while Frozen is set). A
+	// pointer so a non-frozen record omits it (encoding/json does not omit a
+	// zero time.Time).
+	FrozenAt *time.Time `json:"frozen_at,omitempty"`
+	// FreezeReason is the operator's note for the current freeze; display
+	// metadata like FrozenAt, never read on the exec hot path.
+	FreezeReason string `json:"freeze_reason,omitempty"`
+	// SaveLock is the save-in-progress guard (nil except during a capture);
+	// unfreeze refuses while it is live.
+	SaveLock *SaveLock `json:"-"`
+}
+
+// SaveLock is one in-flight capture reservation: Until is the crash backstop
+// (a live saver renews it), Token scopes Extend/Clear against a stale holder.
+type SaveLock struct {
+	Until time.Time
+	Token string
 }
 
 // DefaultNamespace is the namespace of records created before namespaces

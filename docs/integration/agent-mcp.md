@@ -351,6 +351,6 @@ from a workspace file; then navigate, click and read the DOM with one
 would dominate the loop — while against a warm driver each step is one
 small command, and the session state (cookies, the open page) lives in
 the driver. Template: the flat `ubuntu:<release>` sandbox plus the
-Playwright browsers, then `save-template` to freeze it. The same shape
+Playwright browsers, then `freeze` + `save-template` to capture it. The same shape
 covers a database or REPL kept alive in the background, a build watcher,
 or a Jupyter kernel driven through a file.

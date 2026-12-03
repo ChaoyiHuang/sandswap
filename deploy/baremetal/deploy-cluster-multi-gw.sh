@@ -206,6 +206,12 @@ log "[3/9] Generating per-node configs → $STAGE"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 
+# Ops credential pair (see sandswap_ensure_ops_token): ship ONLY the digest
+# to gateway hosts; the plaintext stays on the control host.
+sandswap_ensure_ops_token
+cp "$SANDSWAP_ETC/ops.token.sha256" "$STAGE/ops.token.sha256"
+chmod 0600 "$STAGE/ops.token.sha256"
+
 TLS_DIR="/etc/sandswap/certs"
 
 # 3a. exec gateways
@@ -390,6 +396,12 @@ log "  the wrong host is refused at the handshake by name; the prov host additio
 log "  gets its prov pair + the prov.key copy; the volume-seed file ships ONLY to"
 log "  prov hosts; the registry credential never rides argv (config file 0640"
 log "  root:<group>)."
+log "  ops credential:  ops.token.sha256 → /etc/sandswap/ops.token.sha256 on EVERY"
+log "                   gateway host, chown root:<gateway group> && chmod 0640 (it is"
+log "                   the sha256:<hex> DIGEST that gates /stats, /metrics and"
+log "                   /ops/* — the template-capture freeze — on the exec agent"
+log "                   listener; the plaintext bearer stays on the control host;"
+log "                   scp does not preserve modes)"
 log "  exec gateway:    gateway-exec-<i>.yaml → /etc/sandswap/gateway-exec.yaml; sandswap-gateway@exec"
 log "  human gateway:   gateway-human.yaml → /etc/sandswap/; sandswap-gateway@human"
 log "  sandns:    sandns.yaml → /etc/sandswap/; sandswap-sandns.service"

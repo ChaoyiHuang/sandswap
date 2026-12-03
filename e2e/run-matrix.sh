@@ -134,6 +134,7 @@ MATRIX_SPEC=(
     "e2e/template-lifecycle.sh|A||-|"
     "e2e/template-swap.sh|A||-|"
     "e2e/template-ref-isolation.sh|A||-|"
+    "e2e/freeze-save-template.sh|A||-|freeze on/off state, save requires frozen, private content + denylist policy"
     "e2e/sandfs-delete-lifecycle.sh|A||-|"
     "e2e/lifecycle-split-gateway.sh|A||-|"
     "e2e/multi-agents.sh|A||-|"

@@ -119,8 +119,10 @@ all` (sysctls, `/dev/net/tun`, directories, vhost_vsock, the
 generate `sandlot.yaml` (`gateway_addr: localhost:9998`) → start
 `sandswap-sandlot.service` → wait for pool readiness → write
 `/etc/sandswap/sandctl.env` — the public client contract (gateway/human
-URLs, TLS toggle, CA path; `root:root` `0644`, never a private key) that
-`sandctl` reads automatically — → verify.
+URLs, TLS toggle, CA path, and the PATH of the plaintext ops bearer, never a
+private key) that `sandctl` reads automatically — → verify. The generated
+gateway config carries `ops_token_file` pointing at the ops DIGEST file
+(see §9).
 
 Verification:
 
@@ -490,6 +492,16 @@ multi-node install (`deploy-cluster-multi-gw.sh` prints the per-node
 commands, it does not install) must run it on every node that loads a
 keypair, or the gateway/sandlot units fail to start with
 `open .../stream.key: permission denied`.
+
+Every **gateway** host also needs the ops DIGEST at
+`/etc/sandswap/ops.token.sha256` (`sha256:<hex>`, `root:<gateway group>`
+`0640`), named by `ops_token_file` in the generated config. The deployers
+mint the plaintext/digest pair locally; a manual multi-node install ships
+ONLY the stage's `ops.token.sha256` to gateway hosts (the plaintext
+`ops.token` stays on the control host for sandctl). Without it the gateway
+serves no ops endpoints (fail-closed). The bearer is replayable on a
+plaintext network path; enable agent TLS or restrict the listener network
+(the gateway logs a startup warning otherwise).
 
 ## 10. Service identities and permissions
 
@@ -1043,7 +1055,7 @@ Everything under `deploy/baremetal/`, and when to reach for each:
 |---|---|---|
 | `deploy-single-node.sh` | one host, gateway + sandlot, end to end (`--skip-build --no-tls --keep --pool SPEC`; `--no-tls` = plaintext HTTP listeners, stream mTLS always); after the pool gate it writes the `/etc/sandswap/sandctl.env` client contract | dev/eval |
 | `deploy-one-machine-etcd.sh` | the one-machine etcd topology for real: co-located mTLS etcd + exec/human gateways + one exec + one prov sandlot on one host (`--pool`, `--no-tls`, `--skip-build`; `--no-tls` = plaintext HTTP + etcd, stream mTLS always); after its gates it writes the client contract with the etcd endpoint | single box with etcd / staging |
-| `deploy-cluster-one-gw.sh` | the small-cluster shape (1 GW host + N sandlot hosts), **local-only by design (no ssh)**: `--role prepare` builds a self-describing stage bundle (certs minus ca.key, per-node configs, the cluster config) on the control host; each target host runs `--role gateway\|sandlot\|all` (auto-detected) and installs **locally** from the stage; `--config` alone = single-box rehearsal (prepare + all roles + verify). Ship the release tree + stage to every host yourself or via Ansible/rsync | small clusters; single-box rehearsals |
+| `deploy-cluster-one-gw.sh` | the small-cluster shape (1 GW host + N sandlot hosts), **local-only by design (no ssh)**: `--role prepare` builds a self-describing stage bundle (certs minus ca.key, per-node configs, the cluster config, and the exec-plane ops digest) on the control host; each target host runs `--role gateway\|sandlot\|all` (auto-detected) and installs **locally** from the stage; `--config` alone = single-box rehearsal (prepare + all roles + verify). Ship the release tree + stage to every host yourself or via Ansible/rsync | small clusters; single-box rehearsals |
 | `deploy-cluster-multi-gw.sh` | YAML-driven production cluster: etcd + exec/human gateways + sandns + sandlots | production |
 | `deploy-cluster-one-gw-simulation.sh` | the small cluster **simulated on one host** (multi-instance sandlots via `instance.id`) | no spare hosts |
 | `deploy-cluster-multi-gw-simulation.sh` | the production topology simulated on one host | no spare hosts |

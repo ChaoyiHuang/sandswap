@@ -731,6 +731,29 @@ func (l *Lease) EntryInfo(sandfsID string) (nodeID, spec string, ok bool) {
 	return e.NodeID, e.Spec, true
 }
 
+// BusyState reports the in-flight work the freeze admission check must see:
+// activeExecs is the RPC refcount on the lease entry (0 when no entry exists),
+// and bgActive is the number of background execs still live (not done and
+// within their lease deadline). A cold mount in flight has no entry; the
+// freeze flow consults lease.DispatchInFlight for that half.
+func (l *Lease) BusyState(sandfsID string) (activeExecs, bgActive int) {
+	s := l.shard(sandfsID)
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	e, ok := s.entries[sandfsID]
+	if !ok {
+		return 0, 0
+	}
+	for _, h := range e.bgExecs {
+		if !h.done && now.Before(h.deadline) {
+			bgActive++
+		}
+	}
+	return e.activeExecs, bgActive
+}
+
 // HasEntry reports whether ANY lease entry exists for the sandfs — including
 // one in the unmounting state. The Drainer's settle criterion: an entry that
 // survives means a mount may still be live (SettleUnmount deletes the entry

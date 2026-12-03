@@ -12,24 +12,34 @@
 package handler
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
-func newOpsGate(t *testing.T, content string) (*OpsTokenGate, string) {
+// opsTokenDigest renders the gateway-side credential file for a plaintext
+// bearer: the ONLY format NewOpsTokenGate accepts.
+func opsTokenDigest(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return OpsTokenHashPrefix + hex.EncodeToString(sum[:]) + "\n"
+}
+
+func newOpsGate(t *testing.T, token string) (*OpsTokenGate, string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "ops.token")
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+	path := filepath.Join(t.TempDir(), "ops.token.sha256")
+	if err := os.WriteFile(path, []byte(opsTokenDigest(token)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	g, err := NewOpsTokenGate(path, slog.New(slog.DiscardHandler))
 	if err != nil {
-		t.Fatalf("NewOpsTokenGate(%q): %v", content, err)
+		t.Fatalf("NewOpsTokenGate(%q): %v", token, err)
 	}
 	return g, path
 }
@@ -48,31 +58,47 @@ func gateDo(g *OpsTokenGate, auth string) *httptest.ResponseRecorder {
 	return rec
 }
 
-// Construction fail-fast: a configured-but-broken credential file must
-// refuse to boot, not serve open and not crash mid-serve.
+// Construction fail-fast: a configured-but-wrong credential file must refuse
+// to boot, not serve open and not crash mid-serve. That includes a file
+// holding the plaintext bearer: the gateway-side artifact is the digest.
 func TestOpsTokenGateConstructionValidation(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
 	if _, err := NewOpsTokenGate(filepath.Join(t.TempDir(), "absent"), logger); err == nil {
 		t.Fatal("missing file accepted")
 	}
-	for name, content := range map[string]string{"": "", "whitespace": "  \n \t "} {
+	cases := map[string]string{
+		"empty":         "",
+		"whitespace":    "  \n \t ",
+		"plaintext":     "opswire-secret",
+		"bad hex":       OpsTokenHashPrefix + strings.Repeat("z", 64),
+		"short digest":  OpsTokenHashPrefix + strings.Repeat("a", 63),
+		"long digest":   OpsTokenHashPrefix + strings.Repeat("a", 65),
+		"unknown algo":  "md5:" + strings.Repeat("a", 32),
+		"missing colon": "sha256" + strings.Repeat("a", 64),
+	}
+	for name, content := range cases {
 		p := filepath.Join(t.TempDir(), "t")
-		os.WriteFile(p, []byte(content), 0o600)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := NewOpsTokenGate(p, logger); err == nil {
-			t.Fatalf("empty %q accepted", name)
+			t.Fatalf("%s: accepted", name)
 		}
 	}
 	p := filepath.Join(t.TempDir(), "big")
-	os.WriteFile(p, make([]byte, OpsTokenMaxBytes+1), 0o600)
+	if err := os.WriteFile(p, make([]byte, OpsTokenMaxBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := NewOpsTokenGate(p, logger); err == nil {
 		t.Fatal("oversized file accepted")
 	}
 }
 
 // The request matrix: no header, wrong scheme, wrong token → 401; the right
-// token passes through to the handler.
+// token passes through to the handler. The bearer scheme is case-insensitive
+// (RFC 7235, matching identity.ExtractAPIKey).
 func TestOpsTokenGateRequestMatrix(t *testing.T) {
-	g, _ := newOpsGate(t, "  opswire-secret \n")
+	g, _ := newOpsGate(t, "opswire-secret")
 	cases := []struct {
 		name string
 		auth string
@@ -81,7 +107,10 @@ func TestOpsTokenGateRequestMatrix(t *testing.T) {
 		{"no header", "", http.StatusUnauthorized},
 		{"not bearer", "Basic opswire-secret", http.StatusUnauthorized},
 		{"wrong token", "Bearer nope", http.StatusUnauthorized},
-		{"right token (trimmed at load)", "Bearer opswire-secret", http.StatusOK},
+		{"right token", "Bearer opswire-secret", http.StatusOK},
+		{"lowercase scheme", "bearer opswire-secret", http.StatusOK},
+		{"uppercase scheme", "BEARER opswire-secret", http.StatusOK},
+		{"ows around value", "Bearer  opswire-secret ", http.StatusOK},
 		{"empty guess", "Bearer ", http.StatusUnauthorized},
 	}
 	for _, tc := range cases {
@@ -91,7 +120,23 @@ func TestOpsTokenGateRequestMatrix(t *testing.T) {
 	}
 }
 
-// Rotation by file write: the mtime change re-reads the token. The new token
+// The configured digest is a verifier, never a bearer: presenting it (with
+// or without its prefix) must not authenticate.
+func TestOpsTokenGateDigestIsNotABearer(t *testing.T) {
+	g, _ := newOpsGate(t, "secret-token")
+	sum := sha256.Sum256([]byte("secret-token"))
+	digestHex := hex.EncodeToString(sum[:])
+	for _, presented := range []string{
+		"Bearer " + digestHex,
+		"Bearer " + OpsTokenHashPrefix + digestHex,
+	} {
+		if got := gateDo(g, presented).Code; got != http.StatusUnauthorized {
+			t.Errorf("%q: code = %d, want 401", presented, got)
+		}
+	}
+}
+
+// Rotation by file write: the mtime change re-reads the digest. The new token
 // serves, the old one stops serving — no restart involved.
 func TestOpsTokenGateHotReload(t *testing.T) {
 	g, path := newOpsGate(t, "old-token")
@@ -100,7 +145,7 @@ func TestOpsTokenGateHotReload(t *testing.T) {
 	}
 	// mtime granularity: force a change the stat check can observe.
 	time.Sleep(1100 * time.Millisecond)
-	if err := os.WriteFile(path, []byte("new-token"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(opsTokenDigest("new-token")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if got := gateDo(g, "Bearer new-token").Code; got != http.StatusOK {
@@ -111,22 +156,31 @@ func TestOpsTokenGateHotReload(t *testing.T) {
 	}
 }
 
-// A rotation that lands the file in a BROKEN state (emptied) must fail
-// CLOSED: the previous token is not installed-over with nothing, and once a
-// valid file returns the gate reopens — the closed window is exactly the
-// broken-file window.
+// A rotation that lands the file in a BROKEN state (emptied or malformed)
+// must fail CLOSED; once a valid file returns the gate reopens — the closed
+// window is exactly the broken-file window.
 func TestOpsTokenGateFailClosedOnBrokenRotation(t *testing.T) {
 	g, path := newOpsGate(t, "good-token")
 	if got := gateDo(g, "Bearer good-token").Code; got != http.StatusOK {
 		t.Fatalf("pre-rotation: %d", got)
 	}
-	time.Sleep(1100 * time.Millisecond)
-	os.WriteFile(path, []byte("   "), 0o600)
-	if got := gateDo(g, "Bearer good-token").Code; got != http.StatusUnauthorized {
-		t.Fatalf("broken rotation must fail closed, got %d", got)
+	for name, broken := range map[string]string{
+		"emptied":   "   ",
+		"malformed": "not-a-digest",
+		"plaintext": "good-token",
+	} {
+		time.Sleep(1100 * time.Millisecond)
+		if err := os.WriteFile(path, []byte(broken), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := gateDo(g, "Bearer good-token").Code; got != http.StatusUnauthorized {
+			t.Fatalf("%s rotation must fail closed, got %d", name, got)
+		}
 	}
 	time.Sleep(1100 * time.Millisecond)
-	os.WriteFile(path, []byte("back-token"), 0o600)
+	if err := os.WriteFile(path, []byte(opsTokenDigest("back-token")), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if got := gateDo(g, "Bearer back-token").Code; got != http.StatusOK {
 		t.Fatalf("recovered rotation must reopen, got %d", got)
 	}
@@ -141,9 +195,8 @@ func TestOpsEndpointsDisabled(t *testing.T) {
 	}
 }
 
-// A revoked (empty) token must reject the EMPTY bearer value — "Bearer " with
-// a trailing space is preserved on HTTP/2, and ConstantTimeCompare("", "")
-// would otherwise return 1 and open the gate.
+// A revoked (empty) digest must reject the EMPTY bearer value — "Bearer "
+// with a trailing space is preserved on HTTP/2, and must never authenticate.
 func TestOpsTokenGateEmptyBearerNeverMatchesEmptyToken(t *testing.T) {
 	g, path := newOpsGate(t, "good-token")
 	time.Sleep(1100 * time.Millisecond)
@@ -159,7 +212,7 @@ func TestOpsTokenGateEmptyBearerNeverMatchesEmptyToken(t *testing.T) {
 }
 
 // Deleting the token file is a revocation, not a reason to keep serving the
-// cached token.
+// cached digest.
 func TestOpsTokenGateFileRemovedRevokes(t *testing.T) {
 	g, path := newOpsGate(t, "good-token")
 	if got := gateDo(g, "Bearer good-token").Code; got != http.StatusOK {
@@ -170,5 +223,38 @@ func TestOpsTokenGateFileRemovedRevokes(t *testing.T) {
 	}
 	if got := gateDo(g, "Bearer good-token").Code; got != http.StatusUnauthorized {
 		t.Fatalf("token served after the file was removed: code = %d, want 401", got)
+	}
+}
+
+// TestOpsTokenGateRedirectSafeHeader pins the cross-host redirect credential:
+// a 307 to the owner gateway preserves custom headers but strips
+// Authorization, so the gate must accept the same token in
+// X-Sandswap-Ops-Token. The value semantics are identical to the bearer.
+func TestOpsTokenGateRedirectSafeHeader(t *testing.T) {
+	g, _ := newOpsGate(t, "opswire-secret")
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  int
+	}{
+		{"right", "opswire-secret", http.StatusOK},
+		{"ows around value", " opswire-secret ", http.StatusOK},
+		{"wrong", "nope", http.StatusUnauthorized},
+		{"empty", "", http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/ops/sandfs/sf/freeze", nil)
+			if tc.value != "" {
+				req.Header.Set(OpsTokenHeader, tc.value)
+			}
+			rec := httptest.NewRecorder()
+			g.Wrap(inner).ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.want)
+			}
+		})
 	}
 }

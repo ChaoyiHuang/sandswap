@@ -729,6 +729,17 @@ var ErrRefExists = errors.New("template ref already exists")
 // create it.
 var ErrRefIdentityMismatch = errors.New("ref entry does not name the requested ref")
 
+// Template-capture policy refusals. They are distinct wire classes (mapped by
+// sandlot/core's classifyErr) because the operator remedy differs: remove the
+// credential / fix the unreadable entry, then retry — and the message names
+// the offending rootfs-relative paths.
+var (
+	// ErrCaptureCredentialDenied: a credential-denylisted path is present.
+	ErrCaptureCredentialDenied = errors.New("template capture denied: credential-denylisted paths present")
+	// ErrCaptureUnreadable: an entry the provision identity cannot read.
+	ErrCaptureUnreadable = errors.New("template capture denied: rootfs entries not readable by the provision identity")
+)
+
 // renameNoReplace publishes tmp at dst only if dst does not exist, atomically.
 // RENAME_NOREPLACE is the native form; filesystems that reject the flag
 // (EINVAL) or kernels without renameat2 (ENOSYS) fall back to link(2), which
@@ -1965,6 +1976,19 @@ func (m *Manager) SaveAsTemplate(ctx context.Context, sandfsID string, req SaveA
 		os.Remove(publishMarker)
 	}
 
+	// Capture policy before any staging (see precheckFlatRootfs).
+	denied, unreadable := precheckFlatRootfs(sandfsDir, 10)
+	if len(denied) > 0 {
+		return nil, fmt.Errorf("%w: %s (remove them, then retry): %s",
+			ErrCaptureCredentialDenied, sandfsID, strings.Join(denied, ", "))
+	}
+	if len(unreadable) > 0 {
+		// A re-freeze is idempotent and does not run the preparation sweep
+		// again, so the remedy is to unfreeze and freeze.
+		return nil, fmt.Errorf("%w: %s (unfreeze and freeze again to re-run the preparation sweep, or chmod them group-readable on the volume; then retry): %s",
+			ErrCaptureUnreadable, sandfsID, strings.Join(unreadable, ", "))
+	}
+
 	// Build the layer in a directory only this call can name, then publish it
 	// atomically. A failed or killed save must never leave a partial directory
 	// at the final name, and two saves must never write into the same
@@ -1998,9 +2022,12 @@ func (m *Manager) SaveAsTemplate(ctx context.Context, sandfsID string, req SaveA
 	// entries into the copy window. The owner (the provision identity) can
 	// still build the tree; NormalizeTemplateTree below widens it to the
 	// layer contract (g+rx, no g+w) before anything is published.
+	//
+	// home/ and workspace/ contents are never copied (see copyfs.Limits).
 	if err := copyfs.CopyDirArchiveContextLimit(ctx, sandfsDir, stagingDir, copyfs.Limits{
-		MaxFileBytes: m.maxSparseBytes,
-		RootMode:     0o700,
+		MaxFileBytes:     m.maxSparseBytes,
+		RootMode:         0o700,
+		SkipTopLevelDirs: skipTopLevelDirsLimit(),
 	}); err != nil {
 		// Distinguish the known legitimate failure — guest content the
 		// provision identity cannot read (an agent's chmod 600/700; the

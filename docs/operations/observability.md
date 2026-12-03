@@ -37,7 +37,7 @@ Finer segments than these are only visible in component logs.
 ## 3. Reading `/stats`
 
 `GET /stats` (human listener in single-node/human mode; agent listener in
-exec mode, where it is `-ops-token-file`-gated and disabled without the
+exec mode, where it is `ops_token_file`/`-ops-token-file`-gated and disabled without the
 flag) serves the full cluster report: per-gateway health
 (`healthy`, `stale_sec`, `last_healthy_ts`), node inventory with pool
 state and VM counts, duty/load signals, the per-node `unmount_stats`

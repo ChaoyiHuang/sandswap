@@ -64,6 +64,10 @@ type ResolvedIdentity struct {
 	// NOT (their graceful degradation when unmounted — "expired" — is the
 	// correct answer mid-swap).
 	Status string
+	// Frozen is the template-capture quiesce state snapshot from the same
+	// record read. Executing/file handlers refuse while true (retryable 409
+	// SANDFS_FROZEN); exec status/kill do not gate on it.
+	Frozen bool
 }
 
 // ResolveFromRequest performs connection-level auth + request-level addressing.
@@ -127,6 +131,7 @@ func resolveFromAgent(store identity.Store, agent *identity.Agent, sandfsID stri
 		Mode:            sandfs.Mode,
 		InstallPackages: sandfs.AllowsPackageInstall(), // derived from mode: flat→allow, overlay→deny
 		Status:          sandfs.Status,
+		Frozen:          sandfs.Frozen,
 	}, nil
 }
 
@@ -161,20 +166,39 @@ func errNotActive(status string) error {
 	}
 }
 
-// gateActive enforces the sandfs lifecycle gate for executing/file requests:
-// a non-active status refuses with a retryable 409. store is only consulted
-// when the gate TRIPS — one linearizable re-read to rule out a stale-cache
-// false positive (the attach flow just wrote status back to active and the
-// local watch cache may lag by milliseconds). The hot path (active status)
-// pays a single struct-field comparison and no store access.
+// errFrozen builds the structured 409 for an operation arriving while the
+// sandfs is frozen for template capture. Retryable: freeze has an explicit
+// off, and a client that retries after it resumes on a cold mount.
+func errFrozen() error {
+	return &resilienceError{
+		code:         http.StatusConflict,
+		msg:          "sandfs is frozen for template capture; retry after the operator unfreezes it",
+		errorCode:    "SANDFS_FROZEN",
+		retryAfterMs: 1000,
+	}
+}
+
+// gateActive enforces the execution gate for executing/file requests: a
+// frozen record or a non-active lifecycle status refuses with a retryable 409.
+//
+// A frozen snapshot refuses without a store read (an unfreeze only makes that
+// a transient false rejection; a quorum read per retry would be etcd load). A
+// non-active status re-reads the store once: an attach may have completed
+// while the watch cache lagged, and a false rejection there breaks a swap.
 func gateActive(store identity.Store, id *ResolvedIdentity) error {
+	if freezeGateActive(id.SandfsID) {
+		return errFrozen()
+	}
 	if id.Status == "" {
+		if id.Frozen {
+			return errFrozen()
+		}
 		return nil
 	}
-	// Gate tripped. Re-check against the store of record: an EtcdStore's
-	// FreshReader does a direct quorum read (no watch lag); a MemoryStore's
-	// in-memory record IS the truth. If the re-read says active, refresh the
-	// resolved snapshot and let the request through.
+	// Lifecycle gate tripped. Re-check against the store of record: an
+	// EtcdStore's FreshReader does a direct quorum read (no watch lag); a
+	// MemoryStore's in-memory record IS the truth. If the re-read says active
+	// (and not frozen), refresh the resolved snapshot and let it through.
 	var fresh *identity.Record
 	var err error
 	if fr, ok := store.(identity.FreshReader); ok {
@@ -182,14 +206,25 @@ func gateActive(store identity.Store, id *ResolvedIdentity) error {
 	} else {
 		fresh, err = store.GetSandFS(id.SandfsID)
 	}
-	if err == nil && fresh != nil && fresh.Status == "" {
-		id.Status = fresh.Status
-		id.Template = fresh.Template
-		id.MinVCPUs = fresh.MinVCPUs
-		id.MinMemoryMB = fresh.MinMemoryMB
-		return nil
+	if err == nil && fresh != nil {
+		if fresh.Status == "" && !fresh.Frozen {
+			id.Status = fresh.Status
+			id.Template = fresh.Template
+			id.MinVCPUs = fresh.MinVCPUs
+			id.MinMemoryMB = fresh.MinMemoryMB
+			id.Frozen = fresh.Frozen
+			return nil
+		}
+		if fresh.Status == "" && fresh.Frozen {
+			id.Frozen = true
+			return errFrozen()
+		}
 	}
-	return errNotActive(id.Status)
+	status := id.Status
+	if fresh != nil && fresh.Status != "" {
+		status = fresh.Status
+	}
+	return errNotActive(status)
 }
 
 // authHTTPError is a sentinel for HTTP error responses from ResolveFromRequest.

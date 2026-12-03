@@ -131,7 +131,11 @@ func (s *MemoryStore) ListSandFSByAgent(agentID string) ([]*Record, error) {
 	recs := make([]*Record, 0, len(ids))
 	for _, id := range ids {
 		if rec, ok := s.sandfs[id]; ok {
-			cp := *rec // deep copy: Record is all value types
+			// Shallow copy: every Record field is a value except the two
+			// immutable-by-contract pointers — FrozenAt is replaced (never
+			// mutated) and SaveLock is copy-on-write (ExtendSaveLock replaces
+			// the pointer), so a clone can never observe a concurrent write.
+			cp := *rec
 			recs = append(recs, &cp)
 		}
 	}
@@ -439,7 +443,12 @@ func (s *MemoryStore) SetRootFSPath(sandfsID, rootfsPath string) error {
 
 	rec, ok := s.sandfs[sandfsID]
 	if !ok {
-		return fmt.Errorf("sandfs not found: %s", sandfsID)
+		return fmt.Errorf("%w: %s", ErrSandFSNotFound, sandfsID)
+	}
+	// Atomic twin of the handler's frozen pre-check (the capture source must
+	// not move).
+	if rec.Frozen {
+		return fmt.Errorf("%w: %s", ErrSandfsFrozen, sandfsID)
 	}
 	rec.RootFSPath = rootfsPath
 	s.persistLocked()
@@ -454,7 +463,7 @@ func (s *MemoryStore) SetMinResources(sandfsID string, vcpus uint32, memMB uint6
 
 	rec, ok := s.sandfs[sandfsID]
 	if !ok {
-		return fmt.Errorf("sandfs not found: %s", sandfsID)
+		return fmt.Errorf("%w: %s", ErrSandFSNotFound, sandfsID)
 	}
 	rec.MinVCPUs = vcpus
 	rec.MinMemoryMB = memMB
@@ -496,10 +505,13 @@ func (s *MemoryStore) CompareAndSetSandfsStatus(sandfsID, from, to string) (bool
 
 	rec, ok := s.sandfs[sandfsID]
 	if !ok {
-		return false, "", fmt.Errorf("sandfs not found: %s", sandfsID)
+		return false, "", fmt.Errorf("%w: %s", ErrSandFSNotFound, sandfsID)
 	}
 	if rec.Status != from {
 		return false, rec.Status, nil
+	}
+	if err := errFrozenTransition(sandfsID, to, rec); err != nil {
+		return false, rec.Status, err
 	}
 	rec.Status = to
 	s.persistLocked()
@@ -520,9 +532,119 @@ func (s *MemoryStore) SetSandfsStatus(sandfsID, status string) error {
 
 	rec, ok := s.sandfs[sandfsID]
 	if !ok {
-		return fmt.Errorf("sandfs not found: %s", sandfsID)
+		return fmt.Errorf("%w: %s", ErrSandFSNotFound, sandfsID)
+	}
+	if err := errFrozenTransition(sandfsID, status, rec); err != nil {
+		return err
 	}
 	rec.Status = status
+	s.persistLocked()
+	return nil
+}
+
+// ── Freeze state + save lock (template capture) ────────────────
+
+// SetSandfsFrozen implements FreezeStore; the mutex is the whole transaction.
+func (s *MemoryStore) SetSandfsFrozen(sandfsID string, frozen bool, reason string) error {
+	if frozen {
+		if err := validateFreezeReason(reason); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.sandfs[sandfsID]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrSandFSNotFound, sandfsID)
+	}
+	if frozen {
+		if rec.Status != "" {
+			return ErrSandfsNotActive
+		}
+		if rec.Mode != "flat" {
+			return ErrSandfsNotFlat
+		}
+		if rec.Frozen {
+			// Idempotent re-freeze: keep the original timestamp, reason and an
+			// in-flight save lock.
+			return nil
+		}
+		rec.Frozen = true
+		now := time.Now()
+		rec.FrozenAt = &now
+		rec.FreezeReason = reason
+		rec.SaveLock = nil
+	} else {
+		// One critical section: a live capture refuses the unfreeze.
+		if rec.SaveLock != nil && rec.SaveLock.Until.After(time.Now()) {
+			return ErrSaveLockBusy
+		}
+		rec.Frozen = false
+		rec.FrozenAt = nil
+		rec.FreezeReason = ""
+		rec.SaveLock = nil
+	}
+	s.persistLocked()
+	return nil
+}
+
+// AcquireSaveLock implements FreezeStore.
+func (s *MemoryStore) AcquireSaveLock(sandfsID, token string, until time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.sandfs[sandfsID]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrSandFSNotFound, sandfsID)
+	}
+	if rec.Status != "" {
+		return ErrSandfsNotActive
+	}
+	if !rec.Frozen {
+		return ErrSandfsNotFrozen
+	}
+	now := time.Now()
+	if rec.SaveLock != nil && rec.SaveLock.Until.After(now) && rec.SaveLock.Token != token {
+		return ErrSaveLockBusy
+	}
+	rec.SaveLock = &SaveLock{Until: until, Token: token}
+	s.persistLocked()
+	return nil
+}
+
+// ExtendSaveLock implements FreezeStore.
+func (s *MemoryStore) ExtendSaveLock(sandfsID, token string, until time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.sandfs[sandfsID]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrSandFSNotFound, sandfsID)
+	}
+	if !rec.Frozen || rec.SaveLock == nil || rec.SaveLock.Token != token {
+		return ErrSaveLockBusy
+	}
+	// Copy-on-write: clones handed out by GetSandFS share this pointer, so an
+	// in-place write would race readers outside s.mu.
+	rec.SaveLock = &SaveLock{Until: until, Token: token}
+	s.persistLocked()
+	return nil
+}
+
+// ClearSaveLock implements FreezeStore.
+func (s *MemoryStore) ClearSaveLock(sandfsID, token string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.sandfs[sandfsID]
+	if !ok {
+		return nil // a deleted record cannot carry a lock
+	}
+	if rec.SaveLock == nil || rec.SaveLock.Token != token {
+		return nil
+	}
+	rec.SaveLock = nil
 	s.persistLocked()
 	return nil
 }
@@ -541,7 +663,7 @@ func (s *MemoryStore) UpdateSandfsTemplate(sandfsID, templateRef string, vcpus u
 
 	rec, ok := s.sandfs[sandfsID]
 	if !ok {
-		return fmt.Errorf("sandfs not found: %s", sandfsID)
+		return fmt.Errorf("%w: %s", ErrSandFSNotFound, sandfsID)
 	}
 	if rec.Status != SandfsStatusDetached {
 		return ErrSandfsNotDetached

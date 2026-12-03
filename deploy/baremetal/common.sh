@@ -289,6 +289,12 @@ sandswap_write_sandctl_env() {
             printf 'tls=false\n'
         fi
         [[ -n "$etcd_url" ]] && printf 'etcd=%s\n' "$etcd_url"
+        # Path only (not the token): sandctl's `api sandfs freeze` reads the
+        # plaintext CLIENT artifact as the invoking operator. It is
+        # root:root 0600 (the gateway's file holds only the SHA-256 digest),
+        # so freeze runs as root or against a copy the operator scopes to
+        # their ops identity.
+        printf 'ops_token_file=%s\n' "$SANDSWAP_ETC/ops.token"
     } > "$tmp"
     # Defence in depth: the contract is world-readable, so a private-key path
     # in it would advertise a credential the caller must never use.
@@ -521,7 +527,45 @@ sandswap_wait_for_pool() {
 
 # ──── Config Generation ────
 
+# sandswap_ensure_ops_token — create the exec-plane ops credential pair.
+#   ops.token         plaintext bearer (CLIENT artifact: sandctl freeze,
+#                     Prometheus bearer_token_file, operator drills).
+#                     root:root 0600 — the gateway never reads it.
+#   ops.token.sha256  "sha256:<hex>" digest of the bearer (GATEWAY artifact,
+#                     named by the generated config's ops_token_file).
+#                     root:<gateway group> 0640 — readable by the sandserv
+#                     identity, useless if leaked.
+# The pair gates the agent listener's ops endpoints (/stats, /metrics,
+# /ops/*). A leaked gateway file yields no usable credential. Idempotent;
+# rotation replaces ops.token and rewrites the digest (hot-reloaded).
+sandswap_ensure_ops_token() {
+    local plain="$SANDSWAP_ETC/ops.token" digest="$SANDSWAP_ETC/ops.token.sha256"
+    local group="${SS_SERVICE_GROUP:-sandserv}" hash
+    install -d -m 0755 "$SANDSWAP_ETC"
+    if [[ ! -s "$plain" ]]; then
+        (umask 077; openssl rand -hex 24 > "$plain") \
+            || err "ops token mint failed ($plain)"
+        log "Ops token minted: $plain"
+    fi
+    chown root:root "$plain" 2>/dev/null || true
+    chmod 0600 "$plain"
+    # Hash the TRIMMED token: openssl appends a newline, but every client
+    # presents the value with surrounding whitespace removed (sandctl trims,
+    # shell command substitution drops the trailing newline).
+    hash="$(printf '%s' "$(cat "$plain")" | sha256sum | awk '{print $1}')" \
+        || err "ops token digest failed ($plain)"
+    (umask 027; printf 'sha256:%s\n' "$hash" > "$digest") \
+        || err "ops token digest write failed ($digest)"
+    chown "root:$group" "$digest" 2>/dev/null || chown root:root "$digest"
+    chmod 0640 "$digest"
+}
+
 sandswap_generate_gateway_config() {
+    # The gateway unit passes this file on every start; create it before the
+    # config/unit are installed so the first start cannot fail closed on a
+    # missing credential.
+    sandswap_ensure_ops_token
+
     local output="$1"
     local mode="${2:-}"
     local vol_root="${3:-/var/lib/sandswap/volumes}"
@@ -555,6 +599,9 @@ vol_root: ${vol_root}
 # the state-root directory itself is root-owned 0755 (it may carry the guest
 # TCB), so the identity store must not be written at its top level.
 identity_store: $(dirname "${vol_root}")/state/identity-store.json
+# Ops credential: the DIGEST file (sandswap_ensure_ops_token); a unit flag
+# would override this key.
+ops_token_file: ${SANDSWAP_ETC}/ops.token.sha256
 YAML
 
     # Affinity fields — emitted ONLY in exec mode with values set.

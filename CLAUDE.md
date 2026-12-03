@@ -35,7 +35,7 @@ plus repo rules, nothing more.
 | SandFS volumes, templates, resilience, ownership & DNS | `docs/how-it-works/sandfs.md`, `templates.md`, `resilience.md`, `ownership-and-dns.md` |
 | VM lifecycle, vsockguard, egress enabler, namespaces | `docs/how-it-works/vm-lifecycle.md`, `vsockguard.md`, `egress-enabler.md`, `namespaces.md` |
 | Wire protocols (gRPC stream, warden vsock frames, VMM API) | `docs/reference/protocols.md` |
-| HTTP APIs, MCP tools | `docs/reference/agent-api.md`, `human-api.md`, `mcp-tools.md`; `docs/integration/` |
+| HTTP APIs, MCP tools | `docs/reference/agent-api.md`, `human-api.md`, `mcp-tools.md`, `ops-api.md`; `docs/integration/` |
 | All CLI flags / YAML keys / defaults per component | `docs/operations/configuration/{gateway,sandlot,boxout,warden,sandns}.md` |
 | Cross-component deployment alignment (stream caps, FileOp 16 MB chain, 50 MB `/agent/file` body) | `docs/operations/configuration/index.md` |
 | Storage contract, observability/logging, release, etcd, sandctl | `docs/operations/` (`storage.md`, `observability.md`, `release.md`, …) |

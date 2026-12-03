@@ -37,7 +37,7 @@ kernel or sysctl change:
 | 4 | device nodes not world-open | `ls -l /dev/kvm /dev/vhost-vsock /dev/vsock /dev/net/tun` | `/dev/kvm` exactly `0660 root:kvm`; the rest `0660`/`0600` with pinned owners — never `0666` | [§4.4](#44-device-node-permissions-udev-lockdown) |
 | 5 | service identities exist | `id sandlot && id sandvmm` (+ `id sandserv && id sandprov` on bare metal) | all resolve, non-login | [§3](#3-service-identities) |
 | 6 | volumes mount flags (shared-storage nodes) | `findmnt -T <vol_root> -n -o OPTIONS` | contains `nosuid,nodev` | [§5](#5-volumes-filesystem-mount-flags-nosuidnodev) |
-| 7 | network isolation baseline (VM-serving nodes) | `command -v nft && nft list table netdev sandswap_baseline` | `nft` present; the table exists once a sandlot runs | [§2.6](#26-nftables-network-isolation-baseline) |
+| 7 | network isolation baseline (VM-serving nodes) | `command -v nft && nft list table netdev sandswap_baseline` | `nft` present; the table exists once a sandlot runs | [§2.6](#26-nftables-network-isolation-baseline-runtime-nodes-with-a-network-backend) |
 | 8 | full invariant sweep | `sudo bash security/verify-host-security.sh` | exit 0, remediation hints on failure | [§8](#8-verification-and-summary-checklist) |
 
 ## 2. Kernel, hardware, and LSM

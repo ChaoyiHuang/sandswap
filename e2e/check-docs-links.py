@@ -17,7 +17,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 DOCS = REPO / "docs"
-LINK_RE = re.compile(r"\]\(([^)#\s]+)(#[^)\s]*)?\)")
+LINK_RE = re.compile(r"\]\(([^)#\s]*)(#[^)\s]*)?\)")
 BACKTICK_RE = re.compile(r"`([^`\n]+)`")
 # A span with any of these is prose (flags, env assignments, code calls,
 # absolute URL paths), never a repo-relative path.
@@ -71,6 +71,14 @@ for page in sorted(DOCS.rglob("*.md")):
     text = page.read_text(encoding="utf-8")
     for m in LINK_RE.finditer(text):
         target, anchor = m.group(1), (m.group(2) or "")[1:]
+        if target == "":
+            # Same-page anchor: validate it against THIS page's headings (the
+            # class the relative-target regex used to skip).
+            if anchor:
+                checked += 1
+                if anchor not in headings(page):
+                    broken.append(f"{page.relative_to(DOCS.parent)}: #{anchor}")
+            continue
         if target.startswith(("http://", "https://", "mailto:", "/")):
             continue
         checked += 1
@@ -86,7 +94,7 @@ if claude_md.exists():
     checked += len(seen)
     broken.extend(cb)
 
-print(f"checked {checked} relative .md links under docs/ (+ CLAUDE.md backticked paths)")
+print(f"checked {checked} relative .md links + same-page anchors under docs/ (+ CLAUDE.md backticked paths)")
 if broken:
     print(f"BROKEN ({len(broken)}):")
     for b in broken:

@@ -385,3 +385,32 @@ func TestFindCachedEtcdctlNoPanic(t *testing.T) {
 		}
 	}
 }
+
+// TestDryRunMasksSensitiveHeaders pins the dry-run printer's credential rule:
+// header VALUES that are credentials (the ops bearer rides
+// X-Sandswap-Ops-Token for the owner-redirect hop) are masked, exactly like
+// the Authorization line, because dry-run output lands in terminals and CI
+// logs; ordinary headers are still shown for inspection.
+func TestDryRunMasksSensitiveHeaders(t *testing.T) {
+	g := Defaults()
+	g.DryRun = true
+	const secret = "super-secret-ops-token-value"
+	errOut := captureStderr(t, func() {
+		captureStdout(t, func() {
+			g.postJSON("http://127.0.0.1:1", "/ops/sandfs/sf/freeze", map[string]any{"on": true}, secret,
+				map[string]string{"X-Sandswap-Ops-Token": secret, "X-Trace": "abc123"})
+		})
+	})
+	if strings.Contains(errOut, secret) {
+		t.Fatalf("dry-run leaked the credential value:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "X-Sandswap-Ops-Token: ***") {
+		t.Fatalf("sensitive header not masked:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "X-Trace: abc123") {
+		t.Fatalf("non-sensitive header value hidden:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "Authorization: Bearer ***") {
+		t.Fatalf("bearer line missing:\n%s", errOut)
+	}
+}

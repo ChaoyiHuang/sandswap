@@ -70,8 +70,11 @@ bounded concurrency (`-max-provision-ops`):
   `.orphan-queue` file for ops. A volume whose identity stamp cannot be
   read is QUARANTINED by the same rename instead of deleted (data
   preserved); `SwapTemplate` refuses such a volume.
-- **`SaveAsTemplate`** — freeze a flat volume's rootfs into the template
-  store as an overlay ref. Self-heals aborted runs: a target directory
+- **`SaveAsTemplate`** — capture a flat volume's rootfs into the template
+  store as an overlay ref (the gateway requires the sandfs to be frozen
+  first; the capture policy is the
+  [Template Contract §2.2](../../operations/template-contract.md#22-template-capture-freeze--save)).
+  Self-heals aborted runs: a target directory
   whose ref file is missing is a crashed copy (the ref is written last),
   wiped and redone on retry — the same partial-run discipline as
   `EnsureVolume`.

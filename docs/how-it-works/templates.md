@@ -113,30 +113,49 @@ registry instead of a local scan, the copy streams the layer blobs straight
 into the volume (a flat pull caches nothing —
 [step 4](#14-publish-it-the-oci-artifact)).
 
-### 1.3 Freeze it: save-as-template
+### 1.3 Capture: freeze, then save
 
-A working flat SandFS becomes a template in one call. Freezing captures the
-volume's rootfs, everything the agent installed included:
+Capture is explicit: **freeze** the flat SandFS on the exec gateway,
+**save-template** on the human gateway, then **unfreeze** to resume. Freeze is
+the point-in-time contract — it gates agent operations (`409 SANDFS_FROZEN`),
+runs an in-guest preparation sweep (the group-readability the template
+contract requires, without touching private paths), and drains the volume on
+every connected node. The save then copies a quiesced tree:
 
 ```
-POST /human/sandfs/{sandfs_id}/save-template
-{"template_ref": "python-ml:v1", "description": "…", "vcpus": 2, "memory_mb": 512}
+POST https://<exec-gw>/ops/sandfs/{sandfs_id}/freeze          {"on": true, "reason": "build snapshot"}
+POST https://<human-gw>/human/sandfs/{sandfs_id}/save-template {"template_ref": "python-ml:v1", "description": "…"}
+POST https://<exec-gw>/ops/sandfs/{sandfs_id}/freeze          {"on": false}
 ```
+
+Exact authentication, status codes and response shapes:
+[Ops API](../reference/ops-api.md#3-freeze-endpoint-template-capture) and
+[Human API](../reference/human-api.md#post-humansandfssandfs_idsave-template--save-as-local-template).
+
+Freeze is an **exec-plane ops operation** (both on and off): the exec plane
+owns the node streams that run the preparation command and the drain, so the
+endpoint lives on the exec gateway's agent listener behind the static ops
+bearer (the same ops token as `/stats`). Only `save-template` runs on
+the human gateway. The ops caller sequences the three calls. In single-node
+deployments the same process serves both listeners; the agent listener still
+carries the ops route.
 
 The rootfs directory is copied into the local store's
 `layers/local-<name>-<ver>/` and the ref is registered **as an overlay
 template** — the frozen rootfs becomes a read-only base. On a shared
-templates tree that single call makes the template available to every
+templates tree that single capture makes the template available to every
 prov instance in the deployment at once; there is no publish step on the way
 ([step 4](#14-publish-it-the-oci-artifact) is only for storage boundaries).
 `vcpus` / `memory_mb` become the template's minimum resources (overridable
-at creation). Two boundaries:
+at creation). The capture boundaries:
 
-- only a **flat** SandFS can be saved — an overlay SandFS's rootfs is a
-  read-only overlay, and its agent writes live in `workspace/`/`home/`,
+- only a **flat** SandFS can be frozen/saved — an overlay SandFS's rootfs is
+  a read-only overlay, and its agent writes live in `workspace/`/`home/`,
   not in the rootfs;
-- the capture is a point-in-time copy — quiesce the agent for a consistent
-  snapshot.
+- `home/` and `workspace/` **contents** are never copied (the skeleton
+  directories remain), and a credential denylist fails the save by path —
+  private keys and tenant content cannot enter a shared template;
+- `freeze off` is required to resume; there is no automatic thaw.
 
 ### 1.4 Publish it: the OCI artifact
 
@@ -363,7 +382,7 @@ result is a template like any other — an overlay template (the shared
 read-only base layer), a flat template (the build base for §1's agent
 workflow), or a template in an OCI registry — and the grow-and-freeze
 loop of [§1.2](#12-make-it-real-work-through-an-agent)–
-[§1.3](#13-freeze-it-save-as-template) is one way to refine it further,
+[§1.3](#13-capture-freeze-then-save) is one way to refine it further,
 not a prerequisite.
 
 ```

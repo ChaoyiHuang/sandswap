@@ -35,7 +35,7 @@ as `/stats`):
 | Mode | Scrape URL | Auth |
 |---|---|---|
 | single-node / human | human listener `:3100/metrics` | OIDC/mTLS when configured (`sandswap:ops` scope) |
-| exec (distributed) | agent listener `:3000/metrics` | `-ops-token-file` bearer token (endpoint disabled without the flag) |
+| exec (distributed) | agent listener `:3000/metrics` | static ops bearer (`ops_token_file` / `-ops-token-file`; endpoint disabled without one). The gateway's file holds only the SHA-256 DIGEST; Prometheus reads the plaintext client artifact via `bearer_token_file`. |
 
 Example scrape config for a distributed deployment:
 
@@ -43,6 +43,9 @@ Example scrape config for a distributed deployment:
 scrape_configs:
   - job_name: sandswap
     metrics_path: /metrics
+    # PLAINTEXT client artifact — the gateway's ops_token_file holds only its
+    # SHA-256 digest. Scope this file to the Prometheus identity.
+    bearer_token_file: /etc/prometheus/sandswap-ops.token
     static_configs:
       - targets:
           - gw-exec-1.example.com:3000

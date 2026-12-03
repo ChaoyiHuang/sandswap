@@ -348,12 +348,21 @@ type nsSandFSView struct {
 	CreatedAt   string `json:"created_at"`
 	Status      string `json:"status,omitempty"`
 	Namespace   string `json:"namespace,omitempty"`
-	PullStatus  string `json:"pull_status,omitempty"` // create only: "cached" | "pulled"
+	// Frozen/FrozenAt tell a tenant why exec/file requests are refused
+	// (SANDFS_FROZEN) and when the capture started. The save-lock fields stay
+	// admin-only: they are internal coordination, not tenant state.
+	Frozen     bool   `json:"frozen,omitempty"`
+	FrozenAt   string `json:"frozen_at,omitempty"`
+	PullStatus string `json:"pull_status,omitempty"` // create only: "cached" | "pulled"
 }
 
 // nsSandFSViewOf projects a record onto the namespace view. RFC 3339 for
 // created_at, the shape the fleet list already emits for time.Time.
 func nsSandFSViewOf(rec *identity.Record) nsSandFSView {
+	frozenAt := ""
+	if rec.FrozenAt != nil {
+		frozenAt = rec.FrozenAt.UTC().Format(time.RFC3339Nano)
+	}
 	return nsSandFSView{
 		SandfsID:    rec.ID,
 		AgentID:     rec.AgentID,
@@ -366,6 +375,8 @@ func nsSandFSViewOf(rec *identity.Record) nsSandFSView {
 		CreatedAt:   rec.CreatedAt.UTC().Format(time.RFC3339Nano),
 		Status:      rec.Status,
 		Namespace:   rec.Namespace,
+		Frozen:      rec.Frozen,
+		FrozenAt:    frozenAt,
 	}
 }
 

@@ -252,11 +252,14 @@ type GatewayConfig struct {
 	// startup guard in cmd rejects them (a -3600 is a dropped sign, not an
 	// intent).
 	IdleTimeoutSec int `yaml:"idle_timeout_sec"`
-	// OpsTokenFile (CLI-only, no YAML key): bearer-token file gating the
-	// exec-mode agent listener's /stats and /metrics. Empty = disabled.
-	// Deliberately unserialized: it survives reloads via the flag reaper
-	// (ApplyFlagOverrides), never via the config file.
-	OpsTokenFile      string
+	// OpsTokenFile (YAML `ops_token_file`, CLI -ops-token-file overrides)
+	// gates the agent listener's ops surface (/stats, /metrics and /ops/* in
+	// exec mode; /ops/* in single-node); empty disables them. The file holds
+	// the SHA-256 digest of the bearer (`sha256:<64 hex>`), never the bearer.
+	// Restart-required; the file's content hot-reloads on mtime change. The
+	// explicit yaml tag is load-bearing under strict parsing (an untagged
+	// field would also accept `opstokenfile`).
+	OpsTokenFile      string                  `yaml:"ops_token_file"`
 	Agent             ListenerConfig          `yaml:"agent"`
 	Human             ListenerConfig          `yaml:"human"`
 	Stream            ListenerConfig          `yaml:"stream"`
@@ -838,12 +841,13 @@ type GatewayFlags struct {
 	GatewayURL        string // -gateway-url
 	GatewayStreamAddr string // -gateway-stream-addr
 	IdleTimeoutSec    int    // -idle-timeout
-	// OpsTokenFile gates the exec-mode agent listener's /stats and /metrics
-	// behind a static bearer token from this root-owned file. CLI-only (no
-	// YAML key, like -log-level): an ops credential's location travels in the
-	// unit file, not the shared config. Empty = those endpoints are disabled
-	// on the agent listener.
-	OpsTokenFile string // -ops-token-file
+	// OpsTokenFile gates the exec-plane agent listener's ops surface
+	// (/stats, /metrics and /ops/* in exec mode; /ops/* in single-node) behind
+	// a static bearer token whose SHA-256 digest this gateway-readable file
+	// holds. YAML key `ops_token_file`; an explicitly set -ops-token-file
+	// overrides it. Empty = those endpoints are disabled on the agent
+	// listener (fail-closed); human mode ignores the value.
+	OpsTokenFile string // -ops-token-file (overrides ops_token_file)
 
 	// etcd TLS
 	EtcdCA   string

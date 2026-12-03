@@ -708,6 +708,12 @@ func applyDisplay(cp *Record, m *sandfsMetaInfo) {
 	if t, err := time.Parse(time.RFC3339Nano, m.CreatedAt); err == nil {
 		cp.CreatedAt = t
 	}
+	// Freeze metadata is gated by the HOT flag: meta may lag an unfreeze (or
+	// a failed clear), and a stale reason must never look like a live freeze.
+	if cp.Frozen {
+		cp.FrozenAt = parseRecordTimePtr(m.FrozenAt)
+		cp.FreezeReason = m.FreezeReason
+	}
 }
 
 // mergeMetaLazy is the per-record read-path merge (GetSandFS et al): cache hit
@@ -740,6 +746,10 @@ type sandfsMetaInfo struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	CreatedAt   string `json:"created_at"`
+	// Freeze metadata is display-only; applyDisplay merges it while the hot
+	// Frozen flag is set (see there).
+	FrozenAt     string `json:"frozen_at,omitempty"`
+	FreezeReason string `json:"freeze_reason,omitempty"`
 }
 
 // etcdAgentJSON is the on-disk format for agents in etcd.
@@ -815,6 +825,19 @@ type etcdSandfsJSON struct {
 	// check read the watch-fed cache, which is built from hot records only.
 	// The exec plane ignores the field.
 	Namespace string `json:"namespace,omitempty"`
+	// Frozen rides the hot record: it is the one freeze field the exec gate
+	// reads, off every gateway's watch cache. when/why live in the meta.
+	Frozen bool `json:"frozen,omitempty"`
+	// SaveLock is transient (only during a live save) and co-located with
+	// Frozen so the unfreeze-vs-save check and the clear are one etcd
+	// transaction; never serialized on the API Record.
+	SaveLock *etcdSaveLockJSON `json:"save_lock,omitempty"`
+}
+
+// etcdSaveLockJSON is the hot-record wire form of identity.SaveLock.
+type etcdSaveLockJSON struct {
+	Until string `json:"until,omitempty"`
+	Token string `json:"token,omitempty"`
 }
 
 // encodeSandfsRecord extracts the hot subset of a Record for etcd storage.
@@ -830,6 +853,8 @@ func encodeSandfsRecord(rec *Record) ([]byte, error) {
 		MinMemoryMB: rec.MinMemoryMB,
 		Status:      rec.Status,
 		Namespace:   rec.Namespace,
+		Frozen:      rec.Frozen,
+		SaveLock:    encodeSaveLock(rec.SaveLock),
 	})
 }
 
@@ -850,7 +875,55 @@ func decodeSandfsRecord(data []byte) *Record {
 		MinMemoryMB: ej.MinMemoryMB,
 		Status:      ej.Status,
 		Namespace:   ej.Namespace,
+		Frozen:      ej.Frozen,
+		SaveLock:    decodeSaveLock(ej.SaveLock),
 	}
+}
+
+// formatRecordTime renders an optional record timestamp; zero -> "".
+func formatRecordTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+// parseRecordTime parses an optional record timestamp; "" or garbage -> zero.
+func parseRecordTime(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// parseRecordTimePtr is parseRecordTime for pointer fields: absent/"" -> nil
+// (a nil pointer is what omitempty and callers expect; a zero time.Time would
+// serialize as a real zero timestamp).
+func parseRecordTimePtr(s string) *time.Time {
+	if t := parseRecordTime(s); !t.IsZero() {
+		return &t
+	}
+	return nil
+}
+
+// encodeSaveLock/decodeSaveLock map the in-memory pointer to the hot wire
+// form; nil is the at-rest state (no key in the value).
+func encodeSaveLock(l *SaveLock) *etcdSaveLockJSON {
+	if l == nil {
+		return nil
+	}
+	return &etcdSaveLockJSON{Until: formatRecordTime(l.Until), Token: l.Token}
+}
+
+func decodeSaveLock(j *etcdSaveLockJSON) *SaveLock {
+	if j == nil || (j.Until == "" && j.Token == "") {
+		return nil
+	}
+	return &SaveLock{Until: parseRecordTime(j.Until), Token: j.Token}
 }
 
 // encodeSandfsMeta serializes display metadata for etcd storage.
@@ -1328,7 +1401,14 @@ func (s *EtcdStore) ListAllSandFS() ([]*Record, error) {
 // SetRootFSPath sets the RootFSPath on an existing record in both etcd and cache.
 // Touches only the hot record — the execution path owns this field.
 func (s *EtcdStore) SetRootFSPath(sandfsID, rootfsPath string) error {
-	return s.updateRecord(sandfsID, func(rec *Record) {
+	// Atomic twin of the handler's frozen pre-check (the capture source must
+	// not move).
+	return s.updateRecordChecked(sandfsID, func(rec *Record) error {
+		if rec.Frozen {
+			return fmt.Errorf("%w: %s", ErrSandfsFrozen, sandfsID)
+		}
+		return nil
+	}, func(rec *Record) {
 		rec.RootFSPath = rootfsPath
 	})
 }
@@ -1350,9 +1430,191 @@ func (s *EtcdStore) SetSandfsStatus(sandfsID, status string) error {
 	if err := validateStatus(status); err != nil {
 		return err
 	}
-	return s.updateRecord(sandfsID, func(rec *Record) {
+	return s.updateRecordChecked(sandfsID, func(rec *Record) error {
+		return errFrozenTransition(sandfsID, status, rec)
+	}, func(rec *Record) {
 		rec.Status = status
 	})
+}
+
+// ── Freeze state + save lock (template capture) ────────────────
+
+// SetSandfsFrozen implements FreezeStore (the status and lock checks run
+// under the per-sandfs distributed lock, inside the record write).
+func (s *EtcdStore) SetSandfsFrozen(sandfsID string, frozen bool, reason string) error {
+	if frozen {
+		if err := validateFreezeReason(reason); err != nil {
+			return err
+		}
+	}
+	if !frozen {
+		now := time.Now()
+		err := s.updateRecordChecked(sandfsID, func(rec *Record) error {
+			if rec.SaveLock != nil && rec.SaveLock.Until.After(now) {
+				return ErrSaveLockBusy
+			}
+			return nil
+		}, func(rec *Record) {
+			rec.Frozen = false
+			rec.SaveLock = nil
+		})
+		if err != nil {
+			return err
+		}
+		// Best-effort display clear (applyDisplay hides it while the gate is
+		// off anyway); skipped if a NEWER freeze already owns the record.
+		if merr := s.updateSandfsMeta(sandfsID, func(hot *Record) bool { return hot.Frozen }, func(m *sandfsMetaInfo) {
+			m.FrozenAt = ""
+			m.FreezeReason = ""
+		}); merr != nil {
+			s.logger.Warn("freeze meta clear failed (display only; hidden by the off gate)", "sandfsID", sandfsID, "error", merr)
+		}
+		return nil
+	}
+
+	// Meta first: a stale reason is hidden while the gate is off, whereas the
+	// other order could leave a frozen record with no reason. An idempotent
+	// re-freeze keeps the ORIGINAL reason (skipIf).
+	if merr := s.updateSandfsMeta(sandfsID, func(hot *Record) bool { return hot.Frozen }, func(m *sandfsMetaInfo) {
+		m.FrozenAt = formatRecordTime(time.Now())
+		m.FreezeReason = reason
+	}); merr != nil {
+		return fmt.Errorf("write freeze metadata: %w", merr)
+	}
+	return s.updateRecordChecked(sandfsID, func(rec *Record) error {
+		if rec.Status != "" {
+			return ErrSandfsNotActive
+		}
+		if rec.Mode != "flat" {
+			return ErrSandfsNotFlat
+		}
+		return nil
+	}, func(rec *Record) {
+		if rec.Frozen {
+			// Idempotent re-freeze: keep an in-flight save lock (a stale-cache
+			// caller must not clobber it).
+			return
+		}
+		rec.Frozen = true
+		rec.SaveLock = nil
+	})
+}
+
+// updateSandfsMeta writes display metadata for one sandfs under the same
+// per-sandfs distributed lock the hot-record writes use, preserving fields the
+// mutation does not touch. It refreshes the resident meta cache on non-hotOnly
+// stores (the human gateway); exec gateways keep no meta cache. skipIf
+// (nil = never) is evaluated on the freshly read hot record under that lock;
+// when it reports true the write is skipped and nil is returned.
+func (s *EtcdStore) updateSandfsMeta(sandfsID string, skipIf func(*Record) bool, mutate func(*sandfsMetaInfo)) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	session, err := concurrency.NewSession(s.client, concurrency.WithContext(ctx))
+	if err != nil {
+		return fmt.Errorf("etcd session: %w", err)
+	}
+	defer session.Close()
+
+	mutex := concurrency.NewMutex(session, s.lockKeyFor("sandfs/"+sandfsID))
+	if err := mutex.Lock(ctx); err != nil {
+		return fmt.Errorf("acquire lock: %w", err)
+	}
+	defer mutex.Unlock(ctx)
+
+	// Refuse a vanished record: writing meta for a deleted sandfs would
+	// recreate an orphan display key (delete removes it).
+	hot, err := s.client.Get(ctx, s.sandfsKeyFor(sandfsID))
+	if err != nil {
+		return fmt.Errorf("etcd get hot: %w", err)
+	}
+	if len(hot.Kvs) == 0 {
+		return fmt.Errorf("%w: %s", ErrSandFSNotFound, sandfsID)
+	}
+	if skipIf != nil {
+		if rec := decodeSandfsRecord(hot.Kvs[0].Value); rec != nil && skipIf(rec) {
+			return nil
+		}
+	}
+
+	key := s.sandfsMetaKeyFor(sandfsID)
+	resp, err := s.client.Get(ctx, key)
+	if err != nil {
+		return fmt.Errorf("etcd get meta: %w", err)
+	}
+	var m *sandfsMetaInfo
+	if len(resp.Kvs) > 0 {
+		m = decodeSandfsMeta(resp.Kvs[0].Value)
+	}
+	if m == nil {
+		m = &sandfsMetaInfo{}
+	}
+	mutate(m)
+	data, err := encodeSandfsMeta(m)
+	if err != nil {
+		return fmt.Errorf("marshal meta: %w", err)
+	}
+	if _, err := s.client.Put(ctx, key, string(data)); err != nil {
+		return fmt.Errorf("etcd put meta: %w", err)
+	}
+	s.mu.Lock()
+	if s.sandfsMeta != nil {
+		s.metaCachePutLocked(sandfsID, m)
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// AcquireSaveLock implements FreezeStore: check and reservation are one
+// record write, so a concurrent freeze(off) is refused either way.
+func (s *EtcdStore) AcquireSaveLock(sandfsID, token string, until time.Time) error {
+	now := time.Now()
+	return s.updateRecordChecked(sandfsID, func(rec *Record) error {
+		if rec.Status != "" {
+			return ErrSandfsNotActive
+		}
+		if !rec.Frozen {
+			return ErrSandfsNotFrozen
+		}
+		if rec.SaveLock != nil && rec.SaveLock.Until.After(now) && rec.SaveLock.Token != token {
+			return ErrSaveLockBusy
+		}
+		return nil
+	}, func(rec *Record) {
+		rec.SaveLock = &SaveLock{Until: until, Token: token}
+	})
+}
+
+// ExtendSaveLock implements FreezeStore.
+func (s *EtcdStore) ExtendSaveLock(sandfsID, token string, until time.Time) error {
+	return s.updateRecordChecked(sandfsID, func(rec *Record) error {
+		if !rec.Frozen || rec.SaveLock == nil || rec.SaveLock.Token != token {
+			return ErrSaveLockBusy
+		}
+		return nil
+	}, func(rec *Record) {
+		// Copy-on-write (the MemoryStore twin's contract): clones handed out
+		// by GetSandFS share the previous pointer and must never observe a
+		// concurrent write.
+		rec.SaveLock = &SaveLock{Until: until, Token: token}
+	})
+}
+
+// ClearSaveLock implements FreezeStore. A stale token (the deadline expired
+// and a newer save took the slot) clears nothing.
+func (s *EtcdStore) ClearSaveLock(sandfsID, token string) error {
+	err := s.updateRecordChecked(sandfsID, func(rec *Record) error {
+		if rec.SaveLock == nil || rec.SaveLock.Token != token {
+			return errSaveLockMismatch
+		}
+		return nil
+	}, func(rec *Record) {
+		rec.SaveLock = nil
+	})
+	if errors.Is(err, errSaveLockMismatch) || errors.Is(err, ErrSandFSNotFound) {
+		return nil // stale clear / deleted record: nothing to clear
+	}
+	return err
 }
 
 // UpdateSandfsTemplate completes a template attach in ONE record write: new
@@ -1446,7 +1708,11 @@ func (s *EtcdStore) GetSandFSFresh(sandfsID string) (*Record, error) {
 	}
 	s.neg.clear(s.sandfsKeyFor(sandfsID))
 	s.mu.Unlock()
-	return rec, nil
+	// Same fully-populated shape as GetSandFS; merged into a private copy
+	// because the cache holds the decoded pointer and mergeMetaLazy writes
+	// in place.
+	cp := *rec
+	return s.mergeMetaLazy(&cp), nil
 }
 
 // NotifyInitialStatuses fires the record watcher for every cached record whose
@@ -1514,7 +1780,9 @@ func (s *EtcdStore) updateRecordChecked(sandfsID string, check func(*Record) err
 		return fmt.Errorf("etcd get: %w", err)
 	}
 	if len(resp.Kvs) == 0 {
-		return fmt.Errorf("sandfs not found: %s", sandfsID)
+		// Wrap the sentinel: callers of the write seam map a vanished record
+		// to a 404 with errors.Is, exactly like the read API.
+		return fmt.Errorf("%w: %s", ErrSandFSNotFound, sandfsID)
 	}
 
 	rec := decodeSandfsRecord(resp.Kvs[0].Value)
@@ -1562,7 +1830,7 @@ func (s *EtcdStore) CompareAndSetSandfsStatus(sandfsID, from, to string) (bool, 
 			current = rec.Status
 			return errStatusMismatch
 		}
-		return nil
+		return errFrozenTransition(sandfsID, to, rec)
 	}, func(rec *Record) {
 		rec.Status = to
 	})

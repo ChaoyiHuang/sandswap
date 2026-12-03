@@ -357,8 +357,9 @@ You can also `curl` the human gateway's `/stats`:
 curl --cacert /etc/sandswap/certs/ca.crt https://127.0.0.1:3100/stats | python3 -m json.tool
 ```
 
-The exec gateway (`:3000`) gates `/stats` and `/metrics` behind
-`-ops-token-file` — disabled (404) by default; see
+The exec gateway (`:3000`) serves `/stats` and `/metrics` only behind the
+ops token (a probe without one gets 401; no token configured means the
+endpoints answer 404) — see
 [gateway configuration](../operations/configuration/gateway.md).
 
 ### 3.9 Other commands

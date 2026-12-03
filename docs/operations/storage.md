@@ -293,7 +293,10 @@ never touches the VMM, warden, alias, or seed.
 
 - Treat `save-template` as a **data-export operation**: authorize it per
   owner/namespace, audit it, and do not let an anonymous/ops-wide caller copy
-  any tenant volume.
+  any tenant volume. The capture policy and its limits are in the
+  [Template Contract §2.2](template-contract.md#22-template-capture-freeze--save);
+  the save only runs on a frozen sandfs
+  ([Ops API](../reference/ops-api.md#3-freeze-endpoint-template-capture)).
 - Store saved templates in a dedicated group **excluding sandvmm**
   (`sandtmpl`); encrypt or tenant-scope them; never leave 2755/0644 with
   other/group read.

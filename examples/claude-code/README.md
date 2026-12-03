@@ -581,10 +581,15 @@ cd examples/claude-code && claude "Read the local TASK.md, then complete the tas
   `export CLAUDE_CODE_SANDBOX_MCP_URL=http://localhost:3000/mcp`; and skip
   `NODE_EXTRA_CA_CERTS`.
 - **More packages**: the flat sandbox is a build environment —
-  `apt-get install -y build-essential nodejs` through `execute`, then
-  `output/sandctl api sandfs save-template "$CLAUDE_CODE_SANDFS_ID" --name coding --version v1`
-  freezes it as a reusable template
-  ([Templates](../../docs/how-it-works/templates.md)).
+  `apt-get install -y build-essential nodejs` through `execute`, then freeze
+  and capture it as a reusable template
+  ([Templates](../../docs/how-it-works/templates.md)):
+
+  ```bash
+  output/sandctl api sandfs freeze "$CLAUDE_CODE_SANDFS_ID" --on
+  output/sandctl api sandfs save-template "$CLAUDE_CODE_SANDFS_ID" --name coding --version v1
+  output/sandctl api sandfs freeze "$CLAUDE_CODE_SANDFS_ID" --off
+  ```
 - **Busybox for pure-shell work**: `rootfs:v1` starts a shell several times
   faster than the Ubuntu template (its `/bin/sh` is a small static busybox,
   Ubuntu's is a dynamic dash); use it when the task needs no Python.
