@@ -12,6 +12,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 	"unicode/utf8"
 
@@ -99,6 +101,36 @@ type FileResponse struct {
 	IsText     *bool           `json:"is_text,omitempty"`     // nil for non-read ops; true/false for read
 	Size       int64           `json:"size,omitempty"`        // byte count (read/write)
 	Entries    json.RawMessage `json:"entries,omitempty"`     // list_dir: JSON array
+
+	ExecDurationNs    uint64 `json:"exec_duration_ns,omitempty"`
+	SandlotDurationNs uint64 `json:"sandlot_duration_ns,omitempty"`
+	GatewayDurationNs uint64 `json:"gateway_duration_ns,omitempty"`
+}
+
+// withTiming copies a file-op result's three-layer timing onto the response.
+func (r FileResponse) withTiming(res pool.FileOpResult) FileResponse {
+	r.ExecDurationNs = res.ExecDurationNs
+	r.SandlotDurationNs = res.SandlotDurationNs
+	r.GatewayDurationNs = res.GatewayDurationNs
+	return r
+}
+
+// timingFields is withTiming for the map-shaped responses (stat, list_dir).
+// The keys are built directly (same omitempty semantics as FileResponse)
+// rather than through a marshal/unmarshal round trip — this runs on every
+// stat/list_dir and the values are plain integers.
+func timingFields(res pool.FileOpResult) map[string]json.RawMessage {
+	m := make(map[string]json.RawMessage, 3)
+	if res.ExecDurationNs != 0 {
+		m["exec_duration_ns"] = json.RawMessage(strconv.AppendUint(nil, res.ExecDurationNs, 10))
+	}
+	if res.SandlotDurationNs != 0 {
+		m["sandlot_duration_ns"] = json.RawMessage(strconv.AppendUint(nil, res.SandlotDurationNs, 10))
+	}
+	if res.GatewayDurationNs != 0 {
+		m["gateway_duration_ns"] = json.RawMessage(strconv.AppendUint(nil, res.GatewayDurationNs, 10))
+	}
+	return m
 }
 
 // ServeHTTP handles POST /agent/file — the sole file I/O endpoint.
@@ -269,7 +301,7 @@ func (h *FileHandler) doRead(w http.ResponseWriter, r *http.Request, req FileReq
 	} else {
 		resp.DataBase64 = base64.StdEncoding.EncodeToString(result.Data)
 	}
-	json.NewEncoder(w).Encode(resp)
+	json.NewEncoder(w).Encode(resp.withTiming(result))
 }
 
 // doWrite handles action=write: accepts text (data) or binary (data_base64).
@@ -320,7 +352,7 @@ func (h *FileHandler) doWrite(w http.ResponseWriter, r *http.Request, req FileRe
 		return
 	}
 
-	json.NewEncoder(w).Encode(FileResponse{Ok: true, Size: int64(len(data))})
+	json.NewEncoder(w).Encode(FileResponse{Ok: true, Size: int64(len(data))}.withTiming(result))
 }
 
 // doStat handles action=stat: returns file metadata as JSON.
@@ -337,8 +369,19 @@ func (h *FileHandler) doStat(w http.ResponseWriter, r *http.Request, req FileReq
 		writeFileAppError(w, result.Error)
 		return
 	}
-	// result.Data is already JSON from warden — pass through.
-	w.Write(result.Data)
+	// result.Data is already the warden's JSON object. Its members are kept
+	// byte-for-byte (RawMessage) and the three-layer timing is added as
+	// sibling members, so the document stays the warden's shape plus timing.
+	// A payload that is not a JSON object falls back to {"data": <text>}.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(result.Data, &fields); err != nil || fields == nil {
+		data, _ := json.Marshal(string(result.Data))
+		fields = map[string]json.RawMessage{"ok": []byte("true"), "data": data}
+	}
+	for k, v := range timingFields(result) {
+		fields[k] = v
+	}
+	json.NewEncoder(w).Encode(fields)
 }
 
 // doListDir handles action=list_dir: returns directory entries as JSON.
@@ -356,10 +399,25 @@ func (h *FileHandler) doListDir(w http.ResponseWriter, r *http.Request, req File
 		writeFileAppError(w, result.Error)
 		return
 	}
-	// Wrap warden's JSON array in {"entries": [...]}.
-	json.NewEncoder(w).Encode(map[string]json.RawMessage{
-		"entries": json.RawMessage(result.Data),
-	})
+	// Wrap warden's JSON array in {"entries": [...]} plus the timing. The
+	// payload is shape-checked by its first non-space byte, NOT parsed: a
+	// listing can carry up to 16,384 entries / 16 MiB, and a full
+	// json.Unmarshal here would copy the whole payload on the request path
+	// (the warden always emits valid JSON). A payload that is not a JSON
+	// array is returned as text (the MCP tool's fallback).
+	trimmed := bytes.TrimLeft(result.Data, " \t\r\n")
+	fields := map[string]json.RawMessage{}
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		data, _ := json.Marshal(string(result.Data))
+		fields["ok"] = []byte("true")
+		fields["entries"] = data
+	} else {
+		fields["entries"] = json.RawMessage(result.Data)
+	}
+	for k, v := range timingFields(result) {
+		fields[k] = v
+	}
+	json.NewEncoder(w).Encode(fields)
 }
 
 // doMkdir handles action=mkdir.
@@ -377,7 +435,7 @@ func (h *FileHandler) doMkdir(w http.ResponseWriter, r *http.Request, req FileRe
 		writeFileAppError(w, result.Error)
 		return
 	}
-	json.NewEncoder(w).Encode(FileResponse{Ok: true})
+	json.NewEncoder(w).Encode(FileResponse{Ok: true}.withTiming(result))
 }
 
 // doRemove handles action=remove.
@@ -395,7 +453,7 @@ func (h *FileHandler) doRemove(w http.ResponseWriter, r *http.Request, req FileR
 		writeFileAppError(w, result.Error)
 		return
 	}
-	json.NewEncoder(w).Encode(FileResponse{Ok: true})
+	json.NewEncoder(w).Encode(FileResponse{Ok: true}.withTiming(result))
 }
 
 // doRename handles action=rename.
@@ -417,7 +475,7 @@ func (h *FileHandler) doRename(w http.ResponseWriter, r *http.Request, req FileR
 		writeFileAppError(w, result.Error)
 		return
 	}
-	json.NewEncoder(w).Encode(FileResponse{Ok: true})
+	json.NewEncoder(w).Encode(FileResponse{Ok: true}.withTiming(result))
 }
 
 // ── Shared internal flow ───────────────────────────────────────────
@@ -426,6 +484,7 @@ func (h *FileHandler) doRename(w http.ResponseWriter, r *http.Request, req FileR
 // It performs auth + addressing + the file op flow without an HTTP request.
 // Exported for MCP server use.
 func (h *FileHandler) DoFileOpDirect(ctx context.Context, sandfsID, apiKey string, req pool.FileOpRequest) (pool.FileOpResult, error) {
+	start := time.Now()
 	// Normalize an omitted/non-positive read length to the single-op cap
 	// BEFORE the gate. The warden interprets 0 as "read up to
 	// max_file_read_bytes" (16 MiB) — exactly the gRPC message limit — so a
@@ -792,6 +851,7 @@ func (h *FileHandler) DoFileOpDirect(ctx context.Context, sandfsID, apiKey strin
 	h.leaseMgr.SetVolumePath(identity.SandfsID, identity.RootFSPath)
 	h.leaseMgr.SetVolumeEpoch(identity.SandfsID, identity.VolumeEpoch)
 
+	result.GatewayDurationNs = uint64(time.Since(start).Nanoseconds())
 	return result, nil
 }
 

@@ -599,8 +599,12 @@ func TestStreamFileOp(t *testing.T) {
 		t.Errorf("MinSpec: got %q, want medium", f.MinSpec)
 	}
 
-	// FileOp success: ExitCode=0 means status 0.
-	respondToCommand(fs, cmd, &pb.CommandResponse{Success: true, ExitCode: 0})
+	// FileOp success: ExitCode=0 means status 0. The response carries the
+	// warden + sandlot layers of the file-op timing; the stream client must
+	// hand both to the caller (the gateway layer is stamped higher up).
+	respondToCommand(fs, cmd, &pb.CommandResponse{
+		Success: true, ExitCode: 0, ExecDurationNs: 300_000, SandlotDurationNs: 900_000,
+	})
 	select {
 	case o := <-outCh:
 		if o.err != nil {
@@ -608,6 +612,10 @@ func TestStreamFileOp(t *testing.T) {
 		}
 		if !o.res.Success {
 			t.Errorf("Success: got false, want true")
+		}
+		if o.res.ExecDurationNs != 300_000 || o.res.SandlotDurationNs != 900_000 {
+			t.Errorf("timing = exec %d / sandlot %d, want 300000 / 900000",
+				o.res.ExecDurationNs, o.res.SandlotDurationNs)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("FileOp did not return")

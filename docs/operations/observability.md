@@ -16,10 +16,10 @@ per-request latency fields, and where each component logs.
 
 | Surface | Location | Precision | Content |
 |---------|----------|-----------|---------|
-| **execute response fields** | `POST /agent/execute` response body | ns | `gateway_duration_ns` (gateway E2E), `sandlot_duration_ns` (dispatch→response, incl. set-fs + vsock RTT), `exec_duration_ns` (warden share: spawn→wait warm / mount+exec cold) |
-| **lease classification header** | `X-Sandbox-Lease: hit` on the same response | per request | hit = warm (sticky lease); absent = cold (cross-agent cold mount / first call) |
+| **execute + file response fields** | `POST /agent/execute` and every `/agent/file` action's `200` body | ns | `gateway_duration_ns` (gateway E2E), `sandlot_duration_ns` (dispatch→response, incl. set-fs + vsock RTT), `exec_duration_ns` (warden share) |
+| **lease classification header** | `X-Sandbox-Lease: hit` on the execute response | per request | hit = warm (sticky lease); absent = cold (cross-agent cold mount / first call) |
 | **unmount statistics** | `GET /stats` → per-node `unmount_stats` | ms (integer-truncated) | `unmount_count/success/fail`, `under_5ms/under_10ms`, `top_slow[10]` (with `gateway_ms/sandlot_ms/warden_ms/command/reason` three-layer breakdown) |
-| **MCP tool results** | the `execute` tool result | ns | same three `*_duration_ns` fields as the HTTP response |
+| **MCP tool results** | the `execute` and `file_*` tool results | ns | same three `*_duration_ns` fields as the HTTP responses |
 | **Prometheus** | `/metrics` | scrape-time | the same stats projected to text — catalogue in [Prometheus Integration](../integration/prometheus.md) |
 
 All timings come from monotonic clocks (Go `time.Since`, Rust `Instant`);

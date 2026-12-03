@@ -766,16 +766,21 @@ func TestMountOnly_Success(t *testing.T) {
 	// the combined op's (6 fields, command=""), so an old warden still runs
 	// it harmlessly (`sh -c ''`) and the warden's field indices are stable.
 	fc := &fakeConn{}
-	resp := buildResponse(codeOk, 0, "", "")
+	// The frame's exec_duration_ns must reach the caller.
+	const mountNs = 1_250_000
+	resp := buildResponseDur(codeOk, 0, "", "", mountNs)
 	fc.respBuf.Write(resp)
 	c := newTestClient(fc)
 
-	mounted, err := c.MountOnly("/dev/vda", "/mnt/rootfs", "flat")
+	mounted, wardenNs, err := c.MountOnly("/dev/vda", "/mnt/rootfs", "flat")
 	if err != nil {
 		t.Fatalf("MountOnly: %v", err)
 	}
 	if mounted != "" {
 		t.Errorf("plain buildResponse carries no mounted assertion, got %q", mounted)
+	}
+	if wardenNs != mountNs {
+		t.Errorf("wardenNs = %d, want the frame's exec_duration_ns %d", wardenNs, mountNs)
 	}
 
 	fields := parseRequestFields(t, fc.buf.Bytes())
@@ -1085,6 +1090,37 @@ func fileOpResp(data string, success bool) []byte {
 		return buildResponse(codeOk, 0, data, "")
 	}
 	return buildResponse(codeAppError, 0, data, "")
+}
+
+// TestFileOp_ExecDurationPassthrough pins exec_duration_ns riding out of the frame.
+func TestFileOp_ExecDurationPassthrough(t *testing.T) {
+	const opNs = 400_000
+	fc := &fakeConn{}
+	fc.respBuf.Write(buildResponseDur(codeOk, 0, "abc", "", opNs))
+	c := newTestClient(fc)
+
+	got, err := c.FileOp(FileOpRequest{SubOp: SubOpRead, Path: "f"})
+	if err != nil {
+		t.Fatalf("FileOp: %v", err)
+	}
+	if !got.Success || string(got.Data) != "abc" {
+		t.Fatalf("got Success=%v data=%q, want true/abc", got.Success, got.Data)
+	}
+	if got.ExecDurationNs != opNs {
+		t.Errorf("ExecDurationNs = %d, want the frame's %d", got.ExecDurationNs, opNs)
+	}
+
+	// An app-level failure is stamped 0 by the warden and passes through as 0.
+	fc2 := &fakeConn{}
+	fc2.respBuf.Write(fileOpResp("ENOENT", false))
+	c2 := newTestClient(fc2)
+	appErr, err := c2.FileOp(FileOpRequest{SubOp: SubOpRead, Path: "missing"})
+	if err != nil {
+		t.Fatalf("FileOp(app error): %v", err)
+	}
+	if appErr.Success || appErr.ExecDurationNs != 0 {
+		t.Errorf("app error: Success=%v ExecDurationNs=%d, want false/0", appErr.Success, appErr.ExecDurationNs)
+	}
 }
 
 func TestFileOp_SubOps(t *testing.T) {

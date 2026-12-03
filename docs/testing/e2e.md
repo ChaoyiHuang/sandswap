@@ -259,7 +259,9 @@ precision in the execute response; use the benchmark scripts (§10).
 
 Run `sudo bash e2e/file-api.sh` · KVM. Validates: all 7 actions
 (read/write/stat/list_dir/mkdir/remove/rename), binary and offset I/O,
-append, cross-agent isolation, path-traversal rejection.
+append, cross-agent isolation, path-traversal rejection, the three-layer
+`*_duration_ns` timing on file responses (warm ordering, and a cold op's
+mount attribution to the warden/sandlot layers).
 
 ### 4.3 `parallel-exec.sh` — concurrent execution on one SandFS
 

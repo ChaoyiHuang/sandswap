@@ -373,17 +373,31 @@ def main():
     n_sw = sum(1 for r in tool_rows if r["sandswap"])
     floor = EXEC_FLOOR_MS or 0.0
     swap_own_total = command_total = 0.0
-    measured_execs = 0
+    exec_own_total = file_own_total = 0.0
+    measured_execs = measured_files = 0
     for r in tool_rows:
         if "gateway_duration_ns" in r["gw"]:
-            measured_execs += 1
             g = r["gw"]
-            r["own"] = (g["gateway_duration_ns"] - g["sandlot_duration_ns"]) \
-                + (g["sandlot_duration_ns"] - g["exec_duration_ns"]) + min(floor, g["exec_duration_ns"])
-            r["command"] = g["exec_duration_ns"] - min(floor, g["exec_duration_ns"])
+            if r["name"] == "execute":
+                measured_execs += 1
+                charged = min(floor, g.get("exec_duration_ns", 0.0))
+                r["own"] = (g["gateway_duration_ns"] - g.get("sandlot_duration_ns", 0.0)) \
+                    + (g.get("sandlot_duration_ns", 0.0) - g.get("exec_duration_ns", 0.0)) + charged
+                r["command"] = g.get("exec_duration_ns", 0.0) - charged
+                exec_own_total += r["own"]
+            else:
+                # No guest process and no shell: there is no exec floor. The
+                # warden's file I/O time is the command itself; only the
+                # gateway + dispatch layers are Sandswap's own overhead.
+                measured_files += 1
+                ex = g.get("exec_duration_ns", 0.0)
+                r["own"] = g["gateway_duration_ns"] - ex
+                r["command"] = ex
+                file_own_total += r["own"]
         else:
-            # File/list tools do not report server layers. Their client-side
-            # duration includes transport and cannot be attributed to the server.
+            # Tools that report no server layers (list_sandfs, exec_status,
+            # exec_kill, ...). Their client-side duration includes transport
+            # and cannot be attributed to the server.
             r["own"], r["command"] = 0.0, 0.0
         swap_own_total += r["own"]
         command_total += r["command"]
@@ -457,27 +471,40 @@ def main():
     rule()
     for r in tool_rows:
         if "gateway_duration_ns" in r["gw"]:
-            g = r["gw"]; fl = min(floor, g["exec_duration_ns"])
+            g = r["gw"]
+            ex, sl = g.get("exec_duration_ns", 0.0), g.get("sandlot_duration_ns", 0.0)
+            # 'exec floor' = exec − floor for an execute; 0 for a file tool
+            # (no process), whose whole warden layer is its command.
             print(f"{r['call']:>4}  {r['name']:<12} {r['ms']:>7.1f}ms {r['ms']-g['gateway_duration_ns']:>7.1f}ms "
-                  f"{g['gateway_duration_ns']-g['sandlot_duration_ns']:>7.1f}ms "
-                  f"{g['sandlot_duration_ns']-g['exec_duration_ns']:>7.1f}ms {fl:>9.1f}ms {g['exec_duration_ns']-fl:>7.1f}ms")
+                  f"{g['gateway_duration_ns']-sl:>7.1f}ms {sl-ex:>7.1f}ms {ex-r['command']:>9.1f}ms {r['command']:>7.1f}ms")
         elif r["sandswap"]:
-            # File/list calls have no separate server timings.
-            print(f"{r['call']:>4}  {r['name']:<12} {r['ms']:>7.1f}ms {'':>9} {'':>9} {'':>9} {'(no command)':>11} {'':>9}")
+            # Sandswap tools that report no server layers (list_sandfs,
+            # exec_status, exec_kill, ...).
+            print(f"{r['call']:>4}  {r['name']:<12} {r['ms']:>7.1f}ms {'':>9} {'':>9} {'':>9} {'(no timing)':>11} {'':>9}")
         else:
             print(f"{r['call']:>4}  {r['name']:<12} {r['ms']:>7.1f}ms  (local tool, not Sandswap)")
     rule()
     if n_sw:
-        own = (f"   of which Sandswap itself {swap_own_total/1000:.2f} s ({swap_own_total/measured_execs:.1f} ms per execute), "
-               f"the commands {command_total/1000:.2f} s" if measured_execs else "")
-        print(f"  Sandswap calls ({n_sw}): {sw_calls_total/1000:.2f} s{own}")
+        per = []
         if measured_execs:
-            print("  (file/list calls report no server timing; their client time is not booked as Sandswap's)")
+            per.append(f"{exec_own_total/measured_execs:.1f} ms per execute")
+        if measured_files:
+            per.append(f"{file_own_total/measured_files:.1f} ms per file op")
+        own = (f"   of which Sandswap itself {swap_own_total/1000:.2f} s ({', '.join(per)}), "
+               f"the commands {command_total/1000:.2f} s" if per else "")
+        print(f"  Sandswap calls ({n_sw}): {sw_calls_total/1000:.2f} s{own}")
+        if measured_files:
+            print("  (file tools spawn no process: no exec floor; their warden I/O time is booked as the command)")
+        unmeasured = n_sw - measured_execs - measured_files
+        if unmeasured == 1:
+            print("  (1 call reports no server timing; its client time is not booked as Sandswap's)")
+        elif unmeasured:
+            print(f"  ({unmeasured} calls report no server timing; their client time is not booked as Sandswap's)")
     if n_tools - n_sw:
         print(f"  non-Sandswap tools ({n_tools - n_sw}): {non_sw_total/1000:.2f} s")
     if floor:
         print(f"  exec floor = median exec of `sh -c :` on this sandbox ({floor:.1f} ms): guest mount bookkeeping + fork/execve + shell start,")
-        print(f"  charged to Sandswap; 'command' = exec − floor.")
+        print(f"  charged to Sandswap; 'command' = exec − floor (a file tool has no process: floor 0, its warden I/O is the command).")
     else:
         print("  exec floor not measured: the exec layer is shown entirely under 'command' (see the note above).")
 

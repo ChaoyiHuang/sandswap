@@ -746,7 +746,7 @@ func execStatusCode(code uint8) string {
 // UnmountRootfs sends unmount_workspace(mount_point) to the warden. The warden
 // RPC is still named unmount_workspace (separate wire protocol); this Go method
 // is named UnmountRootfs for symmetry with MountRootfsAndExecute since every
-// caller passes /mnt/rootfs. Returns the warden-monotonic unmount wall time in
+// caller passes /mnt/rootfs. Returns the warden-monotonic unmount elapsed time in
 // nanoseconds (cgroup.kill + teardown + umount + drop_caches), threaded up so
 // sandlot can populate CommandResponse.exec_duration_ns for gateway unmount
 // latency stats. 0 on transport/handler error.
@@ -790,7 +790,7 @@ func (c *Client) UnmountRootfsForced() (uint64, error) {
 // timeout the warden kills the process group and returns status="timed_out".
 // status is "done" (exitCode = real process exit code, 0–255, 128+signum for
 // signal death) or "timed_out" (exitCode = 0). execDurationNs is the
-// warden-monotonic command wall time in nanoseconds.
+// warden-monotonic command elapsed time in nanoseconds.
 //
 // mountedVolume is the mounted-volume identity asserted on this WARM op (the
 // basename of the volume the caller's mount bookkeeping says is attached — see
@@ -838,17 +838,17 @@ func (c *Client) MountAndExec(devicePath, mountPoint, command string, timeout ti
 // combined op — a full spawn+wait+group-kill cycle whose output nobody reads.
 // Read timeout is the file-op one (the mount is bounded guest-side work, no
 // command runs). mounted carries the warden's actually-mounted volume
-// basename (see MountAndExec).
-func (c *Client) MountOnly(devicePath, mountPoint, volumeMode string) (mounted string, err error) {
-	code, _, _, _, mountedB, _, err := c.roundTripRaw(opMountAndExec, fileReadTimeout,
+// basename (see MountAndExec). wardenNs is the mount's warden elapsed time.
+func (c *Client) MountOnly(devicePath, mountPoint, volumeMode string) (mounted string, wardenNs uint64, err error) {
+	code, _, _, _, mountedB, wardenNs, err := c.roundTripRaw(opMountAndExec, fileReadTimeout,
 		strField(devicePath), strField(mountPoint), strField("none"), strField(""), strField("0"), strField(""), strField(volumeMode))
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if code == codeMountTargetNotExported {
-		return "", ErrMountTargetNotExported
+		return "", 0, ErrMountTargetNotExported
 	}
-	return mountedB, nil
+	return mountedB, wardenNs, nil
 }
 
 // AsyncExec spawns a background exec: the warden forks the command chrooted
@@ -960,6 +960,9 @@ type FileOpResponse struct {
 	Data    []byte // READ: file bytes; STAT: JSON EntryInfo; LIST_DIR: JSON []EntryInfo
 	Success bool   // true = CODE_OK, false = CODE_APP_ERROR
 	Error   string // app-error message (Success=false only)
+	// ExecDurationNs is the warden elapsed time of this sub-op; 0 on an
+	// app-level failure.
+	ExecDurationNs uint64
 }
 
 // EntryInfo mirrors the warden's EntryInfo struct (JSON-serialized in STAT/LIST_DIR).
@@ -1041,7 +1044,7 @@ func (c *Client) FileOp(req FileOpRequest) (*FileOpResponse, error) {
 	}
 	fields = append(fields, strField(req.MountedVolume))
 
-	code, _, stdout, _, _, _, err := c.roundTripRaw(opFile, fileReadTimeout, fields...)
+	code, _, stdout, _, _, execDurationNs, err := c.roundTripRaw(opFile, fileReadTimeout, fields...)
 	if err != nil {
 		return nil, err
 	}
@@ -1050,7 +1053,7 @@ func (c *Client) FileOp(req FileOpRequest) (*FileOpResponse, error) {
 		// do NOT invalidate the connection. The error message is in stdout.
 		return &FileOpResponse{Data: nil, Success: false, Error: string(stdout)}, nil
 	}
-	return &FileOpResponse{Data: stdout, Success: true}, nil
+	return &FileOpResponse{Data: stdout, Success: true, ExecDurationNs: execDurationNs}, nil
 }
 
 // roundTripRaw is like roundTrip but returns stdout as raw []byte instead of

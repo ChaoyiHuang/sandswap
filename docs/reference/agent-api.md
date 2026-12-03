@@ -74,9 +74,9 @@ Execute code in a SandFS sandbox (sync or background).
 | `exit_code` | int | Always present. Meaningful when `status=done`: the real process exit code (0–255; 128+signum for signal death, e.g. 137 = SIGKILL). `0` for `timed_out` and background starts. |
 | `exec_id` | string | Background only — use with `/agent/exec/status` and `/agent/exec/kill`. |
 | `status` | string | Sync: `done` \| `timed_out`. Background: `running`. |
-| `exec_duration_ns` | uint64 | Warden-side wall time: spawn→wait on the warm path; warden total (mount + exec) on a cold (cross-agent) execute. |
+| `exec_duration_ns` | uint64 | Warden-side elapsed time (monotonic clock): spawn→wait on the warm path; warden total (mount + exec) on a cold (cross-agent) execute. |
 | `sandlot_duration_ns` | uint64 | Sandlot dispatch→response time (sync exec). |
-| `gateway_duration_ns` | uint64 | Gateway end-to-end wall time. |
+| `gateway_duration_ns` | uint64 | Gateway end-to-end elapsed time (monotonic clock). |
 
 **Concurrency.** Sync commands on the same SandFS run **in parallel**, up to the
 VM spec's `exec_slots` (the sandlot's per-VM warden connection-pool size:
@@ -266,13 +266,16 @@ write still fits).
 | `data_base64` | string | `read` of non-UTF-8 content. |
 | `is_text` | *bool | `read` only — `true`/`false` (omitted for non-read ops). |
 | `size` | int64 | `read`/`write` byte count (omitted when 0). |
-| `entries` | array | `list_dir` — JSON array of entries, wrapped in `{"entries":[...]}`. Bounded by the same byte budget as a `read` and a hard 16,384-entry cap; a larger listing stops there and ends with one marker entry `{"name":"[truncated]","path":"[truncated]","file_type":"truncated","size":<entries returned>,"mode":0}`. |
+| `entries` | array | `list_dir` — JSON array of entries, wrapped in `{"entries":[...]}`. Bounded by the same byte budget as a `read` and a hard 16,384-entry cap; a larger listing stops there and ends with one marker entry `{"name":"[truncated]","path":"[truncated]","file_type":"truncated","size":<entries returned>,"mode":0}`. A payload that is not a JSON array is returned as `{"ok":true,"entries":<text>}` instead. |
+| `exec_duration_ns`, `sandlot_duration_ns`, `gateway_duration_ns` | uint64 | Every action — the same three-layer timing fields and semantics as `/agent/execute`. |
 
-**`stat` response** — `action=stat` returns the warden's entry JSON unchanged
-(the gateway does not parse or rewrap it). Fields: `name`, `path`, `file_type`
+**`stat` response** — `action=stat` returns the warden's entry JSON with the
+three timing fields above added as sibling members (the entry's own members
+are preserved as raw JSON values). Fields: `name`, `path`, `file_type`
 (`file` \| `dir` \| `symlink`), `size` (bytes), `mode`, `modified_time`
-(omitted when unavailable). The warden serializes this; it may evolve with
-warden versions.
+(omitted when unavailable). A payload that is not a JSON object is returned
+as `{"ok":true,"data":<text>}` instead. The warden serializes this; it may
+evolve with warden versions.
 
 **Status codes:** `200`; `400` (missing `sandfs_id`/`action`/`path`, unknown
 action, both `data` and `data_base64` set, invalid base64, or a warden

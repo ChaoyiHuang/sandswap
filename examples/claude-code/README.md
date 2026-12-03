@@ -317,25 +317,28 @@ provider message ID, and counts parallel tool waits once; the additive
 breakdown books tool wait only **after** the model's last block, so the
 parts sum to the turn.
 
-Within the tool wait, `execute` reports the gateway's own stage timings
-(gateway / sandlot / guest exec), and the analyzer additionally measures the
-median of 30 `sh -c :` calls on the same sandbox as the guest process-start
-floor — the part of every exec Sandswap charges for. Without usable sandbox
-exports or a reachable gateway it prints `NOT MEASURED` with the reason
+Within the tool wait, `execute` and the `file_*` tools report the gateway's
+own stage timings (gateway / sandlot / warden), and the analyzer additionally
+measures the median of 30 `sh -c :` calls on the same sandbox as the guest
+process-start floor — the part of every **execute** Sandswap charges for. A
+file tool spawns no process and runs no shell, so it has no `exec floor`: its
+warden I/O time is booked as the `command` itself (`exec floor` = 0).
+Without usable sandbox exports or a reachable gateway it prints `NOT MEASURED` with the reason
 instead of assuming a baseline; set `NODE_EXTRA_CA_CERTS` to the deployment
 CA and `CLAUDE_CODE_SANDBOX_MCP_URL` to the actual endpoint.
 
 Two boundaries when reading the numbers: client time minus gateway time is a
 residual (client scheduling, serialization, transport — not a measured
-network RTT), and file/list tools report no server timings, so their client
-intervals are not booked as Sandswap's. Model API time includes the external
-provider path even when Claude Code and Sandswap share a host.
+network RTT), and Sandswap tools that report no server timings (`list_sandfs`,
+`exec_status`, `exec_kill`) are not booked as Sandswap's either. Model API
+time includes the external provider path even when Claude Code and Sandswap
+share a host.
 
 ### Bare metal
 
 On 2026-11-29, the interactive steps 7–8 ran three times on the Sandswap
 host — bare metal (two Xeon Gold 6248R, Linux `6.8.0-149-generic`), Claude
-Code 2.1.77, GLM-5.3-flash, source `b9a66cf`, single-node `medium:3` pool,
+Code 2.1.77, GLM-5.3-flash, single-node `medium:3` pool,
 flat Ubuntu 24.04 SandFS, MCP over `https://localhost:3000/mcp` with
 CA/hostname verification, model endpoint external. Local `Read` of `TASK.md`
 used the normal project settings; all sandbox work used MCP. In all three
@@ -442,52 +445,57 @@ is what keeps every agent's sandbox cost down.
 
 ### Nested virtualization
 
-The same task on a nested-virtualization host (2026-11-24, Claude Code
-**2.1.318**, model **GLM-5.4**, analyzer at `e5bc0ef`): local `Read` of
-`TASK.md`, six MCP calls. The exec floor, **8.7 ms**, is the
-original run's recorded 30-call median, injected rather than remeasured —
-that sandbox no longer exists. The contrast holds under nesting: a 75.29 s
-turn, **74.65 s (99.1%) of it waiting on the LLM**, 0.64 s (0.8%) on tools.
+The same task on a nested-virtualization host (2026-12-03, Claude Code
+**2.1.318**, model **GLM-5.4**, analyzer with file-op timing): local `Read`
+of `TASK.md`, six MCP calls. The exec floor, **8.7 ms**, is this run's live
+30-call median. The contrast holds under nesting: a 76.47 s turn, **75.79 s
+(99.1%) of it waiting on the LLM**, 0.68 s (0.9%) on tools. The file tools now report their layers too: `file_read` **5.1–6.1 ms**,
+`file_write` **4.9 ms** of warden time — about half an `execute`'s floor, no
+process or shell started — booked as the file tools' command time (`exec
+floor` = 0).
 
 **Table 1 — the loop, in time order.** Each model response followed by its tools.
 
 ```text
-prompt : Complete the task in TASK.md using only the sandswap tools
+prompt : Read the local TASK.md, then complete the task using only the sandswap
 exec floor on this sandbox (sh -c :, median of 30): 8.7 ms
 
-Table 1  the loop, in time order   (turn: 75.29 s, 6 LLM calls, 7 tool calls)
+Table 1  the loop, in time order   (turn: 76.47 s, 7 LLM calls, 7 tool calls)
 --------------------------------------------------------------------
 call  LLM call / tool                                            time
 --------------------------------------------------------------------
-   1  think The user wants me to complete the task in TASK    10.70 s
-            Read         TASK.md                                    35.0 ms
-            list_sandfs                                             15.0 ms
-   2  think The sandbox is claude-code with id sandfs-…     5.46 s
-            execute                                                250.0 ms
+   1  call  I'll start by reading the local TASK.md file.      2.10 s
+            Read         TASK.md                                    37.0 ms
+   2  think The task is clear. Let me start by calling lis     4.20 s
+            list_sandfs                                             16.0 ms
+   3  think There's one sandbox named claude-code with id      2.37 s
+            execute                                                240.0 ms
                            cd /workspace
                            git log --oneline
                            echo ---
                            ls -R calc tests
                            echo ---
                            python3 -m unittest discover -s tests -v 2>&1 | tail -15
-   3  think 3 failures out of 5 tests. The tail cut off th     8.23 s
-            file_read    core.py                                    22.0 ms
-            file_read    test_calc.py                               20.0 ms
-   4  think Now let me find the bugs: Bug 1: add — return     27.35 s
-            file_write   core.py                                    30.0 ms
-   5  call  Now re-running the suite and committing in one     6.93 s
-            execute                                                321.0 ms
+   4  think The survey shows: - One commit: 985190b add fa     4.79 s
+            file_read    core.py                                    15.0 ms
+            file_read    test_calc.py                               14.0 ms
+   5  think Now I can see both files. Let me analyze the b    22.28 s
+            file_write   core.py                                    15.0 ms
+   6  think File written, size 317 (same as original — two     9.59 s
+            execute                                                359.0 ms
                            cd /workspace
                            python3 -m unittest discover -s tests
                            git add -A
                            git -c user.email=agent@sandswap -c user.name=agent commit
                            -qm "fix calc"
                            git log --oneline
-   6  think All 5 tests pass and the commit is in place. L    15.97 s
+                           echo ---
+                           git show --stat --format=oneline HEAD
+   7  think The task is complete. Let me analyze the resul    30.46 s
 --------------------------------------------------------------------
-      LLM (all calls)                                         74.65 s
-      tools (exclusive wait)                                   0.64 s
-      turn total                                              75.29 s
+      LLM (all calls)                                         75.79 s
+      tools (exclusive wait)                                   0.68 s
+      turn total                                              76.47 s
 ```
 
 **Table 2 — where the LLM's time goes.** Waiting, emission and recorded thinking.
@@ -497,19 +505,20 @@ Table 2  where the LLM's time goes
 --------------------------------------------------------------------
 call   before first token  emitting blocks   of which thinking  what it decided
 --------------------------------------------------------------------
-   1              10.37 s           0.33 s              5.23 s  The user wants me to complete the
-   2               4.43 s           1.03 s              0.64 s  The sandbox is claude-code with id
-   3               7.03 s           1.21 s              1.91 s  3 failures out of 5 tests. The tai
-   4              23.93 s           3.43 s             19.72 s  Now let me find the bugs: Bug 1: a
-   5               6.23 s           0.70 s              0.00 s  Now re-running the suite and commi
-   6               9.97 s           6.00 s              6.04 s  All 5 tests pass and the commit is
+   1               1.94 s           0.16 s              0.00 s  I'll start by reading the local TA
+   2               3.70 s           0.49 s              1.21 s  The task is clear. Let me start by
+   3               1.73 s           0.64 s              0.54 s  There's one sandbox named claude-c
+   4               3.40 s           1.39 s              2.07 s  The survey shows: - One commit: 98
+   5              19.14 s           3.14 s             17.52 s  Now I can see both files. Let me a
+   6               8.17 s           1.43 s              0.92 s  File written, size 317 (same as or
+   7              26.17 s           4.29 s             23.91 s  The task is complete. Let me analy
 --------------------------------------------------------------------
-                  61.96 s          12.69 s             33.53 s
+                  64.25 s          11.54 s             46.16 s
 
-  before first token  (prompt → first block: queueing + thinking)     61.96 s   82.3%
-  emitting blocks     (thinking + text + tool_use reach the client)   12.69 s   16.9%
-  tools               (Table 3; after the model's last block)           0.64 s    0.8%
-  sum                                                                      75.29 s  100.0%
+  before first token  (prompt → first block: queueing + thinking)     64.25 s   84.0%
+  emitting blocks     (thinking + text + tool_use reach the client)   11.54 s   15.1%
+  tools               (Table 3; after the model's last block)           0.68 s    0.9%
+  sum                                                                      76.47 s  100.0%
 ```
 
 **Table 3 — tool execution, by layer.** Client intervals and gateway-reported layers.
@@ -519,19 +528,20 @@ Table 3  tool execution, by layer
 --------------------------------------------------------------------
 call  tool            client  residual   gateway  dispatch  exec floor   command
 --------------------------------------------------------------------
-   1  Read            35.0ms  (local tool, not Sandswap)
-   1  list_sandfs     15.0ms                               (no command)
-   2  execute        250.0ms     9.6ms     0.7ms     1.0ms       8.7ms   230.0ms
-   3  file_read       22.0ms                               (no command)
-   3  file_read       20.0ms                               (no command)
-   4  file_write      30.0ms                               (no command)
-   5  execute        321.0ms     9.4ms     0.6ms     1.1ms       8.7ms   301.2ms
+   1  Read            37.0ms  (local tool, not Sandswap)
+   2  list_sandfs     16.0ms                               (no timing)
+   3  execute        240.0ms     9.1ms     0.7ms     1.0ms       8.7ms   220.6ms
+   4  file_read       15.0ms     7.9ms     0.9ms     1.2ms       0.0ms     5.1ms
+   4  file_read       14.0ms     6.2ms     0.5ms     1.2ms       0.0ms     6.1ms
+   5  file_write      15.0ms     8.1ms     0.6ms     1.4ms       0.0ms     4.9ms
+   6  execute        359.0ms     8.8ms     0.6ms     1.0ms       8.7ms   339.9ms
 --------------------------------------------------------------------
-  Sandswap calls (6): 0.66 s   of which Sandswap itself 0.02 s (10.4 ms per execute), the commands 0.53 s
-  (file/list calls report no server timing; their client time is not booked as Sandswap's)
+  Sandswap calls (6): 0.66 s   of which Sandswap itself 0.03 s (10.3 ms per execute, 1.9 ms per file op), the commands 0.58 s
+  (file tools spawn no process: no exec floor; their warden I/O time is booked as the command)
+  (1 call reports no server timing; its client time is not booked as Sandswap's)
   non-Sandswap tools (1): 0.04 s
   exec floor = median exec of `sh -c :` on this sandbox (8.7 ms): guest mount bookkeeping + fork/execve + shell start,
-  charged to Sandswap; 'command' = exec − floor.
+  charged to Sandswap; 'command' = exec − floor (a file tool has no process: floor 0, its warden I/O is the command).
 ```
 
 The hosts, Claude Code versions and models differ between the two table

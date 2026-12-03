@@ -85,7 +85,7 @@ type ExecuteResponse struct {
 	Status            string `json:"status,omitempty"`              // "done"|"running"|"timed_out"|"killed"|"not_found"|"expired"
 	ExecDurationNs    uint64 `json:"exec_duration_ns,omitempty"`    // warden: full exec() call (warm) / warden total incl. mount (cold)
 	SandlotDurationNs uint64 `json:"sandlot_duration_ns,omitempty"` // sandlot: dispatch-to-response (ns)
-	GatewayDurationNs uint64 `json:"gateway_duration_ns,omitempty"` // gateway: E2E wall time (ns)
+	GatewayDurationNs uint64 `json:"gateway_duration_ns,omitempty"` // gateway: E2E elapsed time (ns)
 }
 
 // ExecuteHandler handles POST /agent/execute — the main sandfs execution endpoint.

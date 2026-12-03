@@ -104,9 +104,12 @@ document (or the guide text for `sandswap_guide`):
 | `list_sandfs` | `{"sandfs_list":[{"sandfs_id","name","description","template","created_at","status"?,"frozen"?}]}` — `status` is present only for a non-active instance (template swap or deletion in progress); `frozen` is present only while the instance is frozen for template capture. |
 | `sandswap_guide` | The rendered server instructions (plain text). |
 
-A `file_stat`/`file_list_dir` payload that is not valid JSON is returned
-as `{"ok":true,"data":<text>}` / `{"ok":true,"entries":<text>}`
-respectively (defensive fallback; the warden always emits JSON).
+Every `file_*` result also carries the `execute` tool's three `*_duration_ns` fields.
+
+A `file_stat` payload that is not a JSON object, or a `file_list_dir`
+payload that is not a JSON array, is returned as `{"ok":true,"data":<text>}`
+/ `{"ok":true,"entries":<text>}` instead (defensive fallback; the warden
+always emits JSON).
 
 ## Tool-level errors
 

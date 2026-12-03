@@ -467,10 +467,12 @@ func (c *StreamSandlotClient) FileOp(ctx context.Context, nodeID string, req Fil
 				"dataLen", len(data), "appError", resp.Error != "")
 		}
 		return FileOpResult{
-			Data:    data,
-			Success: resp.Error == "", // app error (Error!="") → Success=false for the file-op semantics
-			Error:   fileOpFailureMessage(resp),
-			Spec:    resp.GetSpec(), // actual VM spec (file-op cold-mount path)
+			Data:              data,
+			Success:           resp.Error == "", // app error (Error!="") → Success=false for the file-op semantics
+			Error:             fileOpFailureMessage(resp),
+			Spec:              resp.GetSpec(), // actual VM spec (file-op cold-mount path)
+			ExecDurationNs:    resp.ExecDurationNs,
+			SandlotDurationNs: resp.SandlotDurationNs,
 		}, nil
 	case <-ctx.Done():
 		return FileOpResult{}, ctx.Err()

@@ -790,14 +790,9 @@ struct Response {
     /// the sandlot's assert (== basename of the path it requested) detects a
     /// twisted warden mount state even when the op otherwise claims success.
     mounted: Vec<u8>,
-    /// Monotonic wall time in nanoseconds of the operation this response closes.
-    /// For the warm sync exec (OP_EXEC) this is spawn-to-wait; for the cold
-    /// combined op (OP_MOUNT_AND_EXEC) it is the WARDEN-SIDE TOTAL (mount +
-    /// exec), so latency stats attribute the in-guest mount to warden
-    /// (sandlot_duration_ns − exec_duration_ns is then sandlot proc + set-fs +
-    /// vsock); for OP_UNMOUNT it is the unmount_workspace wall time
-    /// (cgroup.kill + teardown + umount + drop_caches). 0 for all other ops
-    /// and for error responses.
+    /// Monotonic elapsed time (Instant) in nanoseconds of the operation this
+    /// response closes; 0 for ops without a measured operation and for error
+    /// responses. Per-op semantics: docs/reference/protocols.md.
     exec_duration_ns: u64,
 }
 
@@ -825,7 +820,7 @@ impl Response {
             exec_duration_ns,
         }
     }
-    /// ok_timed is Response::ok with a measured wall time. Used by OP_UNMOUNT so
+    /// ok_timed is Response::ok with a measured elapsed time. Used by OP_UNMOUNT so
     /// sandlot can thread the warden-side unmount latency up to the gateway stats
     /// recorder (mirroring exec_duration_ns on the exec path).
     fn ok_timed(exec_duration_ns: u64) -> Self {
@@ -1467,7 +1462,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
             );
             // exec_duration_ns on the wire carries the WARDEN-SIDE TOTAL for
             // this op (mount + exec) — "the operation this response closes",
-            // same semantics as OP_UNMOUNT's warden wall time. This is the
+            // same semantics as OP_UNMOUNT's warden-side elapsed time. This is the
             // attribution the latency stats want: warden processing (incl.
             // the mount) is warden's share, and sandlot_duration_ns −
             // exec_duration_ns reduces to sandlot proc + set-fs + vsock.
@@ -1609,7 +1604,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                         start.elapsed().as_millis(),
                         mount_point
                     );
-                    // Carry the warden-side unmount wall time so sandlot can
+                    // Carry the warden-side unmount elapsed time so sandlot can
                     // populate CommandResponse.exec_duration_ns and the gateway
                     // can record per-node unmount latency stats (mirroring the
                     // exec path's exec_duration_ns).
@@ -1865,6 +1860,8 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                     Ok(g) => g,
                     Err(r) => return r,
                 };
+            // Timed like exec(): inside the gate; refusals are not timed.
+            let start = Instant::now();
             // sub_op is the first byte of field[0]; use first() (not index 0)
             // so an empty sub-op field degrades to 0/unknown instead of
             // panicking — a malformed frame must never kill PID 1.
@@ -1882,7 +1879,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
             // worker (heartbeats and other slots must keep being served). base
             // is &'static (OnceLock) — no per-op PathBuf clone.
             let base: &Path = workspace_base();
-            match sub_op {
+            let mut resp = match sub_op {
                 crate::files::SUB_OP_READ => {
                     let offset: i64 = field(&req, 2).parse().unwrap_or(0);
                     let length: u64 = field(&req, 3).parse().unwrap_or(0);
@@ -2028,7 +2025,12 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                     mounted: Vec::new(),
                     exec_duration_ns: 0,
                 },
+            };
+            // The warden's share; errors keep 0.
+            if resp.code == CODE_OK {
+                resp.exec_duration_ns = start.elapsed().as_nanos() as u64;
             }
+            resp
         }
         op => Response {
             version: PROTOCOL_VERSION,
