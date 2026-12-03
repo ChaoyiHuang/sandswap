@@ -434,7 +434,6 @@ self-contained).
 - MCP HTTP: authentication failures surface at the HTTP level; the CA
   carries strict TLS extensions.
 - Examples: AgentScope, DeepSeek Harness, Claude Code MCP integrations.
-- Benchmark: VM startup and SandFS first-execution measurements.
 
 ## Quick start
 
