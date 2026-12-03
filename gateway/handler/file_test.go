@@ -566,6 +566,150 @@ func TestFileOp_StatAppError(t *testing.T) {
 	}
 }
 
+// TestFileOp_TimingFields pins the three-layer timing on every response
+// shape: struct fields, merged into stat's object, beside list_dir's entries.
+func TestFileOp_TimingFields(t *testing.T) {
+	type parsed = map[string]interface{}
+	cases := []struct {
+		name   string
+		body   string
+		result pool.FileOpResult
+		want   parsed // action-specific members that must survive
+	}{
+		{
+			name: "read", body: `{"action":"read","path":"f.txt"}`,
+			result: pool.FileOpResult{Data: []byte("hello"), Success: true, ExecDurationNs: 300_000, SandlotDurationNs: 900_000},
+			want:   parsed{"data": "hello", "size": float64(5), "is_text": true},
+		},
+		{
+			name: "write", body: `{"action":"write","path":"f.txt","data":"hello"}`,
+			result: pool.FileOpResult{Success: true, ExecDurationNs: 300_000, SandlotDurationNs: 900_000},
+			want:   parsed{"ok": true, "size": float64(5)},
+		},
+		{
+			name: "stat", body: `{"action":"stat","path":"f.txt"}`,
+			result: pool.FileOpResult{Data: []byte(`{"size":4096,"mode":420,"file_type":"file"}`), Success: true, ExecDurationNs: 300_000, SandlotDurationNs: 900_000},
+			want:   parsed{"size": float64(4096), "mode": float64(420), "file_type": "file"},
+		},
+		{
+			name: "list_dir", body: `{"action":"list_dir","path":"."}`,
+			result: pool.FileOpResult{Data: []byte(`[{"name":"a"}]`), Success: true, ExecDurationNs: 300_000, SandlotDurationNs: 900_000},
+		},
+		{
+			name: "mkdir", body: `{"action":"mkdir","path":"d"}`,
+			result: pool.FileOpResult{Success: true},
+			want:   parsed{"ok": true},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fh, sc, reg, apiKey, agentID := setupFileGateway(t)
+			sandfsID := createFileTestSandFS(t, reg, agentID)
+			sc.result = tc.result
+
+			body := strings.TrimSuffix(tc.body, "}") + `,"sandfs_id":"` + sandfsID + `"}`
+			w := doFileRequest(t, fh, apiKey, body)
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+			}
+			var got parsed
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatalf("unmarshal: %v (body %s)", err, w.Body.String())
+			}
+			if gw, ok := got["gateway_duration_ns"]; !ok || gw == float64(0) {
+				t.Errorf("gateway_duration_ns = %v (present %v), want a positive value stamped by the pipeline", gw, ok)
+			}
+			for key, want := range map[string]float64{"exec_duration_ns": 300_000, "sandlot_duration_ns": 900_000} {
+				_, present := got[key]
+				if tc.result.ExecDurationNs == 0 {
+					if present {
+						t.Errorf("%s = %v, want omitted when the RPC carried no timing", key, got[key])
+					}
+					continue
+				}
+				if !present || got[key] != want {
+					t.Errorf("%s = %v (present %v), want %v", key, got[key], present, want)
+				}
+			}
+			for key, want := range tc.want {
+				if got[key] != want {
+					t.Errorf("%s = %v, want %v (the action's own shape must survive)", key, got[key], want)
+				}
+			}
+			if tc.name == "list_dir" {
+				if entries, ok := got["entries"].([]interface{}); !ok || len(entries) != 1 {
+					t.Errorf("entries = %v, want the warden's one-entry array", got["entries"])
+				}
+			}
+		})
+	}
+}
+
+// TestFileOp_StatNonObjectFallsBackWithTiming pins the stat fallback: a
+// payload that is not a JSON object is returned as {"ok":true,"data":<text>}
+// and still carries the timing.
+func TestFileOp_StatNonObjectFallsBackWithTiming(t *testing.T) {
+	fh, sc, reg, apiKey, agentID := setupFileGateway(t)
+	sandfsID := createFileTestSandFS(t, reg, agentID)
+	sc.result = pool.FileOpResult{Data: []byte(`[1,2]`), Success: true, ExecDurationNs: 300_000}
+
+	w := doFileRequest(t, fh, apiKey, `{"sandfs_id":"`+sandfsID+`","action":"stat","path":"f"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var got map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal: %v (body %s)", err, w.Body.String())
+	}
+	if got["ok"] != true || got["data"] != "[1,2]" {
+		t.Errorf("got %v, want the {ok,data} fallback", got)
+	}
+	if got["exec_duration_ns"] != float64(300_000) {
+		t.Errorf("exec_duration_ns = %v, want 300000", got["exec_duration_ns"])
+	}
+}
+
+// TestFileOp_ListDirNonArrayFallsBackWithTiming pins the list_dir fallback
+// (the MCP tool's): a payload that is not a JSON array is returned as text
+// and still carries the timing.
+func TestFileOp_ListDirNonArrayFallsBackWithTiming(t *testing.T) {
+	fh, sc, reg, apiKey, agentID := setupFileGateway(t)
+	sandfsID := createFileTestSandFS(t, reg, agentID)
+	sc.result = pool.FileOpResult{Data: []byte(`{"not":"an array"}`), Success: true, ExecDurationNs: 300_000}
+
+	w := doFileRequest(t, fh, apiKey, `{"sandfs_id":"`+sandfsID+`","action":"list_dir","path":"."}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var got map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal: %v (body %s)", err, w.Body.String())
+	}
+	if got["ok"] != true || got["entries"] != `{"not":"an array"}` {
+		t.Errorf("got %v, want the {ok,entries:<text>} fallback", got)
+	}
+	if got["exec_duration_ns"] != float64(300_000) {
+		t.Errorf("exec_duration_ns = %v, want 300000", got["exec_duration_ns"])
+	}
+
+	// JSON null is not a JSON array either: it must take the same text
+	// fallback rather than being re-emitted as {"entries":null}.
+	sc.result = pool.FileOpResult{Data: []byte("null"), Success: true, ExecDurationNs: 300_000}
+	w = doFileRequest(t, fh, apiKey, `{"sandfs_id":"`+sandfsID+`","action":"list_dir","path":"."}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("null: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("null: unmarshal: %v (body %s)", err, w.Body.String())
+	}
+	if got["ok"] != true || got["entries"] != "null" {
+		t.Errorf("null: got %v, want the {ok,entries:<text>} fallback", got)
+	}
+	if got["exec_duration_ns"] != float64(300_000) {
+		t.Errorf("null: exec_duration_ns = %v, want 300000", got["exec_duration_ns"])
+	}
+}
+
 // ── list_dir action ───────────────────────────────────────────
 
 func TestFileOp_ListDir(t *testing.T) {

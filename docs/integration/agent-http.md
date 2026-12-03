@@ -109,8 +109,9 @@ client ── POST /agent/execute (or MCP tool) ──▶ gateway
   after the sticky lease expires.
 
 Response fields `gateway_duration_ns` / `sandlot_duration_ns` /
-`exec_duration_ns` give per-stage timing on every sync exec, and the
-`X-Sandbox-Lease: hit` header tells you which path served the call.
+`exec_duration_ns` give per-stage timing on every sync exec and on every
+successful (`200`) `/agent/file` response, and the `X-Sandbox-Lease: hit`
+header on an execute tells you which path served the call.
 
 ## 5. Hold one persistent connection
 

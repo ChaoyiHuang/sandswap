@@ -106,6 +106,12 @@ type fakeWarden struct {
 	// real fd-level TransportError (code 2 replies are warden RPC errors and are
 	// NOT retried) — the replay decision under test.
 	fileDropConn bool
+	// fileDropOnce drops the FIRST OP_FILE the same way, then replies normally.
+	fileDropOnce bool
+	// Warden elapsed times stamped on OP_FILE and mount-only replies (0 by
+	// default, like the warden's error replies).
+	fileDurNs      uint64
+	mountOnlyDurNs uint64
 
 	// conns records every accepted connection in arrival order so a test can
 	// assert WHICH connection carried an op (the heartbeat-on-pooled-slot
@@ -152,7 +158,9 @@ func fieldAt(body []byte, idx int) string {
 
 // reply returns (code, exitCode, stdout, stderr, execDurationNs) for a given op.
 // It encodes the mock's configured outcomes into the wire code/exitCode fields.
-func (f *fakeWarden) reply(op uint8, appErrConn bool) (code uint8, exitCode uint8, stdout string, stderr string, durNs uint64) {
+// body is the raw request body (mount-only is told apart from a real combined
+// op by its EMPTY command field, exactly as the warden does).
+func (f *fakeWarden) reply(op uint8, body []byte, appErrConn bool) (code uint8, exitCode uint8, stdout string, stderr string, durNs uint64) {
 	switch op {
 	case fakeOpExec:
 		if f.execErrCode != 0 {
@@ -166,6 +174,11 @@ func (f *fakeWarden) reply(op uint8, appErrConn bool) (code uint8, exitCode uint
 		if f.mountErrCode != 0 {
 			return f.mountErrCode, 0, "", "mount transport", 0
 		}
+		if fieldAt(body, 3) == "" {
+			// Mount-only (the cold FileOp path): the warden stamps the mount
+			// wall time; no process ran.
+			return 0, 0, "", "", f.mountOnlyDurNs
+		}
 		// execStatus is a real exit code (0–255). CODE_OK carries it.
 		return 0, uint8(f.execStatus), f.execStdout, "", 0
 	case fakeOpAsyncExec, fakeOpMountAndAsyncExec:
@@ -178,9 +191,10 @@ func (f *fakeWarden) reply(op uint8, appErrConn bool) (code uint8, exitCode uint
 		return uint8(f.statusExecStatus), 0, "log tail", "", 0
 	case fakeOpFile:
 		if f.fileSuccess {
-			return 0, 0, string(f.fileData), "", 0
+			return 0, 0, string(f.fileData), "", f.fileDurNs
 		}
-		// APP_ERROR: message in stdout, VM healthy.
+		// APP_ERROR: message in stdout, VM healthy. The warden stamps 0 on
+		// every error response.
 		return 1, 0, string(f.fileData), "", 0
 	case fakeOpKillExec:
 		if f.killNotFound {
@@ -237,7 +251,12 @@ func (f *fakeWarden) serve(conn net.Conn) {
 		}
 		_, deadConn := f.deadMemStatsConns[conn]
 		_, appErrConn := f.appErrorMemStatsConns[conn]
-		code, exitCode, out, errMsg, durNs := f.reply(op, appErrConn)
+		code, exitCode, out, errMsg, durNs := f.reply(op, body, appErrConn)
+		dropFile := f.fileDropConn
+		if op == fakeOpFile && f.fileDropOnce {
+			f.fileDropOnce = false
+			dropFile = true
+		}
 		var barrier chan struct{}
 		barrierOp := f.barrierOp
 		if barrierOp == 0 {
@@ -258,7 +277,7 @@ func (f *fakeWarden) serve(conn net.Conn) {
 			conn.Close()
 			return
 		}
-		if op == fakeOpFile && f.fileDropConn {
+		if op == fakeOpFile && dropFile {
 			// True transport failure: close the socket instead of replying.
 			conn.Close()
 			return
@@ -775,10 +794,12 @@ func TestHandleKillExecBound(t *testing.T) {
 }
 
 func TestHandleFileOpReadWarm(t *testing.T) {
+	const fileNs = 300_000
 	h := newCoreTestHandler()
 	agt, fw := newFakeWardenClient(t, func(f *fakeWarden) {
 		f.fileData = []byte("hello file")
 		f.fileSuccess = true
+		f.fileDurNs = fileNs
 	})
 	st := mountVolume(h, "vm-a", "sfs-1", "/vol/a")
 	st.seedWardenClient(agt)
@@ -799,15 +820,25 @@ func TestHandleFileOpReadWarm(t *testing.T) {
 	if st.useCount.Load() != 1 {
 		t.Errorf("useCount = %d, want 1 (file ops advance the recycle counter)", st.useCount.Load())
 	}
+	// Warm: warden share = the sub-op alone; sandlot total present.
+	if resp.ExecDurationNs != fileNs {
+		t.Errorf("ExecDurationNs = %d, want the warm sub-op's %d", resp.ExecDurationNs, fileNs)
+	}
+	if resp.SandlotDurationNs == 0 {
+		t.Errorf("SandlotDurationNs = 0, want the handler total")
+	}
 }
 
 func TestHandleFileOpAppErrorStillCounts(t *testing.T) {
 	h := newCoreTestHandler()
 	// APP_ERROR (ENOENT-analog): code 1 with the message in stdout — the fake
-	// needs fileData set for the message to surface in resp.Error.
+	// needs fileData set for the message to surface in resp.Error. fileDurNs
+	// is set to prove the handler does NOT invent a warden share for a failed
+	// sub-op: the fake, like the warden, stamps 0 on every error reply.
 	agt, _ := newFakeWardenClient(t, func(f *fakeWarden) {
 		f.fileSuccess = false
 		f.fileData = []byte("ENOENT: no such file or directory")
+		f.fileDurNs = 300_000
 	})
 	st := mountVolume(h, "vm-a", "sfs-1", "/vol/a")
 	st.seedWardenClient(agt)
@@ -820,6 +851,9 @@ func TestHandleFileOpAppErrorStillCounts(t *testing.T) {
 	}
 	if st.useCount.Load() != 1 {
 		t.Errorf("useCount = %d, want 1 (an app-level failure was still served by the VM)", st.useCount.Load())
+	}
+	if resp.ExecDurationNs != 0 {
+		t.Errorf("ExecDurationNs = %d, want 0 (the warden stamps no duration on an app error)", resp.ExecDurationNs)
 	}
 }
 
@@ -837,9 +871,55 @@ func TestHandleFileOpUnknownAction(t *testing.T) {
 	}
 }
 
-func TestHandleFileOpColdMountThenRead(t *testing.T) {
+// TestHandleFileOpReplayTimingPinsReply: an idempotent op whose first attempt
+// died at the fd level is replayed; the response's exec_duration_ns is the
+// REPLAY's warden time alone (not both attempts), the sandlot total covers both.
+func TestHandleFileOpReplayTimingPinsReply(t *testing.T) {
+	const fileNs = 300_000
 	h := newCoreTestHandler()
-	agt, fw := newFakeWardenClient(t, func(f *fakeWarden) { f.fileData = []byte("cold"); f.fileSuccess = true })
+	agt, fw := newFakeWardenClient(t, func(f *fakeWarden) {
+		f.fileData = []byte("ok")
+		f.fileSuccess = true
+		f.fileDurNs = fileNs
+		f.fileDropOnce = true
+	})
+	st := mountVolume(h, "vm-a", "sfs-1", "/vol/a")
+	st.seedWardenClient(agt)
+	h.testDialFn = func(uint32, time.Duration) (*warden.Client, error) {
+		return dialFake(t, fw), nil
+	}
+
+	resp := h.handleFileOp(context.Background(), &pb.VMCommand{CommandId: "c1", AgentId: "agent-t"},
+		&pb.FileOp{VolumeMode: "flat", SandfsId: "sfs-1", VolumePath: "/vol/a", Action: "read", Path: "f"})
+	if !resp.Success {
+		t.Fatalf("the replayed read must succeed: %+v", resp)
+	}
+	n := 0
+	for _, op := range fw.recordedOps() {
+		if op == fakeOpFile {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("file ops = %d, want 2 (dropped + replay)", n)
+	}
+	if resp.ExecDurationNs != fileNs {
+		t.Errorf("ExecDurationNs = %d, want the replay's %d only", resp.ExecDurationNs, fileNs)
+	}
+	if resp.SandlotDurationNs == 0 {
+		t.Errorf("SandlotDurationNs = 0, want the handler total over both attempts")
+	}
+}
+
+func TestHandleFileOpColdMountThenRead(t *testing.T) {
+	const mountNs, fileNs = 1_200_000, 300_000
+	h := newCoreTestHandler()
+	agt, fw := newFakeWardenClient(t, func(f *fakeWarden) {
+		f.fileData = []byte("cold")
+		f.fileSuccess = true
+		f.fileDurNs = fileNs
+		f.mountOnlyDurNs = mountNs
+	})
 	st := mountVolume(h, "vm-a", "sfs-1", "")
 	st.seedWardenClient(agt)
 
@@ -866,6 +946,13 @@ func TestHandleFileOpColdMountThenRead(t *testing.T) {
 	}
 	if st.useCount.Load() != 1 {
 		t.Errorf("useCount = %d, want 1 (cold file op advances the recycle counter once)", st.useCount.Load())
+	}
+	// Cold: warden share = mount-only + sub-op, as on the exec cold path.
+	if want := uint64(mountNs + fileNs); resp.ExecDurationNs != want {
+		t.Errorf("ExecDurationNs = %d, want mount %d + op %d = %d", resp.ExecDurationNs, mountNs, fileNs, want)
+	}
+	if resp.SandlotDurationNs == 0 {
+		t.Errorf("SandlotDurationNs = 0, want the handler total")
 	}
 }
 
@@ -1490,8 +1577,7 @@ func TestFileOpJoinerMismatchKeepsCreatorBinding(t *testing.T) {
 	}
 	h.bindSandfs("sf-a", "vm-1")
 
-	err := h.ensureMounted(context.Background(), st, "agent-b", "sf-a", "/vol/a", "", "flat", "e1")
-	if err == nil {
+	if _, err := h.ensureMounted(context.Background(), st, "agent-b", "sf-a", "/vol/a", "", "flat", "e1"); err == nil {
 		t.Fatal("a mismatched file-op joiner was accepted")
 	}
 	if got, _ := h.bindings.lookup("sf-a"); got != "vm-1" {

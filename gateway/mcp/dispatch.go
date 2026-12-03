@@ -197,7 +197,7 @@ func (s *MCPServer) handleFileOp(ctx context.Context, conn *mcpConnection, actio
 	}
 
 	// Format result per action type — matches HTTP handler response shapes.
-	var response interface{}
+	var response map[string]interface{}
 	switch action {
 	case "read":
 		isText := utf8.Valid(result.Data)
@@ -217,18 +217,20 @@ func (s *MCPServer) handleFileOp(ctx context.Context, conn *mcpConnection, actio
 			}
 		}
 	case "stat":
-		// Warden returns JSON metadata — parse and pass through as structured data.
-		var statData interface{}
-		if err := json.Unmarshal(result.Data, &statData); err != nil {
-			// Fallback: return as string if not valid JSON.
+		// Warden returns a JSON object of metadata — parse and pass through
+		// as structured data. A payload that is not a JSON object falls back
+		// to {"ok":true,"data":<text>}.
+		var statData map[string]interface{}
+		if err := json.Unmarshal(result.Data, &statData); err != nil || statData == nil {
 			response = map[string]interface{}{"ok": true, "data": string(result.Data)}
 		} else {
 			response = statData
 		}
 	case "list_dir":
-		// Warden returns a JSON array — wrap in {"entries": [...]}.
+		// Warden returns a JSON array — wrap in {"entries": [...]}. A payload
+		// that is not a JSON array (including JSON null) falls back to text.
 		var entries []interface{}
-		if err := json.Unmarshal(result.Data, &entries); err != nil {
+		if err := json.Unmarshal(result.Data, &entries); err != nil || entries == nil {
 			response = map[string]interface{}{"ok": true, "entries": string(result.Data)}
 		} else {
 			response = map[string]interface{}{"entries": entries}
@@ -239,6 +241,9 @@ func (s *MCPServer) handleFileOp(ctx context.Context, conn *mcpConnection, actio
 		// mkdir, remove, rename
 		response = map[string]interface{}{"ok": true}
 	}
+	response["exec_duration_ns"] = result.ExecDurationNs
+	response["sandlot_duration_ns"] = result.SandlotDurationNs
+	response["gateway_duration_ns"] = result.GatewayDurationNs
 
 	resultJSON, _ := json.Marshal(response)
 	return &mcpToolCallResult{

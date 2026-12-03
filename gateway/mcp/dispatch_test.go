@@ -626,6 +626,82 @@ func TestHandleFileOp_ListDirResponseShaping(t *testing.T) {
 			t.Errorf("entries = %v, want 'raw text'", got["entries"])
 		}
 	})
+
+	t.Run("json_null_fallback_keeps_timing", func(t *testing.T) {
+		// JSON null unmarshals into a nil slice without an error; it is not a
+		// JSON array, so the documented text fallback (and the timing) apply.
+		env.fake.fileResult = pool.FileOpResult{Data: []byte("null"), Success: true, ExecDurationNs: 300_000}
+		res, err := env.server.dispatchToolCall(ctx, conn, "file_list_dir", map[string]interface{}{
+			"sandfs_id": env.sandfsID, "path": ".",
+		})
+		if err != nil {
+			t.Fatalf("file_list_dir: %v", err)
+		}
+		var got map[string]interface{}
+		json.Unmarshal([]byte(res.Content[0].Text), &got)
+		if got["ok"] != true || got["entries"] != "null" {
+			t.Errorf("got %v, want the {ok,entries:<text>} fallback", got)
+		}
+		if got["exec_duration_ns"] != float64(300_000) {
+			t.Errorf("exec_duration_ns = %v, want 300000", got["exec_duration_ns"])
+		}
+	})
+}
+
+// TestHandleFileOp_TimingKeysOnEveryShape pins the execute tool's timing keys
+// on all seven file tools' results.
+func TestHandleFileOp_TimingKeysOnEveryShape(t *testing.T) {
+	timed := pool.FileOpResult{Success: true, ExecDurationNs: 300_000, SandlotDurationNs: 900_000}
+	tools := []struct {
+		tool string
+		args map[string]interface{}
+		data []byte
+		want map[string]interface{} // one action-specific member that must survive
+	}{
+		{"file_read", map[string]interface{}{"path": "f"}, []byte("abc"), map[string]interface{}{"data": "abc"}},
+		{"file_write", map[string]interface{}{"path": "f", "data": "abc"}, nil, map[string]interface{}{"size": float64(3)}},
+		{"file_stat", map[string]interface{}{"path": "f"}, []byte(`{"size":42,"mode":420}`), map[string]interface{}{"size": float64(42)}},
+		{"file_list_dir", map[string]interface{}{"path": "."}, []byte(`[{"name":"a"}]`), nil},
+		{"file_mkdir", map[string]interface{}{"path": "d"}, nil, map[string]interface{}{"ok": true}},
+		{"file_remove", map[string]interface{}{"path": "f"}, nil, map[string]interface{}{"ok": true}},
+		{"file_rename", map[string]interface{}{"path": "f", "new_path": "g"}, nil, map[string]interface{}{"ok": true}},
+	}
+	for _, tt := range tools {
+		t.Run(tt.tool, func(t *testing.T) {
+			env := newTestEnv(t)
+			env.fake.fileResult = timed
+			env.fake.fileResult.Data = tt.data
+			args := tt.args
+			args["sandfs_id"] = env.sandfsID
+			res, err := env.server.dispatchToolCall(context.Background(), env.resolvedConn(), tt.tool, args)
+			if err != nil {
+				t.Fatalf("%s: %v", tt.tool, err)
+			}
+			var got map[string]interface{}
+			if err := json.Unmarshal([]byte(res.Content[0].Text), &got); err != nil {
+				t.Fatalf("%s: not a JSON object: %v (%s)", tt.tool, err, res.Content[0].Text)
+			}
+			// The warden/sandlot layers come from the RPC result; the gateway
+			// layer is stamped by the direct pipeline's own clock, so it is
+			// present and positive rather than the fake's value.
+			for key, want := range map[string]float64{
+				"exec_duration_ns":    300_000,
+				"sandlot_duration_ns": 900_000,
+			} {
+				if got[key] != want {
+					t.Errorf("%s: %s = %v, want %v", tt.tool, key, got[key], want)
+				}
+			}
+			if gw, ok := got["gateway_duration_ns"]; !ok || gw == float64(0) {
+				t.Errorf("%s: gateway_duration_ns = %v (present %v), want a positive value", tt.tool, gw, ok)
+			}
+			for key, want := range tt.want {
+				if got[key] != want {
+					t.Errorf("%s: %s = %v, want %v (the action's own shape must survive)", tt.tool, key, got[key], want)
+				}
+			}
+		})
+	}
 }
 
 // TestHandleFileOp_WriteResponseShaping verifies write returns {ok,size}.

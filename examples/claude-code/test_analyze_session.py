@@ -88,6 +88,41 @@ class TranscriptAnalysisTest(unittest.TestCase):
         self.assertRegex(text, r"tools \(exclusive wait\)\s+0.00 s")
         self.assertRegex(text, r"Sandswap calls \(1\): 1.00 s")
 
+    def test_file_tools_book_warden_io_as_command_without_floor(self):
+        # execute keeps the floor rule (floor charged to Sandswap, the rest is
+        # the command); a file tool spawns no process and runs no shell, so it
+        # has no exec floor: the warden's I/O time is the command itself, and
+        # only the gateway + dispatch layers are Sandswap's own overhead.
+        execute = ('{"stdout":"hi","exit_code":0,"status":"done","exec_duration_ns":5000000,'
+                   '"sandlot_duration_ns":6000000,"gateway_duration_ns":8000000}')
+        read = ('{"data":"x","exec_duration_ns":500000,"gateway_duration_ns":1500000,'
+                '"is_text":true,"ok":true,"sandlot_duration_ns":1000000,"size":1}')
+        rows = [row("user", 0, "Complete TASK.md"),
+                row("assistant", 1, [{"type": "tool_use", "id": "a", "name": "mcp__sandswap__execute"},
+                                     {"type": "tool_use", "id": "b", "name": "mcp__sandswap__file_read"},
+                                     {"type": "tool_use", "id": "c", "name": "mcp__sandswap__list_sandfs"}], "one"),
+                row("user", 2, [{"type": "tool_result", "tool_use_id": "a", "content": execute}]),
+                row("user", 3, [{"type": "tool_result", "tool_use_id": "b", "content": read}]),
+                # a tool with no server layers: shown, but never booked as Sandswap's
+                row("user", 5, [{"type": "tool_result", "tool_use_id": "c", "content": "{}"}]),
+                row("assistant", 6, [{"type": "text", "text": "done"}], "two")]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "session.jsonl"
+            path.write_text("\n".join(json.dumps(r) for r in rows))
+            output = io.StringIO()
+            with patch("sys.argv", ["analyze_session.py", str(path)]), \
+                    patch.object(analyzer, "measure_exec_floor", return_value=2.0), \
+                    contextlib.redirect_stdout(output):
+                analyzer.main()
+        text = output.getvalue()
+        #          client     residual   gateway  dispatch   floor  command
+        self.assertRegex(text, r"execute\s+1000\.0ms\s+992\.0ms\s+2\.0ms\s+1\.0ms\s+2\.0ms\s+3\.0ms")
+        self.assertRegex(text, r"file_read\s+2000\.0ms\s+1998\.5ms\s+0\.5ms\s+0\.5ms\s+0\.0ms\s+0\.5ms")
+        self.assertRegex(text, r"list_sandfs\s+4000\.0ms\s+\(no timing\)")
+        self.assertRegex(text, r"\(5\.0 ms per execute, 1\.0 ms per file op\)")
+        self.assertIn("no exec floor; their warden I/O time is booked as the command", text)
+        self.assertIn("1 call reports no server timing", text)
+
     def test_union_handles_nested_disjoint_and_empty_intervals(self):
         at = lambda second: analyzer.ts(row("user", second, ""))
         self.assertEqual(analyzer.interval_union_seconds([]), 0)

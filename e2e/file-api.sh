@@ -220,6 +220,13 @@ log_step "Test 1: Write small text file"
 WRITE_RESP=$(file_write "test.txt" "hello from file api")
 assert_contains "1.1 write returns ok" "$WRITE_RESP" '"ok":true'
 assert_contains "1.2 write size matches" "$WRITE_RESP" '"size":19'
+# This is the FIRST op on a fresh sandfs, so it is a cold file op: the
+# warden share is its mount-only time + the write, and the sandlot total
+# includes the cold mount. Capture both layers; Test 20 re-runs the same
+# write on the now-warm volume and requires the cold sample to be larger.
+COLD_WRITE_EXEC_NS=$(echo "$WRITE_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('exec_duration_ns',0))" 2>/dev/null || echo 0)
+COLD_WRITE_SANDLOT_NS=$(echo "$WRITE_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('sandlot_duration_ns',0))" 2>/dev/null || echo 0)
+assert_contains "1.3 cold write carries the timing layers" "$WRITE_RESP" '"exec_duration_ns":'
 
 # --- Test 2: Read text file back ---
 log_step "Test 2: Read text file back"
@@ -371,6 +378,53 @@ log_step "Test 19: Path traversal blocked"
 TRAVERSAL_RESP=$(file_stat "../../etc/passwd")
 # Should contain error, not root: (passwd content)
 assert_not_contains "19.1 path traversal blocked" "$TRAVERSAL_RESP" "root:"
+
+# --- Test 20: Three-layer timing on file responses ---
+log_step "Test 20: Three-layer timing on file responses"
+# The same three fields as /agent/execute with the same semantics: exec is
+# the warden's share (the sub-op, plus mount-only when cold), sandlot the
+# handler total, gateway the pipeline's end-to-end. The volume has been
+# mounted since Test 1, so this read is warm and must carry all three,
+# ordered gateway >= sandlot >= exec — on the struct (read), object (stat)
+# and wrapper (list_dir) shapes alike. A zero exec here means a warden or
+# sandlot that predates the file-op timing (the e2e build gate should have
+# rebuilt both).
+file_write "timing.txt" "t" > /dev/null
+TIMING_RESP=$(file_op_retry '{"action":"read","path":"timing.txt"}')
+TIMING_VERDICT=$(echo "$TIMING_RESP" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+for k in ('exec_duration_ns', 'sandlot_duration_ns', 'gateway_duration_ns'):
+    assert d.get(k, 0) > 0, k + ' missing or zero in ' + json.dumps(d)
+assert d['gateway_duration_ns'] >= d['sandlot_duration_ns'] >= d['exec_duration_ns'], json.dumps(d)
+print('ok')
+" 2>&1)
+assert_eq "20.1 warm read carries gateway >= sandlot >= exec, all > 0" "$TIMING_VERDICT" "ok"
+log_info "file read timing: $TIMING_RESP"
+STAT_TIMING=$(file_op_retry '{"action":"stat","path":"timing.txt"}')
+assert_contains "20.2 stat keeps the warden object and gains the timing" "$STAT_TIMING" '"exec_duration_ns":'
+assert_contains "20.3 stat still carries the warden's size" "$STAT_TIMING" '"size":1'
+LIST_TIMING=$(file_op '{"action":"list_dir","path":"."}')
+assert_contains "20.4 list_dir wrapper carries the timing" "$LIST_TIMING" '"gateway_duration_ns":'
+# Cold attribution: Test 1's write was the fresh sandfs's first op, so its
+# exec layer includes the warden's mount-only time and its sandlot layer
+# includes the cold mount. Repeat the same write on the now-warm volume:
+# both layers must shrink below the cold sample (the mount is no longer
+# part of the op).
+WARM_WRITE_RESP=$(file_write "test.txt" "hello from file api")
+WARM_WRITE_EXEC_NS=$(echo "$WARM_WRITE_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('exec_duration_ns',0))" 2>/dev/null || echo 0)
+WARM_WRITE_SANDLOT_NS=$(echo "$WARM_WRITE_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('sandlot_duration_ns',0))" 2>/dev/null || echo 0)
+COLD_VERDICT=$(python3 -c '
+import sys
+ce, cs, we, ws = map(int, sys.argv[1:5])
+assert ce > 0 and cs > 0, f"cold file op missing timing: exec={ce} sandlot={cs}"
+assert ce > we, f"cold exec {ce}ns must include the mount-only time (warm exec {we}ns)"
+assert cs > ws, f"cold sandlot {cs}ns must include the cold mount (warm sandlot {ws}ns)"
+print("ok")
+' "$COLD_WRITE_EXEC_NS" "$COLD_WRITE_SANDLOT_NS" "$WARM_WRITE_EXEC_NS" "$WARM_WRITE_SANDLOT_NS" 2>&1)
+assert_eq "20.5 cold op attributes mount time to exec and sandlot (cold > warm)" "$COLD_VERDICT" "ok"
+log_info "cold/warm write timing: cold exec=${COLD_WRITE_EXEC_NS}ns sandlot=${COLD_WRITE_SANDLOT_NS}ns; warm exec=${WARM_WRITE_EXEC_NS}ns sandlot=${WARM_WRITE_SANDLOT_NS}ns"
+file_remove "timing.txt" > /dev/null 2>&1 || true
 
 # ══════════════════════════════════════════════════════════════════
 log_section "Phase 5: Cleanup Test Artifacts"

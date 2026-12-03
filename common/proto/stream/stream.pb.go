@@ -1474,21 +1474,16 @@ type CommandResponse struct {
 	Status string `protobuf:"bytes,9,opt,name=status,proto3" json:"status,omitempty"`
 	// stderr carries the command's standard error output (sync exec only).
 	Stderr string `protobuf:"bytes,12,opt,name=stderr,proto3" json:"stderr,omitempty"`
-	// exec_duration_ns is the warden-monotonic wall time in nanoseconds of the
-	// operation this response closes — i.e. the WARDEN's share of the latency.
-	// For the warm sync exec (OP_EXEC) this is spawn-to-wait; for the cold
-	// combined op (OP_MOUNT_AND_EXEC) it is the warden-side total (mount +
-	// exec), so the in-guest mount is attributed to warden and
-	// sandlot_duration_ns − exec_duration_ns reduces to sandlot processing +
-	// set-fs + vsock RTT; for UnmountRootfs it is the unmount_workspace wall
-	// time (cgroup.kill + teardown + umount + drop_caches).
-	// Zero for all other ops and for error responses.
+	// exec_duration_ns is the warden-monotonic elapsed time of the operation
+	// this response closes (the warden's share of the latency); 0 for ops
+	// without a measured operation and for error responses. Per-op semantics:
+	// docs/reference/protocols.md.
 	ExecDurationNs uint64 `protobuf:"varint,13,opt,name=exec_duration_ns,json=execDurationNs,proto3" json:"exec_duration_ns,omitempty"`
 	// sandlot_duration_ns is the sandlot-side processing time from receiving the
 	// gateway command to building the response, measured with time.Since() in
 	// nanoseconds. Includes set-fs, vsock RTT, and warden execution time.
-	// Populated for MountRootfsAndExecute, FileOp (mount-bearing), and
-	// UnmountRootfs (total unmount handler time).
+	// Populated for MountRootfsAndExecute, FileOp, and UnmountRootfs (total
+	// unmount handler time).
 	SandlotDurationNs uint64 `protobuf:"varint,14,opt,name=sandlot_duration_ns,json=sandlotDurationNs,proto3" json:"sandlot_duration_ns,omitempty"`
 	// spec is the actual VM spec that served the command (e.g. "medium"). Set on
 	// mount-bearing ops (MountRootfsAndExecute, FileOp) so the gateway can track

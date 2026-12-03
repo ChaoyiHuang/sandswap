@@ -65,7 +65,7 @@ type ExecResult struct {
 	ExecID         string
 	Status         string // "done" | "running" | "timed_out" | "killed" | "not_found" | "expired"
 	ExecDurationNs uint64 // warden monotonic: full exec() call (warm sync); warden-side
-	//                  total mount+exec (cold MountRootfsAndExecute); unmount wall time
+	//                  total mount+exec (cold MountRootfsAndExecute); unmount elapsed time
 	SandlotDurationNs uint64 // sandlot monotonic: dispatch-to-response (ns)
 	// Spec is the actual VM spec that served the mount: the gateway
 	// corrects its provisional bound reservation (under min_spec) to this spec.
@@ -107,6 +107,10 @@ type FileOpResult struct {
 	// Spec is the actual VM spec that served the op (set when the op triggered a
 	// cold mount). Used to correct a spec-bound mismatch on the file-op cold-mount path.
 	Spec string
+	// Timing, as ExecResult; the gateway layer is stamped by DoFileOpDirect.
+	ExecDurationNs    uint64
+	SandlotDurationNs uint64
+	GatewayDurationNs uint64
 }
 
 // UnmountResult carries the three-layer unmount latency from an UnmountRootfs
@@ -115,7 +119,7 @@ type FileOpResult struct {
 // (warden = cgroup.kill+teardown+umount+drop_caches; sandlot = handler total;
 // gateway = stream-client E2E). Zero on transport/protocol error.
 type UnmountResult struct {
-	WardenDurationNs  uint64 // warden-monotonic unmount wall time (exec_duration_ns)
+	WardenDurationNs  uint64 // warden-monotonic unmount elapsed time (exec_duration_ns)
 	SandlotDurationNs uint64 // sandlot handler total (sandlot_duration_ns)
 	GatewayDurationNs uint64 // stream-client E2E (time.Since(send))
 }

@@ -242,8 +242,8 @@ re-signs it).
 | `stderr` | Standard error (sync exec). |
 | `exit_code` | Real process exit code for a completed sync exec (0–255; 128+signum for signal death); 0 for timed-out/background/FileOp results. |
 | `exec_id`, `status` | Background-exec handle and the sentinel set `done` / `running` / `killed` / `timed_out` / `expired` / `not_found`. |
-| `exec_duration_ns` | Warden-side wall time of the operation this response closes: spawn-to-wait for a warm sync exec; mount + exec for the cold combined op; unmount wall time for `UnmountRootfs`. Zero for other ops and errors. |
-| `sandlot_duration_ns` | Sandlot handler total (includes set-fs, vsock RTT, warden execution). |
+| `exec_duration_ns` | Warden-side elapsed time (monotonic clock) of the operation this response closes: spawn-to-wait for a warm sync exec; mount + exec for the cold combined op; the unmount for `UnmountRootfs`; for `FileOp`, the sub-op (0 when the sub-op itself fails) plus the mount-only time on a cold op. Zero for other ops and for sandlot-side failure responses. |
+| `sandlot_duration_ns` | Sandlot handler total (includes set-fs, vsock RTT, warden execution). Populated for `MountRootfsAndExecute`, `FileOp` and `UnmountRootfs`. |
 | `spec` | The actual VM spec that served a mount-bearing op (the gateway corrects its provisional reservation). |
 
 `VMEvent`: `vm_id`, `type`, `message`. Types: `VM_EVENT_CRASHED`,
@@ -401,10 +401,9 @@ segment carries the basename of the volume the op left at `/mnt/rootfs`
 — non-empty only on successful mount-family ops (`OP_MOUNT_AND_EXEC`
 including mount-only, `OP_MOUNT_AND_ASYNC_EXEC`), so the sandlot can
 cross-check it against the path it requested even when the exec itself
-failed. `exec_duration_ns` is the warden-monotonic wall time of the
-operation the frame closes (spawn-to-wait for a warm sync exec, mount +
-exec for the cold combined op, unmount wall time for `OP_UNMOUNT`; zero
-elsewhere). Responses are written with `writev`; the sandlot client caps
+failed. `exec_duration_ns` is the warden-monotonic elapsed time of the
+operation the frame closes (per op as in the `CommandResponse` table above;
+zero elsewhere and on every error response). Responses are written with `writev`; the sandlot client caps
 each of the three segments at 32 MiB before allocating.
 
 Response codes (`code` is the single field the client branches on):

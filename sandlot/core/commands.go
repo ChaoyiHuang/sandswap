@@ -785,7 +785,10 @@ func (h *Handler) markVolumeMounted(state *VMState, sandfsID, volumePath, identi
 // spawn+wait+group-kill cycle whose output nobody reads). The warden's
 // MOUNT_GATE makes a raced duplicate skip the redundant mount. Warm path:
 // no-op.
-func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sandfsID, volumePath, templateRef, volumeMode, volumeEpoch string) error {
+//
+// The uint64 is the mount's warden elapsed time (0 warm/refused), added to
+// the response's exec_duration_ns.
+func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sandfsID, volumePath, templateRef, volumeMode, volumeEpoch string) (uint64, error) {
 	state.mountMu.Lock()
 	defer state.mountMu.Unlock()
 
@@ -805,16 +808,16 @@ func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sa
 	// Containment first (see ensureSwitchReady): same mount source and
 	// allowed_dirs sink on this path.
 	if err := h.checkVolumePathContained(volumePath); err != nil {
-		return err
+		return 0, err
 	}
 	// Same record-driven mode contract as the exec cold path.
 	if err := validateVolumeMode(volumeMode, templateRef); err != nil {
-		return err
+		return 0, err
 	}
 
 	if _, ok := state.Volumes[volumePath]; ok {
 		established = true // warm path: identity already published with the mount
-		return nil
+		return 0, nil
 	}
 
 	// Join an in-flight generation for the same sandfs/volume (the exec cold
@@ -831,20 +834,20 @@ func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sa
 			p.agentID == agentID && p.templateRef == templateRef && p.volumeMode == volumeMode && p.volumeEpoch == volumeEpoch {
 			alias, gen = p.alias, p.gen
 		} else {
-			return fmt.Errorf("another mount generation is in flight for this VM")
+			return 0, fmt.Errorf("another mount generation is in flight for this VM")
 		}
 	} else {
 		// Same contract as ensureSwitchReady: cold mounts carry an agent identity.
 		if agentID == "" {
-			return fmt.Errorf("agent_id is required for mount")
+			return 0, fmt.Errorf("agent_id is required for mount")
 		}
 		// same on-disk identity binding as the exec cold path.
 		if err := h.verifyVolumeIdentity(ctx, sandfsID, volumePath, volumeEpoch); err != nil {
-			return err
+			return 0, err
 		}
 		if _, err := h.vm.MountOverlay(ctx, volumePath, templateRef); err != nil {
 			h.unbindSandfs(sandfsID)
-			return fmt.Errorf("overlay mount: %v", err)
+			return 0, fmt.Errorf("overlay mount: %v", err)
 		}
 		// Swap out any old volume (same identity-bound bookkeeping as
 		// ensureSwitchReady).
@@ -853,16 +856,16 @@ func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sa
 			identity := state.mountIdentity
 			if identity == "" {
 				h.scheduleDirtyVMDestroy(state, "file_op old-volume unmount without a recorded mount identity")
-				return fmt.Errorf("old-volume mount identity not recorded")
+				return 0, fmt.Errorf("old-volume mount identity not recorded")
 			}
 			outcome, _, _, err := h.unmountWithRetry(ctx, state, identity)
 			if err != nil {
 				h.scheduleDirtyVMDestroy(state, "old-volume unmount failed")
-				return fmt.Errorf("warden unmount old: %v", err)
+				return 0, fmt.Errorf("warden unmount old: %v", err)
 			}
 			if outcome == warden.UnmountMismatch {
 				h.scheduleDirtyVMDestroy(state, "file_op old-volume unmount identity mismatch")
-				return fmt.Errorf("old-volume unmount identity mismatch")
+				return 0, fmt.Errorf("old-volume unmount identity mismatch")
 			}
 			h.revokeBinding(state)
 			delete(state.Volumes, oldPath)
@@ -875,7 +878,7 @@ func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sa
 		var aerr error
 		alias, aerr = newMountAlias()
 		if aerr != nil {
-			return aerr
+			return 0, aerr
 		}
 		gen = state.mountGen.Load()
 		state.pendingMount = &pendingMount{sandfsID: sandfsID, volumePath: volumePath, alias: alias, gen: gen, agentID: agentID, templateRef: templateRef, volumeMode: volumeMode, volumeEpoch: volumeEpoch}
@@ -885,7 +888,7 @@ func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sa
 			// exported set is uncertain, so the VM must not be reused.
 			state.pendingMount = nil
 			h.scheduleDirtyVMDestroy(state, "file_op set-fs allowed_dirs failed: filter state uncertain")
-			return fmt.Errorf("set-fs allowed_dirs: %v", err)
+			return 0, fmt.Errorf("set-fs allowed_dirs: %v", err)
 		}
 		h.debugOp("file_op: set-fs allowed_dirs=[%s] alias=%s took %v", volumePath, alias, time.Since(setFsStart))
 	}
@@ -896,9 +899,9 @@ func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sa
 
 	agt, done, err := h.acquireWarden(ctx, state)
 	if err != nil {
-		return fmt.Errorf("warden get for mount: %v", err)
+		return 0, fmt.Errorf("warden get for mount: %v", err)
 	}
-	mounted, merr := agt.MountOnly(alias, "/mnt/rootfs", volumeMode)
+	mounted, mountWardenNs, merr := agt.MountOnly(alias, "/mnt/rootfs", volumeMode)
 	transport := isWardenTransportErr(merr)
 	done(transport)
 	if merr != nil {
@@ -908,7 +911,7 @@ func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sa
 			// a generation/filter anomaly while we still hold the lock. The
 			// mount state is unproven — fail closed.
 			h.scheduleDirtyVMDestroy(state, "mount-only alias not exported after this generation's set-fs")
-			return fmt.Errorf("warden mount: %v", merr)
+			return 0, fmt.Errorf("warden mount: %v", merr)
 		}
 		// the mount RPC failed after the mount was dispatched. The
 		// guest mount state is unproven (a lost reply, or a partial mount
@@ -916,10 +919,10 @@ func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sa
 		// binding was dropped — the cleanup chain cannot reach this VM.
 		// Destroy + replace rather than leave an untracked guest mount.
 		h.scheduleDirtyVMDestroy(state, "mount-only failed: guest mount state unproven")
-		return fmt.Errorf("warden mount: %v", merr)
+		return 0, fmt.Errorf("warden mount: %v", merr)
 	}
 	if verr := h.mountedVolumeMatches(state, volumePath, alias, mounted, gen); verr != nil {
-		return verr
+		return 0, verr
 	}
 	state.Volumes[volumePath] = struct{}{}
 	state.mountIdentity = alias
@@ -928,7 +931,7 @@ func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sa
 	state.mountPathBySandfs[sandfsID] = volumePath
 	state.pendingMount = nil
 	established = true
-	return nil
+	return mountWardenNs, nil
 }
 
 // clearPendingMount drops the in-flight generation record for this request.
@@ -1430,6 +1433,7 @@ func fileOpRetryIdempotent(subOp byte, offset int64) bool {
 // the file op — combining mount + file op in one gRPC round-trip. If the rootfs
 // is already mounted with the same volume_path, the mount is skipped (warm path).
 func (h *Handler) handleFileOp(ctx context.Context, cmd *pb.VMCommand, req *pb.FileOp) *pb.CommandResponse {
+	start := time.Now()
 	// Defense-in-depth wire gate (mirrors the gateway handler): an
 	// oversized Data/Length would breach the gRPC message limit on the
 	// RESPONSE leg (payload + envelope) after already being received — the
@@ -1483,11 +1487,15 @@ func (h *Handler) handleFileOp(ctx context.Context, cmd *pb.VMCommand, req *pb.F
 	// warden placeholder mount, serialized per VM inside ensureMounted). File
 	// ops SHARE the exec slot pool — they are short ops that would otherwise
 	// head-of-line block behind a long sync exec (and agents do issue parallel
-	// multi-file reads, which the pool serves concurrently).
+	// multi-file reads, which the pool serves concurrently). mountWardenNs
+	// is 0 on the warm path.
+	var mountWardenNs uint64
 	if req.VolumePath != "" {
-		if err := h.ensureMounted(ctx, state, cmd.GetAgentId(), req.SandfsId, req.VolumePath, req.TemplateRef, req.VolumeMode, req.GetVolumeEpoch()); err != nil {
+		ns, err := h.ensureMounted(ctx, state, cmd.GetAgentId(), req.SandfsId, req.VolumePath, req.TemplateRef, req.VolumeMode, req.GetVolumeEpoch())
+		if err != nil {
 			return &pb.CommandResponse{CommandId: cmd.CommandId, Success: false, Error: err.Error()}
 		}
+		mountWardenNs = ns
 	}
 
 	// Verify the rootfs is mounted (either already was, or we just mounted it),
@@ -1608,12 +1616,14 @@ func (h *Handler) handleFileOp(ctx context.Context, cmd *pb.VMCommand, req *pb.F
 	// this). Counted per command, warm and cold alike, exactly like execs.
 	state.useCount.Add(1)
 	return &pb.CommandResponse{
-		CommandId: cmd.CommandId,
-		Success:   true,
-		VmId:      state.VM.ID,
-		Spec:      state.SpecID,
-		StdoutRaw: resp.Data,
-		Error:     resp.Error,
+		CommandId:         cmd.CommandId,
+		Success:           true,
+		VmId:              state.VM.ID,
+		Spec:              state.SpecID,
+		StdoutRaw:         resp.Data,
+		Error:             resp.Error,
+		ExecDurationNs:    mountWardenNs + resp.ExecDurationNs,
+		SandlotDurationNs: uint64(time.Since(start).Nanoseconds()),
 	}
 }
 

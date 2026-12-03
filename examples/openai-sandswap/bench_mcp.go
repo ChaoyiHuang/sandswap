@@ -227,8 +227,10 @@ func mcpExecTimed(ctx context.Context, sess *agentSession, args map[string]any) 
 
 // parseExecMetrics extracts the gateway's three measurements from the execute
 // tool result JSON (the MCP dispatch layer returns them alongside stdout).
-// Requires gateway_duration_ns to be present so a non-execute result (e.g. a
-// file-op response) is rejected instead of silently yielding all-zero samples.
+// gateway_duration_ns must be present so a result with no timing at all is
+// rejected instead of silently yielding all-zero samples. NOTE: file_* results
+// now carry the same three fields, so this parser no longer distinguishes
+// them; callers must pass only execute results.
 func parseExecMetrics(text string) (execSample, bool) {
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(text), &raw); err != nil {
