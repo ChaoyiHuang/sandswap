@@ -388,6 +388,8 @@ total                             276.0 ms              ~38.2 ms       8.2 ms   
 
   `execute`'s ② includes the exec floor (2.6 ms `sh -c :` median of 30, mount + fork/execve +
   shell start); file tools spawn no process — their warden I/O is ③, exec floor 0
+  The Claude Code ↔ Sandswap hop pays a fresh MCP connection per call (TCP + TLS handshake +
+  initialize); on a kept-alive connection it is ~0.5 ms (see docs/benchmark).
 ```
 
 ### Nested virtualization
@@ -483,6 +485,8 @@ total                             659.0 ms              ~40.1 ms      26.5 ms   
 
   `execute`'s ② includes the exec floor (8.7 ms `sh -c :` median of 30, mount + fork/execve +
   shell start); file tools spawn no process — their warden I/O is ③, exec floor 0
+  The Claude Code ↔ Sandswap hop pays a fresh MCP connection per call (TCP + TLS handshake +
+  initialize); on a kept-alive connection it is ~0.5 ms (see docs/benchmark).
 ```
 
 The hosts and Claude Code versions differ between the two table sets — the
