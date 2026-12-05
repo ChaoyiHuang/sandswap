@@ -507,6 +507,9 @@ def main():
         note = ("exec floor not measured: the exec layer is shown entirely under ③ "
                 "(see the note at the top)")
     print(textwrap.fill(note, width=96, initial_indent="  ", subsequent_indent="  "))
+    note = ("The Claude Code ↔ Sandswap hop pays a fresh MCP connection per call (TCP + TLS handshake "
+            "+ initialize); on a kept-alive connection it is ~0.5 ms (see docs/benchmark).")
+    print(textwrap.fill(note, width=96, initial_indent="  ", subsequent_indent="  "))
 
 
 if __name__ == "__main__":
