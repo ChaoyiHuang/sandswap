@@ -23,7 +23,7 @@ this exact setup, in [Step 9](#step-9--see-where-the-time-went).
  Claude Code (your machine)                Sandswap (one node)
  ┌──────────────────────────┐   MCP     ┌─────────────────────────────────┐
  │ .mcp.json → localhost:3000/mcp ─────►│ gateway ──► sandlot ──► tinyVM  │
- │ .claude/settings.json    │  HTTPS    │              SandFS  ◀─ ubuntu  │
+ │ .claude/settings.json    │  HTTPS    │              SandFS  ◄─ ubuntu  │
  │  Bash/Write/Edit: denied │           │             /workspace (persist)│
  └──────────────────────────┘           └─────────────────────────────────┘
 ```
@@ -114,15 +114,6 @@ or it refuses):
 df -h /var/lib | tail -1
 ```
 
-Short on space, clear in this order (none of it touches `output/` or the
-kernel):
-
-```bash
-go clean -cache                     # Go build cache, typically 1–2 GB
-sudo journalctl --vacuum-size=50M   # system journal
-sudo apt-get clean                  # apt package cache
-```
-
 **Uninstall:**
 
 ```bash
@@ -139,12 +130,7 @@ unit, detaches vsockguard, and deletes `/etc/sandswap`, `/var/lib/sandswap`
 sudo bash deploy/baremetal/deploy-single-node.sh --skip-build
 ```
 
-Success is the last line `Sandswap single-node deployment complete!`. The
-deployer prepares the host (service identities, udev, sysctls), **attaches
-vsockguard itself**, mints the certificates, stages the two templates
-(`rootfs:v1` busybox, `ubuntu:24.04` with the coding toolchain), installs and
-starts `sandswap-gateway` + `sandswap-sandlot`, waits for the pool, and
-writes `/etc/sandswap/sandctl.env` and `mcp-instructions.md`. Drop
+Success is the last line `Sandswap single-node deployment complete!`. Drop
 `--skip-build` to build first. `--no-tls` makes the HTTP listeners plaintext
 (see [Variants](#variants)).
 
@@ -154,11 +140,6 @@ If preflight reports `[BLOCK]`:
 |---|---|
 | `only NNNMB free on /var/lib filesystem` | clear disk as above |
 | `orphan sandswap processes survived cleanup` | uninstall again, then retry |
-
-> Do not combine the deploy and a `systemctl … sandswap-sandlot` check in
-> one command line: an older preflight mistook the launching shell (whose
-> argv merely mentions the names) for its own orphan. This tree identifies
-> processes by executable; on an older one, run the two as separate commands.
 
 ## Step 2 — Check the stack and the template
 
@@ -191,11 +172,6 @@ The key is shown once (it is also cached in `run/agents.json` for
 export CLAUDE_CODE_AGENT_ID=agent-0d4f8c21          # from the output above
 export CLAUDE_CODE_SANDBOX_API_KEY=sk-sandswap-agent-…      # from the output above
 ```
-
-> The variables carry a `CLAUDE_CODE_SANDBOX_` prefix on purpose. A generic
-> name like `SANDSWAP_API_KEY` would collide: `sandctl` reads that one from
-> the environment for **every** `--agent` call, so a key exported for this
-> example would silently hijack all your other `sandctl` usage.
 
 ## Step 4 — Create the SandFS
 
@@ -309,57 +285,17 @@ python3 examples/claude-code/analyze_session.py             # newest TASK.md ses
 python3 examples/claude-code/analyze_session.py <session.jsonl>
 ```
 
-The analyzer rebuilds the turn from the transcript as thinking→tool rounds
-and answers one question: **of the turn's wall clock, how much waited on the
-LLM and how much on the tools — and within the tool wait, how much is
-Sandswap?** It includes the initial prompt wait, groups streamed blocks by
-provider message ID, and counts parallel tool waits once; the additive
-breakdown books tool wait only **after** the model's last block, so the
-parts sum to the turn.
-
-Within the tool wait, `execute` and the `file_*` tools report the gateway's
-own stage timings (gateway / sandlot / warden), and the analyzer additionally
-measures the median of 30 `sh -c :` calls on the same sandbox as the guest
-process-start floor — the part of every **execute** Sandswap charges for. A
-file tool spawns no process and runs no shell, so it has no `exec floor`: its
-warden I/O time is booked as the `command` itself (`exec floor` = 0).
-Without usable sandbox exports or a reachable gateway it prints `NOT MEASURED` with the reason
-instead of assuming a baseline; set `NODE_EXTRA_CA_CERTS` to the deployment
-CA and `CLAUDE_CODE_SANDBOX_MCP_URL` to the actual endpoint.
-
-Two boundaries when reading the numbers: client time minus gateway time is a
-residual (client scheduling, serialization, transport — not a measured
-network RTT), and Sandswap tools that report no server timings (`list_sandfs`,
-`exec_status`, `exec_kill`) are not booked as Sandswap's either. Model API
-time includes the external provider path even when Claude Code and Sandswap
-share a host.
+The analyzer rebuilds the turn from the transcript and splits it into LLM
+wait and tool wait; Table 3 splits the tool wait per call.
 
 ### Bare metal
 
-On 2026-12-03, steps 7–8 ran three times on a Sandswap host — bare metal
-(two Xeon Platinum 8255C, Linux `6.6.117-45.19.1.tl4.x86_64`), Claude Code
-2.1.335, GLM-5.4, single-node `medium:3` pool deployed from the
-`v0.1.2-rc1` release package (`--skip-build`), flat Ubuntu 24.04 SandFS,
-MCP over `https://localhost:3000/mcp` with CA/hostname verification, model
-endpoint external. The runs were headless — `claude -p` with the step 7
-prompt, launched from the release package's `examples/claude-code` after
-its workspace trust was accepted — so the same `.mcp.json` and
-`.claude/settings.json` were in effect as for the interactive launch.
-Local `Read` of `TASK.md` used the normal project settings; all sandbox
-work used MCP. In all three runs the task completed: suite green, `fix
-calc` committed (in two runs `git add -A` also swept the seed's untracked
-`__pycache__/*.pyc` into the commit — the workspace has no `.gitignore`;
-the third unstaged them first). Tables 1–3 show the first run — and that
-is the headline: a **54.61 s turn, 54.31 s (99.5%) of it waiting on the
-LLM, 0.30 s (0.5%) on tools**, of which only ~3 ms per execute is Sandswap
-itself, the rest the guest commands the model chose to run. The other two
-runs landed the same way (LLM 99.7–99.9%, Sandswap overhead 3.3 ms per
-execute and 0.5–0.6 ms per file op; 68.42 s and 181.93 s turns, the long
-one a single call that waited 99.9 s for its first token). The exec floor,
-**2.6 ms**, is the first run's live 30-call median; the file tools report
-their layers too: `file_read` **1.1–1.3 ms**, `file_write` **1.3 ms** of
-warden time — about half an `execute`'s floor, no process or shell
-started — booked as the file tools' command time (`exec floor` = 0).
+Steps 7–8 ran three times on 2026-12-03, headless (`claude -p`): Claude
+Code 2.1.335, GLM-5.4, single-node `medium:3` pool from the `v0.1.2-rc1`
+release package, flat Ubuntu 24.04 SandFS, MCP over
+`https://localhost:3000/mcp` with CA verification. All three runs
+completed the task (suite green, `fix calc` committed); Tables 1–3 show
+the first run.
 
 **Table 1 — the loop, in time order.** The local prompt read, then the sandbox coding loop.
 
@@ -431,48 +367,33 @@ call   before first token  emitting blocks   of which thinking  what it decided
   sum                                                                      54.61 s  100.0%
 ```
 
-**Table 3 — tool execution, by layer.** Client intervals and gateway-reported layers.
+**Table 3 — tool execution, by layer.**
 
 ```text
 Table 3  tool execution, by layer
---------------------------------------------------------------------
-call  tool            client  residual   gateway  dispatch  exec floor   command
---------------------------------------------------------------------
-   1  Read            29.0ms  (local tool, not Sandswap)
-   2  list_sandfs     12.0ms                               (no timing)
-   3  execute         95.0ms     7.4ms     0.3ms     0.3ms       2.6ms    84.3ms
-   4  file_read        9.0ms     6.9ms     0.5ms     0.3ms       0.0ms     1.3ms
-   4  file_read        7.0ms     5.5ms     0.1ms     0.2ms       0.0ms     1.1ms
-   5  file_write      10.0ms     8.0ms     0.3ms     0.4ms       0.0ms     1.3ms
-   6  execute        143.0ms    10.4ms     0.3ms     0.3ms       2.6ms   129.5ms
---------------------------------------------------------------------
-  Sandswap calls (6): 0.28 s   of which Sandswap itself 0.01 s (3.2 ms per execute, 0.6 ms per file op), the commands 0.22 s
-  (file tools spawn no process: no exec floor; their warden I/O time is booked as the command)
-  (1 call reports no server timing; its client time is not booked as Sandswap's)
-  non-Sandswap tools (1): 0.03 s
-  exec floor = median exec of `sh -c :` on this sandbox (2.6 ms): guest mount bookkeeping + fork/execve + shell start,
-  charged to Sandswap; 'command' = exec − floor (a file tool has no process: floor 0, its warden I/O is the command).
-```
+------------------------------------------------------------------------------------------
+Total = Claude Code ↔ Sandswap + ② Sandswap overhead + ③ command execution.
 
-That split is the takeaway, and it matches the Step 5 observation at full
-scale: the loop is LLM-bound, so the way to make an agent faster is fewer,
-bigger tool calls (one survey `execute`, one test-and-commit `execute` — the
-shape `TASK.md` asks for), which removes whole LLM round trips. And with the
-tool share of the turn about 1%, the sandbox occupies host resources for
-only a sliver of each turn — the same host has room for many more agents,
-and between calls the same tinyVM is free for other agents to reuse, which
-is what keeps every agent's sandbox cost down.
+sandbox call                         total         Claude Code ↔   ② Sandswap    ③ command
+                                                        Sandswap     overhead    execution
+------------------------------------------------------------------------------------------
+1. list_sandfs                     12.0 ms   (not split) 12.0 ms            —            —
+2. execute: shell, git, python     95.0 ms                7.4 ms       3.2 ms      84.3 ms
+3. file_read core.py                9.0 ms                6.9 ms       0.8 ms       1.3 ms
+4. file_read test_calc.py           7.0 ms                5.5 ms       0.3 ms       1.1 ms
+5. file_write core.py              10.0 ms                8.0 ms       0.7 ms       1.3 ms
+6. execute: shell, git, python    143.0 ms               10.4 ms       3.2 ms     129.5 ms
+------------------------------------------------------------------------------------------
+total                             276.0 ms              ~38.2 ms       8.2 ms     217.5 ms
+
+  `execute`'s ② includes the exec floor (2.6 ms `sh -c :` median of 30, mount + fork/execve +
+  shell start); file tools spawn no process — their warden I/O is ③, exec floor 0
+```
 
 ### Nested virtualization
 
 The same task on a nested-virtualization host (2026-12-03, Claude Code
-**2.1.318**, model **GLM-5.4**, analyzer with file-op timing): local `Read`
-of `TASK.md`, six MCP calls. The exec floor, **8.7 ms**, is this run's live
-30-call median. The contrast holds under nesting: a 76.47 s turn, **75.79 s
-(99.1%) of it waiting on the LLM**, 0.68 s (0.9%) on tools. The file tools now report their layers too: `file_read` **5.1–6.1 ms**,
-`file_write` **4.9 ms** of warden time — about half an `execute`'s floor, no
-process or shell started — booked as the file tools' command time (`exec
-floor` = 0).
+2.1.318, GLM-5.4).
 
 **Table 1 — the loop, in time order.** Each model response followed by its tools.
 
@@ -541,27 +462,27 @@ call   before first token  emitting blocks   of which thinking  what it decided
   sum                                                                      76.47 s  100.0%
 ```
 
-**Table 3 — tool execution, by layer.** Client intervals and gateway-reported layers.
+**Table 3 — tool execution, by layer.** Same column meanings as above.
 
 ```text
 Table 3  tool execution, by layer
---------------------------------------------------------------------
-call  tool            client  residual   gateway  dispatch  exec floor   command
---------------------------------------------------------------------
-   1  Read            37.0ms  (local tool, not Sandswap)
-   2  list_sandfs     16.0ms                               (no timing)
-   3  execute        240.0ms     9.1ms     0.7ms     1.0ms       8.7ms   220.6ms
-   4  file_read       15.0ms     7.9ms     0.9ms     1.2ms       0.0ms     5.1ms
-   4  file_read       14.0ms     6.2ms     0.5ms     1.2ms       0.0ms     6.1ms
-   5  file_write      15.0ms     8.1ms     0.6ms     1.4ms       0.0ms     4.9ms
-   6  execute        359.0ms     8.8ms     0.6ms     1.0ms       8.7ms   339.9ms
---------------------------------------------------------------------
-  Sandswap calls (6): 0.66 s   of which Sandswap itself 0.03 s (10.3 ms per execute, 1.9 ms per file op), the commands 0.58 s
-  (file tools spawn no process: no exec floor; their warden I/O time is booked as the command)
-  (1 call reports no server timing; its client time is not booked as Sandswap's)
-  non-Sandswap tools (1): 0.04 s
-  exec floor = median exec of `sh -c :` on this sandbox (8.7 ms): guest mount bookkeeping + fork/execve + shell start,
-  charged to Sandswap; 'command' = exec − floor (a file tool has no process: floor 0, its warden I/O is the command).
+------------------------------------------------------------------------------------------
+Total = Claude Code ↔ Sandswap + ② Sandswap overhead + ③ command execution.
+
+sandbox call                         total         Claude Code ↔   ② Sandswap    ③ command
+                                                        Sandswap     overhead    execution
+------------------------------------------------------------------------------------------
+1. list_sandfs                     16.0 ms   (not split) 16.0 ms            —            —
+2. execute: shell, git, python    240.0 ms                9.1 ms      10.4 ms     220.6 ms
+3. file_read core.py               15.0 ms                7.9 ms       2.1 ms       5.1 ms
+4. file_read test_calc.py          14.0 ms                6.2 ms       1.7 ms       6.1 ms
+5. file_write core.py              15.0 ms                8.1 ms       2.0 ms       4.9 ms
+6. execute: shell, python, git    359.0 ms                8.8 ms      10.3 ms     339.9 ms
+------------------------------------------------------------------------------------------
+total                             659.0 ms              ~40.1 ms      26.5 ms     576.6 ms
+
+  `execute`'s ② includes the exec floor (8.7 ms `sh -c :` median of 30, mount + fork/execve +
+  shell start); file tools spawn no process — their warden I/O is ③, exec floor 0
 ```
 
 The hosts and Claude Code versions differ between the two table sets — the
