@@ -38,17 +38,21 @@ for AI Agents:
   isolation — matching or exceeding traditional VMs.
 
 In bare-metal KVM benchmarks, a single tinyVM can be reused ideally up to
-183 times per second. An agent's reasoning takes seconds while commands
-run in milliseconds ([measured on a real Claude Code
-run](examples/claude-code/README.md#step-9--see-where-the-time-went): 54.61 s
-of LLM time against 0.3 s of tool calls in 7-turn agent loop), so one tinyVM
-rotates across 50–100 agents — cutting sandbox cost by 50–100x.
+183 times per second, one tinyVM rotates across 50–100 agents or more —
+cutting sandbox cost by 50–100x.
 
-Agents run commands over two surfaces with identical semantics — HTTPS
-and MCP(with zero code changes). Every path is engineered for ultra-low
-latency, and isolation security is never traded for speed. Sandswap makes
-each tinyVM's traffic identity unforgeable; egress credentials and network
-policy are implemented by a third-party enforcer through the
+An agent's reasoning takes seconds while commands run in milliseconds
+([measured on a real Claude Code
+run](examples/claude-code/README.md#step-9--see-where-the-time-went): 54.61 s
+of LLM time against 0.3 s of tool calls in 7-turn agent loop), reading or
+writing a Python source file took just 1.3ms, average Sandswap overhead per
+tool call is 1.37ms, affordable.
+
+Agents can use Sandswap sandboxes through the HTTPS and MCP interfaces.
+Every path is engineered for ultra-low latency, and isolation security is
+never traded for speed. Sandswap makes each tinyVM's traffic identity
+unforgeable; egress credentials and network policy are implemented by a
+third-party enforcer through the
 [egress enabler contract](docs/how-it-works/egress-enabler.md). The same
 architecture extends to serverless scenarios as well.
 
