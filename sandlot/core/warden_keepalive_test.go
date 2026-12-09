@@ -457,7 +457,7 @@ func TestIdleSlotsSurviveHeartbeatsThenParallelExec(t *testing.T) {
 				return
 			}
 			defer release(false)
-			_, _, exit, _, _, _, merr := agt.MountAndExec("/dev/x", "/mnt/rootfs", "true", 5*time.Second, false, "flat")
+			_, _, exit, _, _, _, _, _, merr := agt.MountAndExec("/dev/x", "/mnt/rootfs", "true", warden.ExecSpec{}, 5*time.Second, false, "flat")
 			results <- result{err: merr, exit: exit}
 		}()
 	}

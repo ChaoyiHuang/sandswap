@@ -266,7 +266,7 @@ func TestHandleExecute_EmptyCode(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for empty code")
 	}
-	if !strings.Contains(err.Error(), "code is required") {
+	if !strings.Contains(err.Error(), "code or argv is required") {
 		t.Errorf("expected 'code is required' error, got: %v", err)
 	}
 	if env.fake.execCalls.Load() != 0 {

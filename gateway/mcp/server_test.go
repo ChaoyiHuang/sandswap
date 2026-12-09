@@ -286,7 +286,7 @@ func TestHandleToolsCall_GenericError(t *testing.T) {
 	if !result.IsError {
 		t.Error("expected IsError=true for generic error")
 	}
-	if !strings.Contains(result.Content[0].Text, "code is required") {
+	if !strings.Contains(result.Content[0].Text, "code or argv is required") {
 		t.Errorf("error text = %q, want 'code is required'", result.Content[0].Text)
 	}
 	// redirectURL must NOT be set for generic errors.

@@ -55,11 +55,18 @@ SandFS instances.
 | Argument | Type | Required | Meaning |
 |----------|------|----------|---------|
 | `sandfs_id` | string | yes | Target SandFS. |
-| `code` | string | yes | Code or command to execute. |
-| `language` | string | yes | `python`, `shell`, `node`, etc. |
+| `code` | string | one of | Code or command to execute. Mutually exclusive with `argv`. |
+| `argv` | array of strings | one of | Direct-exec vector (no shell); mutually exclusive with `code`. |
+| `language` | string | no | `python`, `shell`, `node`, etc. Ignored with `argv`. |
+| `env` | object | no | Environment merged over the fixed sandbox env; reserved keys are refused. |
+| `cwd` | string | no | Absolute working directory (default `/workspace`). |
 | `timeout` | integer | no | Sync-exec timeout in seconds; 0 = default. Values above the live sync cap are clamped and the command is killed at the cap. |
 | `background` | boolean | no | Start a background exec and return an `exec_id` immediately. |
 | `lease_duration` | integer | no | Background-exec hold in seconds (absolute run-time cap; polls do not extend it). 0 = the gateway's configured background-lease cap. |
+
+Field semantics and validation are identical to `POST /agent/execute`; see
+[the agent API](agent-api.md#post-agentexecute). The runtime `execute` tool
+description carries the code-vs-argv guidance the agent needs to choose.
 
 ### File tools
 
@@ -93,7 +100,7 @@ document (or the guide text for `sandswap_guide`):
 
 | Tool | `content[0].text` |
 |------|-------------------|
-| `execute` | `{"stdout","stderr","exit_code","exec_id","status","exec_duration_ns","sandlot_duration_ns","gateway_duration_ns"}`. `status` is `done`/`timed_out` for sync execs and `running` for background ones. |
+| `execute` | `{"stdout","stderr","stdout_truncated","stderr_truncated","exit_code","exec_id","status","exec_duration_ns","sandlot_duration_ns","gateway_duration_ns"}`. `status` is `done`/`timed_out` for sync execs and `running` for background ones; the `*_truncated` booleans mean the corresponding stream is a prefix (warden output cap). |
 | `file_read` | UTF-8 content: `{"ok":true,"data":<text>,"is_text":true,"size":<bytes>}`; binary content: `{"ok":true,"data_base64":<base64>,"is_text":false,"size":<bytes>}`. |
 | `file_write` | `{"ok":true,"size":<bytes written>}` |
 | `file_stat` | The warden's metadata object: `{"name","path","file_type","size","mode","modified_time"}` (`file_type` is `file`/`dir`/`symlink`). |

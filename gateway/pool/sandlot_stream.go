@@ -15,6 +15,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -262,6 +263,22 @@ func (c *StreamSandlotClient) MountRootfsAndExecute(ctx context.Context, req Exe
 		return ExecResult{}, fmt.Errorf("node %s not connected: %w", req.NodeAddr, err)
 	}
 
+	// Env order is not semantically meaningful (a repeated key would be a
+	// caller bug the gateway rejects). Sort for a deterministic wire message:
+	// it keeps golden/round-trip tests stable and log diffs readable.
+	var env []*pb.ExecEnvVar
+	if len(req.Env) > 0 {
+		keys := make([]string, 0, len(req.Env))
+		for k := range req.Env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		env = make([]*pb.ExecEnvVar, 0, len(keys))
+		for _, k := range keys {
+			env = append(env, &pb.ExecEnvVar{Key: k, Value: req.Env[k]})
+		}
+	}
+
 	msg := &pb.VMCommand{
 		CommandId: uuid.New().String(),
 		AgentId:   req.AgentID,
@@ -270,6 +287,9 @@ func (c *StreamSandlotClient) MountRootfsAndExecute(ctx context.Context, req Exe
 				SandfsId:        req.SandfsID,
 				VolumePath:      req.VolumePath,
 				Command:         req.Command,
+				Env:             env,
+				Cwd:             req.Cwd,
+				Argv:            req.Argv,
 				Background:      req.Background,
 				TimeoutMs:       req.TimeoutMs,
 				LeaseDurationMs: req.LeaseDurationMs,
@@ -319,6 +339,8 @@ func (c *StreamSandlotClient) MountRootfsAndExecute(ctx context.Context, req Exe
 			Stdout:            resp.Stdout,
 			Stderr:            resp.Stderr,
 			ExitCode:          int(resp.ExitCode),
+			StdoutTruncated:   resp.StdoutTruncated,
+			StderrTruncated:   resp.StderrTruncated,
 			ExecID:            resp.ExecId,
 			Status:            resp.Status,
 			ExecDurationNs:    resp.ExecDurationNs,

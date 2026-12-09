@@ -19,6 +19,7 @@ package handler
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -179,5 +180,80 @@ func TestWriteOwnerRedirect(t *testing.T) {
 	}
 	if w2.Code == http.StatusTemporaryRedirect {
 		t.Error("anti-loop request must not produce a 307")
+	}
+}
+
+// ── exec-interface extras: validation and wire-size accounting ──
+
+func TestValidExecEnvKey(t *testing.T) {
+	for _, k := range []string{"A", "_x", "GREETING", "a1_B2"} {
+		if !validExecEnvKey(k) {
+			t.Errorf("validExecEnvKey(%q) = false, want true", k)
+		}
+	}
+	for _, k := range []string{"", "1A", "A-B", "A B", "A=B"} {
+		if validExecEnvKey(k) {
+			t.Errorf("validExecEnvKey(%q) = true, want false", k)
+		}
+	}
+}
+
+func TestValidateExecExtras(t *testing.T) {
+	valid := []ExecuteRequest{
+		{Code: "true"},
+		{Code: "true", Env: map[string]string{"GREETING": "hello", "A": ""}},
+		{Code: "true", Cwd: "/workspace/sub"},
+		{Argv: []string{"/bin/echo", "hi"}},
+	}
+	for i, req := range valid {
+		if err := validateExecExtras(req.Env, req.Cwd, req.Argv); err != nil {
+			t.Errorf("valid[%d] refused: %v", i, err)
+		}
+	}
+
+	invalid := []ExecuteRequest{
+		{Code: "true", Env: map[string]string{"HOME": "/x"}},       // reserved
+		{Code: "true", Env: map[string]string{"1BAD": "x"}},        // bad key
+		{Code: "true", Env: map[string]string{"A": "x\x00y"}},      // NUL value
+		{Code: "true", Cwd: "relative/dir"},                        // not absolute
+		{Code: "true", Cwd: "/bad\x00path"},                        // NUL cwd
+		{Code: "true", Cwd: strings.Repeat("/x", maxExecCwdBytes)}, // too long
+		{Argv: []string{"/bin/echo", ""}},                          // empty element
+		{Argv: []string{"a\x00b"}},                                 // NUL element
+		{Argv: []string{strings.Repeat("x", maxExecArgvBytes)}},    // too long
+	}
+	for i, req := range invalid {
+		if err := validateExecExtras(req.Env, req.Cwd, req.Argv); err == nil {
+			t.Errorf("invalid[%d] accepted", i)
+		}
+	}
+}
+
+// TestPrepareExecCommandCountsExtras pins the stream-message wire gate: env,
+// cwd and argv count toward the same cap as the wrapped command. An oversize
+// field that bypassed this check would breach the gRPC message limit on Send
+// and close the node stream, killing co-tenant in-flight commands.
+func TestPrepareExecCommandCountsExtras(t *testing.T) {
+	old := maxFileOpDataBytes
+	maxFileOpDataBytes = 64
+	defer func() { maxFileOpDataBytes = old }()
+
+	if _, err := prepareExecCommand(ExecuteRequest{Code: "true", Cwd: "/workspace"}); err != nil {
+		t.Fatalf("small request refused: %v", err)
+	}
+	if _, err := prepareExecCommand(ExecuteRequest{
+		Code: "true",
+		Env:  map[string]string{"A": strings.Repeat("x", 64)},
+	}); err == nil {
+		t.Fatal("env must count toward the wire cap")
+	}
+	if _, err := prepareExecCommand(ExecuteRequest{
+		Argv: []string{strings.Repeat("x", 64)},
+	}); err == nil {
+		t.Fatal("argv must count toward the wire cap")
+	}
+	// argv mode does not wrap a shell command.
+	if cmd, err := prepareExecCommand(ExecuteRequest{Argv: []string{"/bin/echo", "hi"}}); err != nil || cmd != "" {
+		t.Fatalf("argv mode = (%q,%v), want (empty,nil)", cmd, err)
 	}
 }

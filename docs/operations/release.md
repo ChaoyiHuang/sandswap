@@ -205,6 +205,12 @@ remove Sandswap from the machine.
 
 ## 8. Upgrading
 
+- **The exec wire protocol gained optional `env`/`cwd`/`argv` request fields
+  and a response truncation flag byte.** Upgrade the gateway, every sandlot
+  and the guest TCB (initramfs/warden) from the same release: the warden
+  protocol version is unchanged, so a mixed deployment is not rejected at
+  connect and exec can fail or misparse. Re-run the deployer on each node;
+  the pool recreates the VMs from the new initramfs.
 - The sandlot YAML config section `microvm:` is now `tinyvm:` — section name
   only, every key inside it is unchanged. Configs parse strictly, so an old
   deployed config fails at startup (`field microvm not found`, sandlot and

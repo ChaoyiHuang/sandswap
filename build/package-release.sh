@@ -421,19 +421,25 @@ self-contained).
 - kernel patch-set sha256: $KERNEL_PATCHSET
 - sha256 ($PKG.tar.gz): see SHA256SUMS
 
-## What's new since v0.1.1
+## Breaking changes
 
-- Template capture is explicit and quiesced: freeze a flat sandfs on the
-  exec gateway (POST /ops/sandfs/{id}/freeze), then save-template. Freeze
-  gates agent exec/file ops, prepares the rootfs and drains the volume; the
-  save never copies home/workspace contents and refuses well-known
-  credential paths. See docs/reference/ops-api.md.
-- Ops credential on the exec gateway is a SHA-256 digest at rest
-  (ops_token_file); the deployers provision it.
-- Flat-mode OS package installs work over virtio-fs (virtiofsd setattr).
-- MCP HTTP: authentication failures surface at the HTTP level; the CA
-  carries strict TLS extensions.
-- Examples: AgentScope, DeepSeek Harness, Claude Code MCP integrations.
+- Exec wire protocol: the exec request carries optional env, cwd and argv
+  fields, and every sync-exec response now uses the former reserved header
+  byte as a truncation flag byte. The field positions are pinned on all
+  sides, so gateway, sandlot and the initramfs/warden MUST be upgraded
+  together. The warden protocol version number is deliberately unchanged
+  for this pre-production break, so a mixed deployment does not fail fast:
+  deploy matching builds.
+- Response JSON: /agent/execute now always includes stdout_truncated and
+  stderr_truncated.
+
+## What's new since v0.1.2
+
+- Command execution takes optional env, cwd and argv on /agent/execute and
+  the MCP execute tool. env is merged over the fixed sandbox environment
+  (reserved keys refused), cwd is resolved inside the chroot with openat2
+  (procfs magic links refused) after an explicit capability drop, and argv
+  runs without a shell. Sync responses report per-stream output truncation.
 
 ## Quick start
 
@@ -453,27 +459,12 @@ GOOGLE_API_KEY) — the deployment itself does not.
 
 ## Upgrade notes
 
-- BREAKING capture contract: save-template now requires the sandfs to be
-  frozen first via the EXEC gateway's agent listener
-  (POST /ops/sandfs/{id}/freeze, presented with the ops bearer; the
-  gateway's ops_token_file holds only its SHA-256 digest; there is no
-  human-API freeze route). An unfrozen save is 409 FREEZE_REQUIRED, and
-  captures no longer carry home/workspace contents or credential-denylisted
-  paths (see the template-contract page). Existing automation must add the
-  freeze/unfreeze calls.
-- BREAKING config rename: the sandlot YAML section "microvm:" is now
-  "tinyvm:" (one-to-one: every key inside the section kept its name; no CLI
-  flag, binary, HTTP/MCP API, protocol field, or metric name changed).
-  Configs parse STRICTLY, so an older deployed /etc/sandswap/sandlot.yaml
-  makes the new sandlot (and boxout, which reads the same file) fail at
-  startup with a "field microvm not found" parse error rather than silently
-  running on defaults. Fix: re-run the deployer (it regenerates the config
-  with "tinyvm:"), or hand-rename the top-level "microvm:" line. Ops
-  automation referencing dotted paths (microvm.vmm_uid, microvm.warden_log,
-  ...) must switch to the "tinyvm." prefix (sandlot hot-reload log lines now
-  emit tinyvm.* field names); k8s deployments get the same rename in
-  deploy/k8s/configmaps.yaml. Full write-up: the Upgrading section of
-  docs/operations/release.md.
+- BREAKING exec protocol: upgrade the gateway, every sandlot and the guest
+  TCB (initramfs/warden) from the same release. The warden protocol version
+  is deliberately unchanged, so mixed builds are not rejected at connect —
+  exec can fail or misparse. Re-run the deployer on each node: it stages the
+  new initramfs and restarts the sandlot, whose pool recreates the VMs from
+  it.
 
 ## Contents
 

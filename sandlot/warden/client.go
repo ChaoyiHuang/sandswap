@@ -47,6 +47,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -193,7 +194,74 @@ const (
 	codeMountTargetNotExported uint8 = 7
 	codeUnmountNotMounted      uint8 = 8
 	codeUnmountMismatch        uint8 = 9
+
+	// Response header flag bits (header byte 7; mirror warden/src/raw_server.rs
+	// RESP_FLAG_*). Set by the warden when the per-stream output cap truncated
+	// the corresponding segment. Informational: the flag byte is outside the
+	// header tag, exactly as the reserved byte it replaces was.
+	respFlagStdoutTruncated uint8 = 1 << 0
+	respFlagStderrTruncated uint8 = 1 << 1
 )
+
+// ExecSpec carries the optional per-command exec extras. The zero value is
+// the legacy behavior: /bin/sh -c <command> with the warden's fixed agent
+// environment and cwd=/workspace. Env is merged over that fixed environment;
+// Cwd is an absolute path applied inside the chroot; a non-empty Argv selects
+// direct-exec mode (no shell) and requires an empty command.
+type ExecSpec struct {
+	Env  map[string]string
+	Cwd  string
+	Argv []string
+}
+
+// encodeExecEnv encodes env as NUL-separated KEY=VALUE entries in sorted-key
+// order (deterministic wire bytes). The warden re-validates every key/value;
+// NUL and empty keys are rejected here because they would change the field's
+// meaning on the NUL-delimited wire.
+func encodeExecEnv(env map[string]string) ([]byte, error) {
+	if len(env) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var out []byte
+	for i, k := range keys {
+		v := env[k]
+		if k == "" || strings.IndexByte(k, 0) >= 0 || strings.IndexByte(v, 0) >= 0 {
+			return nil, fmt.Errorf("invalid exec env entry %q (empty key or embedded NUL)", k)
+		}
+		if i > 0 {
+			out = append(out, 0)
+		}
+		out = append(out, k...)
+		out = append(out, '=')
+		out = append(out, v...)
+	}
+	return out, nil
+}
+
+// encodeExecArgv encodes argv as NUL-separated elements. Empty elements are
+// rejected: the NUL-delimited encoding cannot distinguish an empty element
+// from a missing one.
+func encodeExecArgv(argv []string) ([]byte, error) {
+	if len(argv) == 0 {
+		return nil, nil
+	}
+	var out []byte
+	for i, a := range argv {
+		if a == "" || strings.IndexByte(a, 0) >= 0 {
+			return nil, fmt.Errorf("invalid argv[%d] (empty element or embedded NUL)", i)
+		}
+		if i > 0 {
+			out = append(out, 0)
+		}
+		out = append(out, a...)
+	}
+	return out, nil
+}
 
 // TransportError indicates a transport-level failure (fd read/write) on the
 // cached vsock connection, as opposed to a warden RPC error (status=-1).
@@ -486,11 +554,15 @@ type Client struct {
 }
 
 // appendVolumeIdentity appends the warm-op mounted-volume identity field.
-// mountedVolume is the identity of the volume the caller believes is mounted
-// ("" allowed: present-but-empty makes the warden fall back to its
-// mount_active-only check with a rate-limited warn).
-func (c *Client) appendVolumeIdentity(fields [][]byte, mountedVolume string) [][]byte {
-	return append(fields, strField(mountedVolume))
+// roundTripWithFlags is roundTrip with the response truncation flags (the
+// sync-exec output cap). See roundTripRawFlags.
+func (c *Client) roundTripWithFlags(op uint8, readTimeout time.Duration, fields ...[]byte) (code uint8, exitCode uint8, stdout, stderr string, execDurationNs uint64, stdoutTruncated, stderrTruncated bool, err error) {
+	var stdoutB []byte
+	code, exitCode, stdoutB, stderr, _, execDurationNs, stdoutTruncated, stderrTruncated, err = c.roundTripRawFlags(op, readTimeout, fields...)
+	if err != nil {
+		return 0, 0, "", "", 0, false, false, err
+	}
+	return code, exitCode, string(stdoutB), stderr, execDurationNs, stdoutTruncated, stderrTruncated, nil
 }
 
 // rpcConn is the minimal transport the warden client needs: read/write/close.
@@ -790,22 +862,37 @@ func (c *Client) UnmountRootfsForced() (uint64, error) {
 // timeout the warden kills the process group and returns status="timed_out".
 // status is "done" (exitCode = real process exit code, 0–255, 128+signum for
 // signal death) or "timed_out" (exitCode = 0). execDurationNs is the
-// warden-monotonic command elapsed time in nanoseconds.
+// warden-monotonic command elapsed time in nanoseconds. stdoutTruncated /
+// stderrTruncated report that the warden's per-stream output cap discarded
+// bytes (the returned segment is then a prefix).
 //
 // mountedVolume is the mounted-volume identity asserted on this WARM op (the
 // basename of the volume the caller's mount bookkeeping says is attached — see
 // MountAndExec for the identity); the warden refuses the op if it names a
 // volume other than the one it actually holds. "" sends a present-but-empty
 // field (the warden warns and checks mount_active only).
-func (c *Client) ExecWorkspace(command string, timeout time.Duration, installPackages bool, mountedVolume string) (string, string, int, string, uint64, error) {
-	fields := c.appendVolumeIdentity(
-		[][]byte{strField(command), strField(timeoutMs(timeout)), strField(installPkgs(installPackages))},
-		mountedVolume)
-	code, exitCode, stdout, stderr, execDurationNs, err := c.roundTrip(opExec, execReadTimeout(timeout, c.readTimeoutCap), fields...)
-	if err != nil {
-		return "", "", 0, "", 0, err
+//
+// The OP_EXEC field order is pinned on both sides:
+// 0 command, 1 timeout_ms, 2 install_packages, 3 mounted-volume identity,
+// 4 env (NUL-separated KEY=VALUE), 5 cwd, 6 argv (NUL-separated).
+func (c *Client) ExecWorkspace(command string, spec ExecSpec, timeout time.Duration, installPackages bool, mountedVolume string) (stdout, stderr string, exitCode int, status string, execDurationNs uint64, stdoutTruncated, stderrTruncated bool, err error) {
+	envB, eerr := encodeExecEnv(spec.Env)
+	if eerr != nil {
+		return "", "", 0, "", 0, false, false, eerr
 	}
-	return stdout, stderr, int(exitCode), execStatusCode(code), execDurationNs, nil
+	argvB, aerr := encodeExecArgv(spec.Argv)
+	if aerr != nil {
+		return "", "", 0, "", 0, false, false, aerr
+	}
+	fields := [][]byte{
+		strField(command), strField(timeoutMs(timeout)), strField(installPkgs(installPackages)),
+		strField(mountedVolume), envB, strField(spec.Cwd), argvB,
+	}
+	code, exitCodeB, stdoutB, stderrB, durNs, outTrunc, errTrunc, err := c.roundTripWithFlags(opExec, execReadTimeout(timeout, c.readTimeoutCap), fields...)
+	if err != nil {
+		return "", "", 0, "", 0, false, false, err
+	}
+	return stdoutB, stderrB, int(exitCodeB), execStatusCode(code), durNs, outTrunc, errTrunc, nil
 }
 
 // MountAndExec is the combined mount_workspace + exec_workspace call: it
@@ -818,16 +905,29 @@ func (c *Client) ExecWorkspace(command string, timeout time.Duration, installPac
 // the basename of the volume ACTUALLY left at /mnt/rootfs. The caller must
 // cross-check it against filepath.Base(devicePath) (mismatch ⇒ twisted warden
 // mount state ⇒ dirty-destroy the VM, never trust the exec output).
-func (c *Client) MountAndExec(devicePath, mountPoint, command string, timeout time.Duration, installPackages bool, volumeMode string) (stdout, stderr string, exitCode int, status string, execDurationNs uint64, mounted string, err error) {
-	code, exitCodeB, stdoutB, stderrB, mountedB, execDurationNs, err := c.roundTripRaw(opMountAndExec, execReadTimeout(timeout, c.readTimeoutCap),
-		strField(devicePath), strField(mountPoint), strField("none"), strField(command), strField(timeoutMs(timeout)), strField(installPkgs(installPackages)), strField(volumeMode))
+//
+// The OP_MOUNT_AND_EXEC field order is pinned on both sides:
+// 0 device_path, 1 mount_point, 2 fs_type ("none"), 3 command, 4 timeout_ms,
+// 5 install_packages, 6 volume_mode, 7 env, 8 cwd, 9 argv.
+func (c *Client) MountAndExec(devicePath, mountPoint, command string, spec ExecSpec, timeout time.Duration, installPackages bool, volumeMode string) (stdout, stderr string, exitCode int, status string, execDurationNs uint64, mounted string, stdoutTruncated, stderrTruncated bool, err error) {
+	envB, eerr := encodeExecEnv(spec.Env)
+	if eerr != nil {
+		return "", "", 0, "", 0, "", false, false, eerr
+	}
+	argvB, aerr := encodeExecArgv(spec.Argv)
+	if aerr != nil {
+		return "", "", 0, "", 0, "", false, false, aerr
+	}
+	code, exitCodeB, stdoutB, stderrB, mountedB, execDurationNs, stdoutTruncated, stderrTruncated, err := c.roundTripRawFlags(opMountAndExec, execReadTimeout(timeout, c.readTimeoutCap),
+		strField(devicePath), strField(mountPoint), strField("none"), strField(command), strField(timeoutMs(timeout)), strField(installPkgs(installPackages)), strField(volumeMode),
+		envB, strField(spec.Cwd), argvB)
 	if err != nil {
-		return "", "", 0, "", 0, "", err
+		return "", "", 0, "", 0, "", false, false, err
 	}
 	if code == codeMountTargetNotExported {
-		return "", "", 0, "", 0, "", ErrMountTargetNotExported
+		return "", "", 0, "", 0, "", false, false, ErrMountTargetNotExported
 	}
-	return string(stdoutB), stderrB, int(exitCodeB), execStatusCode(code), execDurationNs, mountedB, nil
+	return string(stdoutB), stderrB, int(exitCodeB), execStatusCode(code), execDurationNs, mountedB, stdoutTruncated, stderrTruncated, nil
 }
 
 // MountOnly establishes the in-VM mount via OP_MOUNT_AND_EXEC with an EMPTY
@@ -858,10 +958,23 @@ func (c *Client) MountOnly(devicePath, mountPoint, volumeMode string) (mounted s
 // KillExec. The warden's per-agent cgroup.kill at unmount clears it on agent switch.
 // mountedVolume carries the warm-path mounted-volume identity (see
 // ExecWorkspace).
-func (c *Client) AsyncExec(command string, installPackages bool, mountedVolume string) (execID string, err error) {
-	fields := c.appendVolumeIdentity(
-		[][]byte{strField(command), strField(installPkgs(installPackages))},
-		mountedVolume)
+//
+// The OP_ASYNC_EXEC field order is pinned on both sides:
+// 0 command, 1 install_packages, 2 mounted-volume identity, 3 env,
+// 4 cwd, 5 argv.
+func (c *Client) AsyncExec(command string, spec ExecSpec, installPackages bool, mountedVolume string) (execID string, err error) {
+	envB, eerr := encodeExecEnv(spec.Env)
+	if eerr != nil {
+		return "", eerr
+	}
+	argvB, aerr := encodeExecArgv(spec.Argv)
+	if aerr != nil {
+		return "", aerr
+	}
+	fields := [][]byte{
+		strField(command), strField(installPkgs(installPackages)), strField(mountedVolume),
+		envB, strField(spec.Cwd), argvB,
+	}
 	_, _, stdout, _, _, e := c.roundTrip(opAsyncExec, asyncExecReadTimeout, fields...)
 	if e != nil {
 		return "", e
@@ -875,9 +988,22 @@ func (c *Client) AsyncExec(command string, installPackages bool, mountedVolume s
 // Used on the cold/cross-agent async path to save one RTT.
 // Returns exec_id and the warden's actually-mounted volume basename (see
 // MountAndExec) on success.
-func (c *Client) MountAndAsyncExec(devicePath, mountPoint, command string, installPackages bool, volumeMode string) (execID, mounted string, err error) {
+//
+// The OP_MOUNT_AND_ASYNC_EXEC field order is pinned on both sides:
+// 0 device_path, 1 mount_point, 2 fs_type ("none"), 3 command,
+// 4 install_packages, 5 volume_mode, 6 env, 7 cwd, 8 argv.
+func (c *Client) MountAndAsyncExec(devicePath, mountPoint, command string, spec ExecSpec, installPackages bool, volumeMode string) (execID, mounted string, err error) {
+	envB, eerr := encodeExecEnv(spec.Env)
+	if eerr != nil {
+		return "", "", eerr
+	}
+	argvB, aerr := encodeExecArgv(spec.Argv)
+	if aerr != nil {
+		return "", "", aerr
+	}
 	code, _, stdoutB, _, mountedB, _, e := c.roundTripRaw(opMountAndAsyncExec, asyncExecReadTimeout,
-		strField(devicePath), strField(mountPoint), strField("none"), strField(command), strField(installPkgs(installPackages)), strField(volumeMode))
+		strField(devicePath), strField(mountPoint), strField("none"), strField(command), strField(installPkgs(installPackages)), strField(volumeMode),
+		envB, strField(spec.Cwd), argvB)
 	if e != nil {
 		return "", "", e
 	}
@@ -1095,17 +1221,32 @@ func (c *Client) roundTripRaw(op uint8, readTimeout time.Duration, fields ...[]b
 	return c.roundTripRawTimeout(op, readTimeout, writeTimeout, fields...)
 }
 
+// roundTripRawFlags is roundTripRaw with the response truncation flags (the
+// sync-exec output cap). Callers that do not care use roundTripRaw, which
+// drops them.
+func (c *Client) roundTripRawFlags(op uint8, readTimeout time.Duration, fields ...[]byte) (code uint8, exitCode uint8, stdout []byte, stderr string, mounted string, execDurationNs uint64, stdoutTruncated, stderrTruncated bool, err error) {
+	return c.roundTripRawTimeoutFlags(op, readTimeout, writeTimeout, fields...)
+}
+
 // roundTripRawTimeout sends one request frame and reads one response frame.
 // readTimeout bounds the response read (clamped to the connection's cap);
 // writeTO bounds the request write. A CODE_TRANSPORT_ERROR is returned as a
 // TransportError (caller invalidates the connection); other codes are returned
 // for the caller to interpret.
 func (c *Client) roundTripRawTimeout(op uint8, readTimeout, writeTO time.Duration, fields ...[]byte) (code uint8, exitCode uint8, stdout []byte, stderr string, mounted string, execDurationNs uint64, err error) {
+	code, exitCode, stdout, stderr, mounted, execDurationNs, _, _, err = c.roundTripRawTimeoutFlags(op, readTimeout, writeTO, fields...)
+	return
+}
+
+// roundTripRawTimeoutFlags is the one request/response round trip. The two
+// truncation booleans are decoded from the response header's flag byte (see
+// readResponseRawFlags) and are only meaningful for sync exec.
+func (c *Client) roundTripRawTimeoutFlags(op uint8, readTimeout, writeTO time.Duration, fields ...[]byte) (code uint8, exitCode uint8, stdout []byte, stderr string, mounted string, execDurationNs uint64, stdoutTruncated, stderrTruncated bool, err error) {
 	if !c.hasSessionKey {
-		return 0, 0, nil, "", "", 0, &TransportError{Op: "auth", Err: errors.New("warden session key not configured")}
+		return 0, 0, nil, "", "", 0, false, false, &TransportError{Op: "auth", Err: errors.New("warden session key not configured")}
 	}
 	if err := c.setConnReadTimeout(clampReadTimeout(readTimeout, c.readTimeoutCap)); err != nil {
-		return 0, 0, nil, "", "", 0, &TransportError{Op: "write", Err: fmt.Errorf("set SO_RCVTIMEO: %w", err)}
+		return 0, 0, nil, "", "", 0, false, false, &TransportError{Op: "write", Err: fmt.Errorf("set SO_RCVTIMEO: %w", err)}
 	}
 	nonce := c.nextNonce()
 	body := encodeBody(fields)
@@ -1125,33 +1266,33 @@ func (c *Client) roundTripRawTimeout(op uint8, readTimeout, writeTO time.Duratio
 	copy(frame[reqHeaderLen:], body)
 
 	if err := c.setConnWriteTimeout(writeTO); err != nil {
-		return 0, 0, nil, "", "", 0, &TransportError{Op: "write", Err: fmt.Errorf("set SO_SNDTIMEO: %w", err)}
+		return 0, 0, nil, "", "", 0, false, false, &TransportError{Op: "write", Err: fmt.Errorf("set SO_SNDTIMEO: %w", err)}
 	}
 	if _, err := c.conn.Write(frame); err != nil {
-		return 0, 0, nil, "", "", 0, &TransportError{Op: "write", Err: err}
+		return 0, 0, nil, "", "", 0, false, false, &TransportError{Op: "write", Err: err}
 	}
 
-	code, exitCode, stdout, stderr, mounted, execDurationNs, rerr := readResponseRaw(c.conn, c.sessionKey[:], &nonce)
+	code, exitCode, stdout, stderr, mounted, execDurationNs, stdoutTruncated, stderrTruncated, rerr := readResponseRawFlags(c.conn, c.sessionKey[:], &nonce)
 	if rerr != nil {
 		var pve *ProtocolVersionError
 		if errors.As(rerr, &pve) {
 			// Pass the typed error through unwrapped — the generic wrap below
 			// would bury the version numbers under a plain TransportError and
 			// callers could not fail fast on them.
-			return 0, 0, nil, "", "", 0, rerr
+			return 0, 0, nil, "", "", 0, false, false, rerr
 		}
 		var ae *AuthError
 		if errors.As(rerr, &ae) {
 			// Likewise: callers must be able to distinguish a forged/tampered
 			// response (destroy the VM) from an ordinary read failure.
-			return 0, 0, nil, "", "", 0, rerr
+			return 0, 0, nil, "", "", 0, false, false, rerr
 		}
-		return 0, 0, nil, "", "", 0, &TransportError{Op: "read", Err: rerr}
+		return 0, 0, nil, "", "", 0, false, false, &TransportError{Op: "read", Err: rerr}
 	}
 	if code == codeTransportErr {
-		return code, 0, nil, stderr, "", 0, classifyTransportRefusal(stderr)
+		return code, 0, nil, stderr, "", 0, false, false, classifyTransportRefusal(stderr)
 	}
-	return code, exitCode, stdout, stderr, mounted, execDurationNs, nil
+	return code, exitCode, stdout, stderr, mounted, execDurationNs, stdoutTruncated, stderrTruncated, nil
 }
 
 // maxRespSegment caps one response segment (stdout / stderr) accepted off the
@@ -1214,34 +1355,47 @@ const (
 // payload (the 16 MiB gRPC message minus the envelope headroom).
 const maxRespTotal = commonconfig.MinFileOpChainBytes - commonconfig.FileOpWireSlackBytes
 
-// readResponseRaw reads one response frame and returns stdout as raw []byte.
-// The stdout, stderr and mounted segments are contiguous on the stream, so
-// they are read with ONE ReadFull into a shared buffer (two syscalls per
-// response instead of four); the returned segments alias that buffer.
+// readResponseRaw reads one response frame and returns stdout as raw []byte,
+// dropping the truncation flags. Thin wrapper over readResponseRawFlags.
 func readResponseRaw(r io.Reader, key []byte, nonce *[nonceLen]byte) (code uint8, exitCode uint8, stdout []byte, stderr string, mounted string, execDurationNs uint64, err error) {
+	code, exitCode, stdout, stderr, mounted, execDurationNs, _, _, err = readResponseRawFlags(r, key, nonce)
+	return
+}
+
+// readResponseRawFlags reads one response frame and returns stdout as raw
+// []byte. The stdout, stderr and mounted segments are contiguous on the
+// stream, so they are read with ONE ReadFull into a shared buffer (two
+// syscalls per response instead of four); the returned segments alias that
+// buffer. Header byte 7 is the flag byte (see the response-flag constants);
+// it is deliberately outside the header tag, exactly as the reserved byte it
+// replaces was — it annotates already-authenticated output and cannot change
+// the output bytes, the exit code, or the mounted identity.
+func readResponseRawFlags(r io.Reader, key []byte, nonce *[nonceLen]byte) (code uint8, exitCode uint8, stdout []byte, stderr string, mounted string, execDurationNs uint64, stdoutTruncated, stderrTruncated bool, err error) {
 	hdr := make([]byte, respHeaderLen)
 	if _, err := io.ReadFull(r, hdr); err != nil {
-		return 0, 0, nil, "", "", 0, fmt.Errorf("read response header: %w", err)
+		return 0, 0, nil, "", "", 0, false, false, fmt.Errorf("read response header: %w", err)
 	}
 	m := binary.BigEndian.Uint32(hdr[0:4])
 	if m != magic {
-		return 0, 0, nil, "", "", 0, fmt.Errorf("bad response magic 0x%x", m)
+		return 0, 0, nil, "", "", 0, false, false, fmt.Errorf("bad response magic 0x%x", m)
 	}
 	// Version first: an unsupported peer may not share this header layout, so
 	// its reply must be classified by the version byte, never by the tag.
 	if hdr[4] != protocolVersion {
-		return 0, 0, nil, "", "", 0, versionMismatch(hdr[4])
+		return 0, 0, nil, "", "", 0, false, false, versionMismatch(hdr[4])
 	}
 	code = hdr[5]
 	exitCode = hdr[6]
-	// hdr[7] is reserved (ignored)
+	flags := hdr[7]
+	stdoutTruncated = flags&respFlagStdoutTruncated != 0
+	stderrTruncated = flags&respFlagStderrTruncated != 0
 	stdoutLen := binary.BigEndian.Uint32(hdr[8:12])
 	stderrLen := binary.BigEndian.Uint32(hdr[12:16])
 	execDurationNs = binary.BigEndian.Uint64(hdr[16:24])
 	mountedLen := binary.BigEndian.Uint32(hdr[24:28])
 	expected := responseTag(key, nonce, hdr[4], code, exitCode, stdoutLen, stderrLen, execDurationNs, mountedLen)
 	if !hmac.Equal(hdr[respBaseLen:respHeaderLen], expected[:]) {
-		return 0, 0, nil, "", "", 0, &AuthError{TransportError: TransportError{
+		return 0, 0, nil, "", "", 0, false, false, &AuthError{TransportError: TransportError{
 			Op:  "read",
 			Err: errors.New("response tag mismatch (forged responder or corrupted frame)"),
 		}}
@@ -1249,7 +1403,7 @@ func readResponseRaw(r io.Reader, key []byte, nonce *[nonceLen]byte) (code uint8
 
 	stdoutB, stderrB, mountedB, mountedMAC, err := readResponseBody(r, stdoutLen, stderrLen, mountedLen)
 	if err != nil {
-		return 0, 0, nil, "", "", 0, err
+		return 0, 0, nil, "", "", 0, false, false, err
 	}
 	// The header tag authenticated the mounted LENGTH before any body read;
 	// this MAC authenticates the mounted CONTENT, so the exclusive-ownership
@@ -1257,12 +1411,12 @@ func readResponseRaw(r io.Reader, key []byte, nonce *[nonceLen]byte) (code uint8
 	// implant.
 	wantMounted := mountedTag(key, nonce, mountedB)
 	if !hmac.Equal(mountedMAC, wantMounted[:]) {
-		return 0, 0, nil, "", "", 0, &AuthError{TransportError: TransportError{
+		return 0, 0, nil, "", "", 0, false, false, &AuthError{TransportError: TransportError{
 			Op:  "read",
 			Err: errors.New("mounted-identity MAC mismatch (forged responder or corrupted frame)"),
 		}}
 	}
-	return code, exitCode, stdoutB, string(stderrB), string(mountedB), execDurationNs, nil
+	return code, exitCode, stdoutB, string(stderrB), string(mountedB), execDurationNs, stdoutTruncated, stderrTruncated, nil
 }
 
 // readResponseBody reads the stdout+stderr+mounted tail and the trailing

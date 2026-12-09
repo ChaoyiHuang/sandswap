@@ -92,6 +92,54 @@ func getBoolArg(args map[string]interface{}, key string) bool {
 	return false
 }
 
+// getStringMapArg extracts a string-valued object argument (the execute tool's
+// env). Non-string values are dropped; the gateway's per-key validation and
+// the warden's re-validation are the authority.
+func getStringMapArg(args map[string]interface{}, key string) map[string]string {
+	raw, ok := args[key]
+	if !ok {
+		return nil
+	}
+	switch m := raw.(type) {
+	case map[string]interface{}:
+		out := make(map[string]string, len(m))
+		for k, v := range m {
+			if s, ok := v.(string); ok {
+				out[k] = s
+			}
+		}
+		return out
+	case map[string]string:
+		out := make(map[string]string, len(m))
+		for k, v := range m {
+			out[k] = v
+		}
+		return out
+	}
+	return nil
+}
+
+// getStringSliceArg extracts a string-array argument (the execute tool's argv).
+func getStringSliceArg(args map[string]interface{}, key string) []string {
+	raw, ok := args[key]
+	if !ok {
+		return nil
+	}
+	switch arr := raw.(type) {
+	case []interface{}:
+		out := make([]string, 0, len(arr))
+		for _, v := range arr {
+			if s, ok := v.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []string:
+		return arr
+	}
+	return nil
+}
+
 // ── Execute ────────────────────────────────────────────────────
 
 // resolveSandfsIDMCP validates the sandfs_id argument of a per-sandfs MCP
@@ -115,6 +163,9 @@ func (s *MCPServer) handleExecute(ctx context.Context, conn *mcpConnection, args
 		SandfsID:      sandfsID,
 		Code:          getStringArg(args, "code"),
 		Language:      getStringArg(args, "language"),
+		Env:           getStringMapArg(args, "env"),
+		Cwd:           getStringArg(args, "cwd"),
+		Argv:          getStringSliceArg(args, "argv"),
 		Timeout:       getIntArg(args, "timeout"),
 		Background:    getBoolArg(args, "background"),
 		LeaseDuration: getIntArg(args, "lease_duration"),
@@ -128,6 +179,8 @@ func (s *MCPServer) handleExecute(ctx context.Context, conn *mcpConnection, args
 	resultJSON, _ := json.Marshal(map[string]interface{}{
 		"stdout":              result.Stdout,
 		"stderr":              result.Stderr,
+		"stdout_truncated":    result.StdoutTruncated,
+		"stderr_truncated":    result.StderrTruncated,
 		"exit_code":           result.ExitCode,
 		"exec_id":             result.ExecID,
 		"status":              result.Status,

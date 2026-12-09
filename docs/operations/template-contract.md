@@ -28,6 +28,15 @@ is what makes that possible; it is implemented once, in
 | 7 | Content that must stay private (SSH private keys, credentials) belongs in `home/` or `workspace/`, **never the read-only rootfs**. Capture enforces the common cases (§2.2): `home/`/`workspace/` contents are never copied and well-known credential paths fail the save. Arbitrary secrets that no path rule can recognize remain the author's responsibility | rootfs content is necessarily group-readable by the service identities |
 | 8 | **Group and other write bits are cleared** (the owner keeps write; sticky/setuid/setgid survive) | template trees are shared storage; a tenant-chmod'ed `0777` entry would let another local identity rewrite content every tenant executes. Flat materialization re-adds group write (the agent's shared-group path) but never other-write. |
 
+> **Owner-execute is load-bearing in the guest.** The virtio-fs daemon
+> presents every entry to the guest as `0:0` (a display-layer translation;
+> host ownership and the shared-group grant are unchanged), so the guest
+> kernel's traversal check uses the **owner** class. A directory whose owner
+> execute bit is clear is untraversable inside the sandbox even when `g+rx`
+> is set: the host daemon can still reach it through the shared group, so the
+> tree validates clean while every guest open under it fails `EACCES`.
+> `template-tool normalize` preserves owner bits — do not strip them.
+
 ## 2. Producing a conformant template
 
 ```bash

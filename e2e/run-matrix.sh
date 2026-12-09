@@ -128,6 +128,7 @@ MATRIX_SPEC=(
     "e2e/smoke.sh|A||-|"
     "e2e/sticky-default-window.sh|A||-|built-in sticky window keeps in-process keep-alive calls warm"
     "e2e/file-api.sh|A||-|"
+    "e2e/exec-interface.sh|A||-|env/cwd/argv exec fields, truncation flags, cwd magic-link refusal, MCP schema+argv call"
     "e2e/parallel-exec.sh|A||-|"
     "e2e/overlayfs-isolation.sh|A||-|"
     "e2e/cross-tenant-residue.sh|A||-|||artifacts:output/rootfs-ubuntu"

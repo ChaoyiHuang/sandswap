@@ -90,6 +90,16 @@ ERROR_DOC_EXEMPT = {
     "PATCH": "HTTP method",
     "HEAD": "HTTP method",
     "OPTIONS": "HTTP method",
+    # Reserved exec-environment keys (agent-api / mcp-tools): environment
+    # variable names, not error codes.
+    "HOME": "reserved exec-env key, not an error code",
+    "PATH": "reserved exec-env key, not an error code",
+    "PYTHONUSERBASE": "reserved exec-env key, not an error code",
+    "CARGO_HOME": "reserved exec-env key, not an error code",
+    "GOPATH": "reserved exec-env key, not an error code",
+    # openat2(2) resolution flags named in the exec-cwd description.
+    "RESOLVE_IN_ROOT": "openat2 flag, not an error code",
+    "RESOLVE_NO_MAGICLINKS": "openat2 flag, not an error code",
 }
 
 # File-ish terminal components: a dotted token ending in one of these is a

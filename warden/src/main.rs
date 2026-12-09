@@ -107,6 +107,39 @@ async fn create_logger_task(rfd: RawFd, shutdown: Receiver<bool>) -> Result<()> 
     Ok(())
 }
 
+/// Make the running warden binary non-executable (mode 0400).
+///
+/// The only remaining open vector of its kind: `/proc/self/exe` is a magic
+/// link that needs no capability or ptrace access (it names the caller's own
+/// executable). At the moment an exec child has not yet replaced the warden
+/// image, a path resolving to it — an argv[0], a shebang interpreter, or a
+/// planted `/bin/sh` symlink inside a flat rootfs — names the warden binary:
+/// trusted initramfs code executed with attacker argv from OUTSIDE the chroot.
+/// The warden is already running and never re-execs itself, so clearing the
+/// execute bits after boot closes the vector; a VM reboot unpacks a fresh
+/// initramfs. Read access stays (the binary is not a secret).
+///
+/// Runs once, in init mode, after /proc is mounted and before serving.
+fn disarm_self_executable(logger: &Logger) -> std::io::Result<()> {
+    let exe = std::fs::read_link("/proc/self/exe")?;
+    disarm_executable(&exe)?;
+    info!(
+        logger,
+        "warden self-executable disarmed (mode 0400) at {}",
+        exe.display()
+    );
+    Ok(())
+}
+
+/// Clear every execute bit on `path` (mode 0400). Split out so the mode
+/// change is unit-testable without touching the test process's own binary.
+fn disarm_executable(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(0o400);
+    std::fs::set_permissions(path, perms)
+}
+
 /// Point `fd` at /dev/null (read-only). PID 1 uses this for its stdin so no
 /// child can inherit the console; the exec paths use Stdio::null() for the
 /// same reason.
@@ -153,6 +186,24 @@ async fn real_main(predropped: bool) -> std::result::Result<(), Box<dyn std::err
         // cross-tenant delivery to every later tenant in this VM. Boot-time
         // only; the mount path reads an atomic, never a syscall.
         mount::setup_busybox_source(&logger);
+
+        // Self-executable disarm: before any agent runs, make the warden's own
+        // binary non-executable. /proc/self/exe is a capability-free magic
+        // link that, until an exec child replaces the warden image, names THIS
+        // binary — so an argv[0], a shebang interpreter, or a planted
+        // /bin/sh symlink resolving to /proc/self/exe would execute initramfs
+        // code from OUTSIDE the agent's chroot. The warden never re-execs
+        // itself; a VM reboot unpacks a fresh initramfs. Fail closed (return
+        // the error: main powers the VM off rather than serving with the
+        // vector open).
+        disarm_self_executable(&logger).map_err(|e| {
+            error!(
+                logger,
+                "self-executable disarm failed: {} — refusing to start (/proc/self/exe would exec the warden binary)",
+                e
+            );
+            e
+        })?;
 
         // Close the capability-free kernel-information channels (kptr
         // restrictions, dmesg, perf, unprivileged BPF, Yama) before any agent
@@ -557,6 +608,24 @@ mod tests {
     fn dumpable_zero_is_required() {
         assert!(dumpable_check(|| 0).is_ok());
         assert_eq!(dumpable_check(|| 1), Err(1));
+    }
+
+    /// The self-exec disarm must actually remove every execute bit: an
+    /// executable initramfs warden binary reachable through /proc/self/exe
+    /// would let an exec child run it from outside its chroot.
+    #[test]
+    fn disarm_executable_removes_exec_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sandswap-disarm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bin = dir.join("warden.bin");
+        std::fs::write(&bin, b"not a real binary").expect("write temp bin");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        disarm_executable(&bin).expect("disarm");
+        let mode = std::fs::metadata(&bin).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o400, "execute bits must be cleared");
+        let _ = std::fs::remove_file(&bin);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

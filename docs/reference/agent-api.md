@@ -59,11 +59,19 @@ Execute code in a SandFS sandbox (sync or background).
 | Field | Type | Required | Description |
 |-------|------|:--------:|-------------|
 | `sandfs_id` | string | yes | SandFS instance to execute in. |
-| `code` | string | yes | Code/command to execute. |
-| `language` | string | no | `python`/`python3`, `node`/`javascript`/`js`, `ruby`/`rb`, `shell`/`sh`/`bash`. Unknown/empty → passed through as a raw shell command. Non-shell languages are wrapped with their interpreter (`/bin/sh -c`). |
+| `code` | string | one of | Code/command to execute. Mutually exclusive with `argv`; exactly one of the two is required. |
+| `argv` | array of strings | one of | Direct-exec vector, e.g. `["/bin/bash","-c","make test"]` — **no shell is spawned** and shell metacharacters are not interpreted. Mutually exclusive with `code`. `argv[0]` is resolved inside the sandbox chroot (an absolute path, or a PATH lookup against the fixed agent `PATH`); elements must be non-empty, UTF-8, NUL-free, ≤ 8192 elements / 8 MiB total. |
+| `language` | string | no | `python`/`python3`, `node`/`javascript`/`js`, `ruby`/`rb`, `shell`/`sh`/`bash`. Unknown/empty → passed through as a raw shell command. Non-shell languages are wrapped with their interpreter (`/bin/sh -c`). Ignored when `argv` is used. |
+| `env` | object | no | Per-command environment merged over the fixed sandbox environment (`HOME`, `PATH`, `PYTHONUSERBASE`, `npm_config_prefix`, `CARGO_HOME`, `GOPATH`). Keys must match `[A-Za-z_][A-Za-z0-9_]*`; those six reserved keys are refused with `400`. Values are UTF-8 and NUL-free; total encoded size ≤ 64 KiB. Applied to the command's environment only (never to the warden process). |
+| `cwd` | string | no | Absolute working directory inside the sandbox (default `/workspace`), resolved inside the chroot; `..` cannot leave the sandbox and procfs magic links are refused (see [Isolation §5.1.2](../how-it-works/isolation-and-swap.md#512-per-exec-confinement)). A missing directory fails the command (`400`-class error) — there is no silent fallback. ≤ 4096 bytes. |
 | `timeout` | int | no | Sync command timeout in seconds. `0`/omitted = gateway default (`-default-exec-timeout-sec`, 30). Values above `-max-exec-timeout-sec` (180, must sit strictly below the warden's countdown) are **clamped**, not rejected. Ignored for background execs. Must be `>= 0`; a negative value returns `400`. |
 | `background` | bool | no | `true` = start as a background exec, return `exec_id` immediately. `false` (default) = block until completion/timeout. |
 | `lease_duration` | int | no | Background only: the exec's **absolute run-time cap** in seconds (`0`/omitted = the configured `-max-background-lease-sec` cap, default 1 h). The VM is held for up to this long; status polls do **not** extend it. Validated on every request — negative or above-cap → `400` — but otherwise ignored for sync execs. See [Background exec lifecycle](#background-exec-lifecycle). |
+
+**Execution extras (`env`, `cwd`, `argv`).** Optional for both sync and
+background execs. Prefer them over baking `export`/`cd`/quoting into a shell
+string; the confinement rationale is in
+[Isolation §5.1.2](../how-it-works/isolation-and-swap.md#512-per-exec-confinement).
 
 **Response** (`ExecuteResponse`, `200`):
 
@@ -71,6 +79,8 @@ Execute code in a SandFS sandbox (sync or background).
 |-------|------|-------|
 | `stdout` | string | Command stdout (sync); omitted when empty/background. |
 | `stderr` | string | Command stderr (sync); omitted when empty/background. |
+| `stdout_truncated` | bool | Always present. `true` = `stdout` is a prefix: the warden's per-stream output cap (`warden.max_output_bytes`, default 1 MiB) discarded bytes. |
+| `stderr_truncated` | bool | Always present; same for `stderr`. |
 | `exit_code` | int | Always present. Meaningful when `status=done`: the real process exit code (0–255; 128+signum for signal death, e.g. 137 = SIGKILL). `0` for `timed_out` and background starts. |
 | `exec_id` | string | Background only — use with `/agent/exec/status` and `/agent/exec/kill`. |
 | `status` | string | Sync: `done` \| `timed_out`. Background: `running`. |
@@ -105,13 +115,14 @@ parallelism), `slot_wait_ms` / `slot_wait_events` (requests that queued because
 Response header `X-Sandbox-Lease: hit` is set when the warm/sticky path was
 taken (same agent, within the sticky window).
 
-**Status codes:** `200` success; `400` bad request (missing `sandfs_id`/`code`,
-negative `timeout`/`lease_duration`, `lease_duration` above the cap, invalid
-JSON); `401` missing/invalid API key; `404` sandfs not found **or owned by
+**Status codes:** `200` success; `400` bad request (missing `sandfs_id` or both
+`code` and `argv`, `code` with `argv`, reserved/invalid `env` key, non-absolute
+`cwd`, negative `timeout`/`lease_duration`, `lease_duration` above the cap,
+invalid JSON); `401` missing/invalid API key; `404` sandfs not found **or owned by
 another agent** (identical response by design); `409 SANDFS_NOT_ACTIVE` (the
 sandfs is mid template-swap or deletion — retryable); `409 SANDFS_FROZEN` (the
 sandfs is frozen for template capture — retryable); `413` body > 10 MB, or
-the wrapped command exceeds the single-op wire cap (see
+the wrapped command plus `env`/`cwd`/`argv` exceeds the single-op wire cap (see
 [size limits](#request-size-limits--timeouts-summary); over MCP this carries
 `error_code: EXEC_TOO_LARGE`); `502` RPC-level failure; `503` resilience error
 (retryable — see [Error model](#error-model)); `307` ownership redirect (see
@@ -130,7 +141,7 @@ curl -sS -X POST "$GW/agent/execute" \
 ```
 
 ```json
-{"stdout":"hello\n","exit_code":0,"status":"done",
+{"stdout":"hello\n","stdout_truncated":false,"stderr_truncated":false,"exit_code":0,"status":"done",
  "exec_duration_ns":412000,"sandlot_duration_ns":995000,"gateway_duration_ns":1120000}
 ```
 

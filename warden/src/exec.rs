@@ -144,6 +144,50 @@ pub(crate) fn predrop_parent_bounding_set() -> bool {
     true
 }
 
+/// Build the pre-fork Command for one exec spec: shell mode spawns
+/// `/bin/sh -c <command>`; argv mode spawns `argv[0]` directly (no shell).
+/// argv[0] is resolved by execvp INSIDE the chroot, after pre_exec — never
+/// pre-resolved or pre-opened by the warden parent, which would resolve on
+/// the wrong side of the chroot.
+///
+/// Environment: the fixed agent set is written first (apply_exec_env), then
+/// the request entries are merged over it via Command::envs — both are part
+/// of the execve envp, allocated before fork. Nothing is ever setenv'd in the
+/// warden process: it is PID 1 and serves every later tenant of this VM.
+fn build_exec_command(
+    spec: &ExecSpec,
+    stdout: std::process::Stdio,
+    stderr: std::process::Stdio,
+) -> Result<std::process::Command> {
+    let mut cmd = match &spec.argv {
+        Some(argv) => {
+            let prog = argv
+                .first()
+                .ok_or_else(|| anyhow!("exec argv must be non-empty"))?;
+            let mut c = std::process::Command::new(prog);
+            c.args(&argv[1..]);
+            c
+        }
+        None => {
+            let mut c = std::process::Command::new("/bin/sh");
+            c.arg("-c").arg(&spec.command);
+            c
+        }
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    // Env via execve envp (pre-fork); see apply_exec_env for the
+    // fork-safety rationale.
+    apply_exec_env(&mut cmd);
+    if !spec.env.is_empty() {
+        // The parser rejects the reserved keys and NUL; this merge only adds
+        // request entries to the child's environment.
+        cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
+    }
+    Ok(cmd)
+}
+
 /// Environment variables applied to every chrooted exec via Command::env (the
 /// envp of the execve — constructed BEFORE fork, so nothing here runs between
 /// fork and exec). They guide pip/npm/cargo/go to install into /home/agent,
@@ -172,6 +216,42 @@ fn apply_exec_env(cmd: &mut std::process::Command) {
         .env("GOPATH", "/home/agent/go");
 }
 
+/// Everything one exec needs, validated at the protocol boundary
+/// (raw_server::parse_exec_spec).
+///
+/// The zero value is the legacy behavior: `/bin/sh -c command` with the
+/// warden's fixed agent environment and cwd=/workspace. `argv` is mutually
+/// exclusive with a non-empty `command` (enforced by the parser); `env` is
+/// merged over the fixed environment pre-fork; `cwd`, when set, is applied
+/// with chdir(2) INSIDE the pre_exec chroot — never through
+/// `Command::current_dir`, which Rust's std applies BEFORE the pre_exec
+/// closure (i.e., before the chroot). A child that skipped the post-chroot
+/// chdir would keep a working directory outside its new root — the classic
+/// chroot-without-chdir escape.
+pub(crate) struct ExecSpec {
+    /// Shell-mode command (ignored when argv is set).
+    pub command: String,
+    /// Direct-exec mode: argv[0] is resolved inside the chroot.
+    pub argv: Option<Vec<String>>,
+    /// Per-request environment entries, merged over the fixed agent env.
+    pub env: Vec<(String, String)>,
+    /// Absolute working directory applied after chroot; None = WORKSPACE_DIR.
+    pub cwd: Option<String>,
+}
+
+impl ExecSpec {
+    /// Legacy shell-mode spec (tests and internal callers).
+    #[allow(dead_code)] // exercised by the unit tests and root-gated exec tests
+    pub(crate) fn shell(command: &str) -> Self {
+        ExecSpec {
+            command: command.to_string(),
+            argv: None,
+            env: Vec::new(),
+            cwd: None,
+        }
+    }
+}
+
 /// Result of a chrooted exec: raw stdout/stderr bytes + exit code.
 ///
 /// stdout/stderr are `Vec<u8>` (not `String`) so the raw vsock server writes
@@ -183,6 +263,10 @@ pub(crate) struct ExecResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub exit_code: u8,
+    /// The per-stream output cap (max_output_bytes) discarded bytes: the
+    /// corresponding buffer is a prefix of the command's output.
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
 }
 
 /// The outcome of a sync exec: either the command ran to completion (normal
@@ -259,6 +343,141 @@ unsafe fn migrate_self_cgroup(procs_path: Option<&std::ffi::CStr>) {
     }
 }
 
+/// `open_how` for openat2(2) (Linux 5.6+; the guest kernel is pinned modern).
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+/// openat2 resolution flags (include/uapi/linux/openat2.h).
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+const RESOLVE_IN_ROOT: u64 = 0x10;
+
+/// Open one absolute `cwd` as a directory INSIDE the current (already
+/// chrooted) root, refusing procfs magic links.
+///
+/// Why this is not a plain chdir(cwd): chroot(2) does NOT change the process
+/// cwd, and the exec child inherits the warden's cwd — the guest root, OUTSIDE
+/// the SandFS. An attacker-controlled chdir path would follow procfs magic
+/// links: `/proc/self/cwd` needs no capability at all, and `/proc/1/root`
+/// (PID 1's root = the guest root) is reachable while the child still holds
+/// the warden's inherited CAP_SYS_PTRACE before execve. Either leaves the
+/// process with a cwd outside its chroot — a full relative-path escape into
+/// the guest root. `RESOLVE_IN_ROOT` scopes resolution to the new root and
+/// clamps `..`; `RESOLVE_NO_MAGICLINKS` refuses /proc magic links while still
+/// allowing ordinary symlinks inside the SandFS.
+///
+/// Returns an O_PATH directory fd; the caller fchdir(2)s it and closes it.
+/// Raw syscalls only — async-signal-safe (runs between fork and exec).
+unsafe fn open_cwd_in_root(cwd: &std::ffi::CStr) -> std::io::Result<libc::c_int> {
+    let rootfd = libc::open(
+        c"/".as_ptr(),
+        libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+    );
+    if rootfd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+    };
+    let fd = libc::syscall(
+        libc::SYS_openat2,
+        rootfd,
+        cwd.as_ptr(),
+        &how as *const OpenHow,
+        std::mem::size_of::<OpenHow>(),
+    ) as libc::c_int;
+    let err = if fd < 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    libc::close(rootfd);
+    match err {
+        Some(e) => Err(e),
+        None => Ok(fd),
+    }
+}
+
+/// Set the calling thread's effective=permitted=inheritable capability sets
+/// to exactly `bits0|bits1` via capset(2). Raw syscall (async-signal-safe;
+/// the capctl crate allocates Error objects). Returns false on failure.
+unsafe fn set_process_caps(bits0: u32, bits1: u32) -> bool {
+    // struct cap_user_header_t { version: u32, pid: i32 }
+    // struct cap_user_data_t  { effective: u32, permitted: u32, inheritable: u32 }
+    // Version 3 (_LINUX_CAPABILITY_VERSION_3 = 0x20080522) takes two entries.
+    #[repr(C)]
+    struct CapUserHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let header = CapUserHeader {
+        version: 0x2008_0522,
+        pid: 0, // current thread
+    };
+    let data = [
+        CapUserData {
+            effective: bits0,
+            permitted: bits0,
+            inheritable: bits0,
+        },
+        CapUserData {
+            effective: bits1,
+            permitted: bits1,
+            inheritable: bits1,
+        },
+    ];
+    libc::syscall(
+        libc::SYS_capset,
+        &header as *const CapUserHeader as *const libc::c_void,
+        data.as_ptr() as *const libc::c_void,
+    ) >= 0
+}
+
+/// Allocate the parent-visible flag that records a default-cwd fallback, but
+/// only when debug records actually reach the drain (`debug_trace_enabled`,
+/// the process-wide gate the warden uses before building debug payloads). The
+/// child sets it in pre_exec with one relaxed atomic store
+/// (async-signal-safe, no allocation); the parent reads it after a successful
+/// spawn (the child has exec'd by then) and emits one debug line. At the
+/// default Info level the gate is one atomic load and nothing is allocated.
+fn cwd_fallback_flag(debug_enabled: bool) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    if debug_enabled {
+        Some(std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Emit the default-cwd fallback diagnostic after spawn. The flag is only
+/// present when debug logging is enabled, so the common path pays one
+/// `Option` check; the message has no format arguments.
+fn log_cwd_fallback(
+    logger: &slog::Logger,
+    flag: Option<&std::sync::atomic::AtomicBool>,
+) {
+    if let Some(f) = flag {
+        if f.load(std::sync::atomic::Ordering::Relaxed) {
+            debug!(
+                logger,
+                "default exec cwd /workspace unavailable; command runs in /"
+            );
+        }
+    }
+}
+
 /// Apply the chroot + security profile in pre_exec (after fork, before exec).
 ///
 /// This function is called inside the `pre_exec` closure of a `Command`. It
@@ -268,22 +487,36 @@ unsafe fn migrate_self_cgroup(procs_path: Option<&std::ffi::CStr>) {
 ///
 /// Sequence:
 ///   1. setsid()         — session + process group leader (isolation)
-///   2. chroot() + chdir — restrict filesystem access
+///   2. chroot() + chdir("/") — restrict filesystem access and NORMALIZE the
+///      inherited cwd (chroot does not change cwd; the child inherits the
+///      warden's cwd, which is outside the SandFS).
 ///   3. PR_SET_NO_NEW_PRIVS — block suid/cap re-acquisition
-///   4. Capability setup (profile-dependent):
-///      - Strict: PR_CAPBSET_DROP all 64 caps (bounding set = empty)
-///      - Install: PR_CAPBSET_DROP all except INSTALL_CAPS → capset(inheritable=baseline)
+///   4. Capability setup (profile-dependent), ALWAYS with an explicit capset
+///      that clears the live effective/permitted/inheritable sets:
+///      - Strict: PR_CAPBSET_DROP all caps (bounding set = empty) + capset(0)
+///      - Install: PR_CAPBSET_DROP all except INSTALL_CAPS + capset(baseline)
 ///        → PR_CAP_AMBIENT_RAISE for each baseline cap
-///   5. Install seccomp deny-list filter (identical deny list for both profiles;
+///      This must precede every attacker-influenced path resolution: the
+///      child otherwise inherits the warden's full PID-1 capability set
+///      (CAP_SYS_PTRACE included) until execve, and CAP_SYS_PTRACE bypasses
+///      PR_SET_DUMPABLE=0 on /proc/1/root.
+///   5. Resolve the requested cwd (openat2 RESOLVE_IN_ROOT|RESOLVE_NO_MAGICLINKS
+///      + fchdir) or the fixed default workspace. A plain chdir(attacker
+///      path) would follow procfs magic links (/proc/self/cwd needs no
+///      capability; /proc/1/root needs CAP_SYS_PTRACE) and leave the process
+///      with a cwd OUTSIDE its chroot.
+///   6. Install seccomp deny-list filter (identical deny list for both profiles;
 ///      see seccomp.rs DENY_SYSCALLS — the count is pinned by the filter-shape test)
 ///
 /// All operations use raw libc syscalls — async-signal-safe.
 unsafe fn apply_exec_profile(
     root_cstr: &std::ffi::CStr,
     workdir_cstr: &std::ffi::CStr,
+    cwd_cstr: Option<&std::ffi::CStr>,
     seccomp_filter: &[libc::sock_filter],
     profile: ExecProfile,
     cg_procs_cstr: Option<&std::ffi::CStr>,
+    cwd_fallback: Option<&std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<()> {
     // Close every inherited descriptor at exec time. CLOSE_RANGE_CLOEXEC
     // (NOT CLOSE_RANGE_UNSHARE, and not an immediate close) marks the CURRENT
@@ -338,11 +571,12 @@ unsafe fn apply_exec_profile(
     if libc::chroot(root_cstr.as_ptr()) != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    if libc::chdir(workdir_cstr.as_ptr()) != 0 {
-        // /workspace may not exist in old rootfs templates; fall back to /
-        if libc::chdir(c"/".as_ptr()) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+    // NORMALIZE the inherited cwd to the new root immediately. chroot(2)
+    // does not change cwd, and the child inherited the warden's cwd (the
+    // guest root, outside the SandFS): leaving it there is the classic
+    // chroot-without-chdir escape. Every later chdir starts from inside.
+    if libc::chdir(c"/".as_ptr()) != 0 {
+        return Err(std::io::Error::last_os_error());
     }
 
     // (Exec environment variables — HOME/PATH/PYTHONUSERBASE/etc. — are set
@@ -352,6 +586,15 @@ unsafe fn apply_exec_profile(
     // No new privileges: suid binaries cannot raise caps.
     crate::seccomp::set_no_new_privs()?;
 
+    // Capability setup (profile-dependent), with an EXPLICIT capset for BOTH
+    // profiles. PR_CAPBSET_DROP only constrains what execve() may grant; it
+    // does not remove the capabilities the child inherited from the warden.
+    // PID 1 carries the full init capability set (CAP_SYS_PTRACE included),
+    // and CAP_SYS_PTRACE bypasses the warden's PR_SET_DUMPABLE=0 — so any
+    // attacker-influenced path resolution below (cwd, and later execve's own
+    // resolution of a planted /bin/sh symlink or argv[0]) must run with these
+    // sets already cleared. FAIL CLOSED: a spawn that cannot shed caps must
+    // not run.
     match profile {
         ExecProfile::Strict => {
             if PARENT_CAP_BASELINE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -375,6 +618,12 @@ unsafe fn apply_exec_profile(
                         // best-effort: keep dropping the rest
                     }
                 }
+            }
+            // Clear the LIVE effective/permitted/inheritable sets. The
+            // bounding sweep above does not touch them, and it does not
+            // survive into pre_exec's path resolution.
+            if !set_process_caps(0, 0) {
+                return Err(std::io::Error::last_os_error());
             }
         }
         ExecProfile::Install => {
@@ -400,9 +649,10 @@ unsafe fn apply_exec_profile(
             // With the pre-drop the bounding set is already exactly the 10
             // retained caps — nothing to drop here.
 
-            // Set effective/permitted/inheritable to the 10 retained caps
-            // via capset(). This uses raw libc::syscall (async-signal-safe)
-            // rather than the capctl crate (which allocates Error objects).
+            // Set effective/permitted/inheritable to the 10 retained caps and
+            // FAIL CLOSED on error (no ambient caps means package installs
+            // would fail anyway; more importantly the inherited full set must
+            // not survive into path resolution).
             let mut bits0: u32 = 0; // caps 0-31
             let mut bits1: u32 = 0; // caps 32-63
             for &cap in INSTALL_CAPS {
@@ -412,55 +662,49 @@ unsafe fn apply_exec_profile(
                     bits1 |= 1u32 << (cap - 32);
                 }
             }
-            // struct cap_user_header_t { version: u32, pid: i32 }
-            // struct cap_user_data_t  { effective: u32, permitted: u32, inheritable: u32 }
-            // We use version 3 (LINUX_CAPABILITY_VERSION_3 = 0x20080522)
-            // which requires an array of 2 cap_user_data_t entries.
-            #[repr(C)]
-            struct CapUserHeader {
-                version: u32,
-                pid: i32,
+            if !set_process_caps(bits0, bits1) {
+                return Err(std::io::Error::last_os_error());
             }
-            #[repr(C)]
-            struct CapUserData {
-                effective: u32,
-                permitted: u32,
-                inheritable: u32,
+            // Raise each retained cap in the ambient set.
+            // PR_CAP_AMBIENT = 47, PR_CAP_AMBIENT_RAISE = 1.
+            // Ambient caps are automatically added to permitted and
+            // effective after execve(), even with NO_NEW_PRIVS.
+            // This is the key mechanism that makes package installation work
+            // under NO_NEW_PRIVS.
+            for &cap in INSTALL_CAPS {
+                let _ = libc::prctl(47, 1, cap as libc::c_ulong, 0, 0);
             }
-            let header = CapUserHeader {
-                version: 0x2008_0522, // _LINUX_CAPABILITY_VERSION_3
-                pid: 0,               // current thread
-            };
-            let data = [
-                CapUserData {
-                    effective: bits0,
-                    permitted: bits0,
-                    inheritable: bits0,
-                },
-                CapUserData {
-                    effective: bits1,
-                    permitted: bits1,
-                    inheritable: bits1,
-                },
-            ];
-            let rc = libc::syscall(
-                libc::SYS_capset,
-                &header as *const CapUserHeader as *const libc::c_void,
-                data.as_ptr() as *const libc::c_void,
-            );
-            if rc < 0 {
-                // capset failed — best-effort: continue without ambient caps.
-                // Package installation may fail, but the seccomp filter
-                // still provides the core isolation guarantee.
+        }
+    }
+
+    // Apply the requested cwd AFTER chroot and AFTER the capability drop. An
+    // explicit cwd is resolved with openat2 RESOLVE_IN_ROOT|RESOLVE_NO_MAGICLINKS
+    // (no procfs magic links, `..` clamped to the new root) and must exist —
+    // no silent fallback. The default /workspace is a fixed warden-chosen
+    // path; if it is absent the cwd stays at the normalized "/".
+    match cwd_cstr {
+        Some(c) => {
+            let fd = open_cwd_in_root(c)?;
+            let rc = libc::fchdir(fd);
+            let err = if rc != 0 {
+                Some(std::io::Error::last_os_error())
             } else {
-                // Raise each retained cap in the ambient set.
-                // PR_CAP_AMBIENT = 47, PR_CAP_AMBIENT_RAISE = 1.
-                // Ambient caps are automatically added to permitted and
-                // effective after execve(), even with NO_NEW_PRIVS.
-                // This is the key mechanism that makes package installation
-                // work under NO_NEW_PRIVS.
-                for &cap in INSTALL_CAPS {
-                    let _ = libc::prctl(47, 1, cap as libc::c_ulong, 0, 0);
+                None
+            };
+            libc::close(fd);
+            if let Some(e) = err {
+                return Err(e);
+            }
+        }
+        None => {
+            // /workspace may not exist (old rootfs templates) or may not be
+            // traversable by the now-capless child (an owner-x-less directory);
+            // the cwd stays at the normalized "/". Record it for the parent's
+            // debug diagnostic — one atomic store in pre_exec, no logging here
+            // (slog allocates and is not async-signal-safe).
+            if libc::chdir(workdir_cstr.as_ptr()) != 0 {
+                if let Some(f) = cwd_fallback {
+                    f.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
@@ -521,7 +765,7 @@ impl AgentService {
     // (e.g. `cat` of a non-UTF-8 file) is preserved byte-for-byte.
     pub(crate) async fn do_exec(
         logger: &slog::Logger,
-        command: &str,
+        spec: &ExecSpec,
         start: Instant,
         timeout: std::time::Duration,
         install_packages: bool,
@@ -531,7 +775,7 @@ impl AgentService {
         // against any root (tests use "/").
         let root_cstr =
             CString::new(crate::mount::MOUNT_POINT).expect("MOUNT_POINT is a valid CString");
-        Self::do_exec_rooted(&root_cstr, logger, command, start, timeout, install_packages).await
+        Self::do_exec_rooted(&root_cstr, logger, spec, start, timeout, install_packages).await
     }
 
     // Root-parameterized core of do_exec (see do_exec). Tests call this
@@ -540,7 +784,7 @@ impl AgentService {
     pub(crate) async fn do_exec_rooted(
         root: &std::ffi::CStr,
         logger: &slog::Logger,
-        command: &str,
+        spec: &ExecSpec,
         start: Instant,
         timeout: std::time::Duration,
         install_packages: bool,
@@ -549,15 +793,20 @@ impl AgentService {
         // CStrings built OUTSIDE pre_exec closure (no allocation after fork).
         let workdir_cstr =
             CString::new(crate::mount::WORKSPACE_DIR).expect("WORKSPACE_DIR is a valid CString");
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(command)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        // Env via execve envp (pre-fork); see apply_exec_env for the
-        // fork-safety rationale.
-        apply_exec_env(&mut cmd);
+        // The request cwd, when present, is validated (absolute, no NUL) by
+        // the protocol parser. Build its CString pre-fork; the pre_exec
+        // closure applies it after chroot (see apply_exec_profile).
+        let cwd_cstr = spec
+            .cwd
+            .as_deref()
+            .map(CString::new)
+            .transpose()
+            .map_err(|_| anyhow!("exec cwd contains a NUL byte"))?;
+        let mut cmd = build_exec_command(spec, std::process::Stdio::piped(), std::process::Stdio::piped())?;
+        // Fallback diagnostic state, allocated only at debug level. The child
+        // sets it in pre_exec; this thread reads it after a successful spawn.
+        let cwd_fallback = cwd_fallback_flag(crate::logging::debug_trace_enabled());
+        let cwd_fallback_for_child = cwd_fallback.clone();
         // seccomp filter built OUTSIDE the closure (no allocation after fork).
         let seccomp_filter = crate::seccomp::deny_filter();
         let root_cstr = root.to_owned();
@@ -582,7 +831,15 @@ impl AgentService {
         // worst case).
         unsafe {
             cmd.pre_exec(move || {
-                apply_exec_profile(&root_cstr, &workdir_cstr, &seccomp_filter, profile, None)
+                apply_exec_profile(
+                    &root_cstr,
+                    &workdir_cstr,
+                    cwd_cstr.as_deref(),
+                    &seccomp_filter,
+                    profile,
+                    None,
+                    cwd_fallback_for_child.as_deref(),
+                )
             });
         }
         // Spawn + register under the reaper lock: the reaper must never
@@ -615,6 +872,9 @@ impl AgentService {
             crate::signal::register_exit_waiter(pgid, exit_tx);
             (child, pgid, spawn_ms)
         };
+        // spawn() returned Ok: the child has exec'd, so its pre_exec (and the
+        // fallback store) completed. One atomic load unless debug is enabled.
+        log_cwd_fallback(logger, cwd_fallback.as_deref());
 
         // warden is PID 1 / a subreaper: the SIGCHLD handler reaps ANY child
         // via the central waitpid(-1) (signal.rs reap_one) and forwards
@@ -749,6 +1009,8 @@ impl AgentService {
                         stdout: out,
                         stderr: err,
                         exit_code: 0,
+                        stdout_truncated: out_trunc,
+                        stderr_truncated: err_trunc,
                     }),
                     spawn_ms,
                     wait_ms,
@@ -966,6 +1228,8 @@ async fn finish_sync_exec(
             stdout: out,
             stderr: err,
             exit_code,
+            stdout_truncated: out_trunc,
+            stderr_truncated: err_trunc,
         }),
         spawn_ms,
         wait_ms,
@@ -977,46 +1241,54 @@ async fn finish_sync_exec(
 // `impl AgentService` block valid.
 pub(crate) struct AgentService;
 
-/// Build a chrooted, setsid'd, seccomp+cap-dropped `/bin/sh -c command` with
-/// caller-supplied stdout/stderr targets. Used by start_exec (background) to
-/// hand the child the write end of the warden-side log relay pipe via
-/// inherited fds (Stdio::from(pipe write end)). do_exec (sync) builds its own
-/// Command directly with piped stdio so it can drain stdout/stderr into the
-/// response.
-/// Returns the spawned child + its pgid (== shell pid, since setsid makes it a
-/// session leader). The caller decides whether to wait (sync) or not (background).
+/// Build a chrooted, setsid'd, seccomp+cap-dropped child for one ExecSpec
+/// (shell or argv mode) with caller-supplied stdout/stderr targets. Used by
+/// start_exec (background) to hand the child the write end of the warden-side
+/// log relay pipe via inherited fds (Stdio::from(pipe write end)). do_exec
+/// (sync) builds its own Command with piped stdio so it can drain
+/// stdout/stderr into the response.
+/// Returns the spawned child (its pid == the session/pgid leader, since setsid
+/// makes it one). The caller decides whether to wait (sync) or not (background).
 fn spawn_chrooted_with(
-    command: &str,
+    spec: &ExecSpec,
     profile: ExecProfile,
     stdout: std::process::Stdio,
     stderr: std::process::Stdio,
     cg_procs_cstr: Option<CString>,
+    logger: &slog::Logger,
 ) -> Result<std::process::Child> {
     let root_cstr =
         std::ffi::CString::new(crate::mount::MOUNT_POINT).expect("MOUNT_POINT is a valid CString");
     let workdir_cstr =
         std::ffi::CString::new(crate::mount::WORKSPACE_DIR).expect("WORKSPACE_DIR is a valid CString");
-    let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(command)
-        .stdin(std::process::Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr);
-    // Same exec env as the sync path (pre-fork envp, see apply_exec_env).
-    apply_exec_env(&mut cmd);
+    let cwd_cstr = spec
+        .cwd
+        .as_deref()
+        .map(CString::new)
+        .transpose()
+        .map_err(|_| anyhow!("exec cwd contains a NUL byte"))?;
+    let mut cmd = build_exec_command(spec, stdout, stderr)?;
+    let cwd_fallback = cwd_fallback_flag(crate::logging::debug_trace_enabled());
+    let cwd_fallback_for_child = cwd_fallback.clone();
     let seccomp_filter = crate::seccomp::deny_filter();
     unsafe {
         cmd.pre_exec(move || {
             apply_exec_profile(
                 &root_cstr,
                 &workdir_cstr,
+                cwd_cstr.as_deref(),
                 &seccomp_filter,
                 profile,
                 cg_procs_cstr.as_deref(),
+                cwd_fallback_for_child.as_deref(),
             )
         });
     }
-    cmd.spawn().map_err(|e| anyhow!("spawn chrooted: {}", e))
+    let child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("spawn chrooted: {}", e))?;
+    log_cwd_fallback(logger, cwd_fallback.as_deref());
+    Ok(child)
 }
 
 /// Start a background exec: spawn the command chrooted, relay its stdout and
@@ -1047,7 +1319,7 @@ fn spawn_chrooted_with(
 /// needs direct filesystem access to the log.
 pub(crate) async fn start_exec(
     logger: &slog::Logger,
-    command: &str,
+    spec: &ExecSpec,
     agent_cgroup_path: Option<&str>,
     bg_execs: &std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, BgExec>>>,
     install_packages: bool,
@@ -1095,7 +1367,7 @@ pub(crate) async fn start_exec(
     // Spawn the ORIGINAL command (no shell-level `> log 2>&1` wrapping): the
     // redirect is done at the fd level by the inherited Stdio, so the command
     // string reaches the shell unmodified.
-    let mut child = spawn_chrooted_with(command, profile, stdout, stderr, cg_procs_cstr)?;
+    let mut child = spawn_chrooted_with(spec, profile, stdout, stderr, cg_procs_cstr, logger)?;
     let pgid = child.id() as i32;
     // Detach: drop the child handle WITHOUT waiting. The subreaper reaps it on
     // exit. stdout/stderr are None (inherited pipe fds, not piped through
@@ -1172,7 +1444,11 @@ pub(crate) async fn start_exec(
     // response; profiling sessions enable it with warden.log=debug.
     debug!(
         logger,
-        "start_exec: exec_id={} pgid={} cmd={:?}", exec_id, pgid, command
+        "start_exec: exec_id={} pgid={} cmd={:?} argv={:?}",
+        exec_id,
+        pgid,
+        spec.command,
+        spec.argv
     );
     Ok(exec_id)
 }
@@ -2685,7 +2961,7 @@ mod tests {
         let (outcome, _, _) = AgentService::do_exec_rooted(
             &host_root(),
             &logger,
-            "ulimit -v",
+            &ExecSpec::shell("ulimit -v"),
             Instant::now(),
             std::time::Duration::from_secs(10),
             false,
@@ -2714,7 +2990,7 @@ mod tests {
         let (outcome, _, _) = AgentService::do_exec_rooted(
             &host_root(),
             &logger,
-            "ulimit -v",
+            &ExecSpec::shell("ulimit -v"),
             Instant::now(),
             std::time::Duration::from_secs(10),
             false,
@@ -2737,10 +3013,12 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn strict_exec_child_bounding_set_is_empty() {
-        // The agent must exec with an EMPTY capability bounding set — the
-        // load-bearing guarantee behind "uid=0 with zero kernel capabilities"
-        // (execve recomputes permitted/effective from bounding + inheritable;
-        // empty bounding + empty inheritable + no file caps ⇒ zero caps).
+        // The agent must exec with an EMPTY capability bounding set AND an
+        // empty live effective set — the load-bearing guarantee behind
+        // "uid=0 with zero kernel capabilities". The live set matters in
+        // pre_exec too: the capset in apply_exec_profile runs BEFORE the cwd
+        // resolution and execve's own path walk, so an attacker-influenced
+        // path cannot use the inherited CAP_SYS_PTRACE to follow /proc/1/root.
         // Covers the fallback sweep path (no boot pre-drop — the test process
         // never predrops its own bounding set). The boot-predropped baseline
         // path runs the identical prctl loop over INSTALL_CAPS and is covered
@@ -2750,7 +3028,7 @@ mod tests {
         let (outcome, _, _) = AgentService::do_exec_rooted(
             &host_root(),
             &logger,
-            "grep CapBnd /proc/self/status",
+            &ExecSpec::shell("grep -E 'CapBnd|CapEff' /proc/self/status"),
             Instant::now(),
             std::time::Duration::from_secs(10),
             false,
@@ -2763,6 +3041,11 @@ mod tests {
                 assert!(
                     out.contains("CapBnd:\t0000000000000000"),
                     "strict exec child must have an empty bounding set, got: {}",
+                    out.trim()
+                );
+                assert!(
+                    out.contains("CapEff:\t0000000000000000"),
+                    "strict exec child must have an empty effective set, got: {}",
                     out.trim()
                 );
             }
@@ -2795,7 +3078,7 @@ mod tests {
         let (outcome, _, _) = AgentService::do_exec_rooted(
             &host_root(),
             &logger,
-            &cmd,
+            &ExecSpec::shell(&cmd),
             Instant::now(),
             std::time::Duration::from_secs(10),
             false,
@@ -2819,7 +3102,7 @@ mod tests {
         let res = AgentService::do_exec_rooted(
             &empty_root,
             &logger,
-            "true",
+            &ExecSpec::shell("true"),
             Instant::now(),
             std::time::Duration::from_secs(10),
             false,
@@ -2852,7 +3135,7 @@ mod tests {
         let (outcome, _, _) = AgentService::do_exec_rooted(
             &std::ffi::CString::new("/").unwrap(),
             &logger,
-            "echo $HOME; echo $PYTHONUSERBASE; echo X${WARDEN_TEST_ENV_LEAK}X; exit 42",
+            &ExecSpec::shell("echo $HOME; echo $PYTHONUSERBASE; echo X${WARDEN_TEST_ENV_LEAK}X; exit 42"),
             start,
             std::time::Duration::from_secs(10),
             false,
@@ -2885,6 +3168,184 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
+    async fn do_exec_rooted_cwd_env_and_argv() {
+        let _guard = proc_lock();
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let root = std::ffi::CString::new("/").unwrap();
+
+        // cwd is applied AFTER chroot, by the pre_exec closure: pwd must
+        // report the requested directory. (If it were applied via
+        // Command::current_dir, std would chdir before the closure and this
+        // assertion is the regression tripwire for the ordering.)
+        let spec = ExecSpec {
+            command: "pwd".to_string(),
+            argv: None,
+            env: Vec::new(),
+            cwd: Some("/tmp".to_string()),
+        };
+        let (outcome, _, _) = AgentService::do_exec_rooted(
+            &root,
+            &logger,
+            &spec,
+            Instant::now(),
+            std::time::Duration::from_secs(10),
+            false,
+        )
+        .await
+        .expect("cwd exec");
+        match outcome {
+            ExecOutcome::Done(r) => {
+                assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "/tmp");
+            }
+            ExecOutcome::TimedOut(_) => panic!("pwd must not time out"),
+        }
+
+        // Request env is merged over the fixed agent environment (pre-fork
+        // envp), and the fixed entries still exist.
+        let spec = ExecSpec {
+            command: "echo $GREETING $HOME".to_string(),
+            argv: None,
+            env: vec![("GREETING".to_string(), "hello".to_string())],
+            cwd: None,
+        };
+        let (outcome, _, _) = AgentService::do_exec_rooted(
+            &root,
+            &logger,
+            &spec,
+            Instant::now(),
+            std::time::Duration::from_secs(10),
+            false,
+        )
+        .await
+        .expect("env exec");
+        match outcome {
+            ExecOutcome::Done(r) => {
+                assert_eq!(
+                    String::from_utf8_lossy(&r.stdout).trim(),
+                    "hello /home/agent"
+                );
+            }
+            ExecOutcome::TimedOut(_) => panic!("echo must not time out"),
+        }
+
+        // argv mode spawns argv[0] directly — no shell. The `$GREETING`
+        // literal reaches echo unexpanded.
+        let spec = ExecSpec {
+            command: String::new(),
+            argv: Some(vec![
+                "/bin/echo".to_string(),
+                "$GREETING argv-mode".to_string(),
+            ]),
+            env: Vec::new(),
+            cwd: None,
+        };
+        let (outcome, _, _) = AgentService::do_exec_rooted(
+            &root,
+            &logger,
+            &spec,
+            Instant::now(),
+            std::time::Duration::from_secs(10),
+            false,
+        )
+        .await
+        .expect("argv exec");
+        match outcome {
+            ExecOutcome::Done(r) => {
+                assert_eq!(
+                    String::from_utf8_lossy(&r.stdout).trim(),
+                    "$GREETING argv-mode"
+                );
+            }
+            ExecOutcome::TimedOut(_) => panic!("echo must not time out"),
+        }
+
+        // An explicit cwd that does not exist fails the spawn — never a
+        // silent fallback to /workspace.
+        let spec = ExecSpec {
+            command: "true".to_string(),
+            argv: None,
+            env: Vec::new(),
+            cwd: Some("/definitely/not/a/dir".to_string()),
+        };
+        assert!(
+            AgentService::do_exec_rooted(
+                &root,
+                &logger,
+                &spec,
+                Instant::now(),
+                std::time::Duration::from_secs(10),
+                false,
+            )
+            .await
+            .is_err(),
+            "a missing explicit cwd must fail the spawn"
+        );
+
+        // Procfs magic links are NOT reachable cwds. /proc/self/cwd is the
+        // inherited (outside-the-root) cwd and needs no capability;
+        // /proc/1/root is PID 1's root and would be followable with the
+        // pre-capset CAP_SYS_PTRACE. openat2 RESOLVE_NO_MAGICLINKS must refuse
+        // both: a chdir through either leaves the process outside its chroot.
+        for bad in ["/proc/self/cwd", "/proc/1/root", "/proc/1/fd/1"] {
+            let spec = ExecSpec {
+                command: "true".to_string(),
+                argv: None,
+                env: Vec::new(),
+                cwd: Some(bad.to_string()),
+            };
+            assert!(
+                AgentService::do_exec_rooted(
+                    &root,
+                    &logger,
+                    &spec,
+                    Instant::now(),
+                    std::time::Duration::from_secs(10),
+                    false,
+                )
+                .await
+                .is_err(),
+                "cwd {bad} must be refused (magic link)"
+            );
+        }
+    }
+
+    /// The default-cwd fallback diagnostic exists only at debug level: the
+    /// flag must not be allocated (and the child must not store into it) on
+    /// the measured Info-level path.
+    #[test]
+    fn cwd_fallback_flag_only_when_debug_logging() {
+        assert!(cwd_fallback_flag(false).is_none());
+        let flag = cwd_fallback_flag(true).expect("debug builds the flag");
+        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// openat2 RESOLVE_IN_ROOT|RESOLVE_NO_MAGICLINKS semantics, unprivileged:
+    /// ordinary directories resolve; procfs magic links do not. This is the
+    /// gate that keeps a request cwd inside the exec chroot.
+    #[test]
+    fn open_cwd_in_root_refuses_magic_links() {
+        let ok = std::ffi::CString::new("/tmp").unwrap();
+        let fd = unsafe { open_cwd_in_root(&ok) }.expect("/tmp must resolve");
+        unsafe { libc::close(fd) };
+
+        for bad in ["/proc/self/cwd", "/proc/self/root", "/proc/1/root", "/proc/1/fd/1"] {
+            let c = std::ffi::CString::new(bad).unwrap();
+            assert!(
+                unsafe { open_cwd_in_root(&c) }.is_err(),
+                "{bad} must be refused (magic link)"
+            );
+        }
+
+        // `..` is clamped to the root, not an error.
+        let dotdot = std::ffi::CString::new("/../../tmp").unwrap();
+        let fd = unsafe { open_cwd_in_root(&dotdot) }.expect("/../../tmp resolves to /tmp");
+        unsafe { libc::close(fd) };
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn do_exec_rooted_timeout_kills_group() {
         let _guard = proc_lock();
         let logger = slog::Logger::root(slog::Discard, slog::o!());
@@ -2895,7 +3356,7 @@ mod tests {
         let (outcome, _, _) = AgentService::do_exec_rooted(
             &std::ffi::CString::new("/").unwrap(),
             &logger,
-            "echo started; sleep 30 & sleep 30",
+            &ExecSpec::shell("echo started; sleep 30 & sleep 30"),
             start,
             std::time::Duration::from_millis(700),
             false,
@@ -2928,7 +3389,7 @@ mod tests {
         let (outcome, _, _) = AgentService::do_exec_rooted(
             &std::ffi::CString::new("/").unwrap(),
             &logger,
-            "head -c 2097152 /dev/zero | tr '\\0' 'a'",
+            &ExecSpec::shell("head -c 2097152 /dev/zero | tr '\\0' 'a'"),
             start,
             std::time::Duration::from_secs(20),
             false,
@@ -2948,6 +3409,8 @@ mod tests {
                     r.stdout.windows(marker.len()).any(|w| w == marker),
                     "truncation marker missing"
                 );
+                assert!(r.stdout_truncated, "stdout_truncated must be set");
+                assert!(!r.stderr_truncated, "stderr was not truncated");
             }
             ExecOutcome::TimedOut(_) => panic!("command is fast; must not time out"),
         }
@@ -3035,7 +3498,7 @@ async fn pidfd_wait_no_fd_leak() {
         let (outcome, _, _) = AgentService::do_exec_rooted(
             &std::ffi::CString::new("/").unwrap(),
             &logger,
-            &format!("echo {}", i),
+            &ExecSpec::shell(&format!("echo {}", i)),
             Instant::now(),
             std::time::Duration::from_secs(10),
             false,
