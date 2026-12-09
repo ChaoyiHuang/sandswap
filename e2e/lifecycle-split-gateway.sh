@@ -58,6 +58,12 @@ tc_check_kvm
 # Fresh instance-id state: two colocated instances share /run/sandswap state
 # (recorded-PID discipline — never pgrep-based cleanup).
 tc_clean_environment
+# Stage the binaries/kernel/initramfs into $DEPLOY_DIR. This row starts its
+# own gateways/sandlots (not tc_start_*) and reads $DEPLOY_DIR directly, so it
+# must be self-contained: a preceding battery row's cleanup removes the staged
+# artifacts, and relying on that row's leftovers made this suite order-
+# dependent (and unreachable from --only).
+tc_deploy_artifacts
 
 log_section "Phase 1: etcd + two gateways + two sandlot instances"
 tc_ensure_etcd

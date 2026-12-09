@@ -56,6 +56,16 @@ Warden `max_file_read_bytes` / `max_body_len` ≥ 16 MB **and** both gRPC
 vsock layer. The HTTP body limit stays **50 MB** (never 16): a 16 MB binary
 write inflates to ~21 MB through base64+JSON.
 
+### 2.2.1 Exec extras share the single-op cap (`/agent/execute`)
+
+The gateway's exec wire gate counts the wrapped command **plus** `env`, `cwd`
+and `argv` against the same single-op cap (`max_file_op_data_bytes`); the
+warden independently bounds each field (per-field limits in the
+[agent API](../../reference/agent-api.md#post-agentexecute)). An exec field that
+bypassed the gate would breach the gRPC `max_msg_size` on Send and **close the
+node stream, killing every co-tenant in-flight command on that sandlot** —
+this is a cross-agent availability control, not merely a size check.
+
 ### 2.3 Timeout chain (sync exec)
 
 Gateway `-default-exec-timeout-sec` (30) < gateway `-max-exec-timeout-sec`

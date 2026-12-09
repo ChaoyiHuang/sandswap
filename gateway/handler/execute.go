@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -46,6 +47,112 @@ const DefaultMaxBackgroundLeaseSec = 60 * 60
 // payload is JSON-wrapped, so it is intentionally smaller than /agent/file).
 const MaxExecuteRequestBodyBytes = 10 << 20
 
+// Per-request exec-extras limits. The warden enforces the same bounds
+// independently (it treats its protocol peer as hostile); the gateway checks
+// them first so a bad request fails with a 400 before any node work.
+const (
+	maxExecEnvBytes    = 64 << 10 // encoded env blob (KEY=VALUE, NUL-separated)
+	maxExecEnvEntries  = 1024
+	maxExecCwdBytes    = 4096
+	maxExecArgvBytes   = 8 << 20
+	maxExecArgvEntries = 8192
+)
+
+// reservedExecEnvKeys are warden policy, not security controls: the exec
+// environment is fixed by the warden's apply_exec_env (they guide pip/npm/
+// cargo/go into the persistent /home/agent). A per-request override would
+// silently change the sandbox contract, so a request that tries is refused
+// with a named 400 rather than silently ignored.
+var reservedExecEnvKeys = map[string]struct{}{
+	"HOME":              {},
+	"PATH":              {},
+	"PYTHONUSERBASE":    {},
+	"npm_config_prefix": {},
+	"CARGO_HOME":        {},
+	"GOPATH":            {},
+}
+
+// validExecEnvKey reports whether k matches [A-Za-z_][A-Za-z0-9_]* — the
+// portable environment-variable name charset. Pure and allocation-free.
+func validExecEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		switch {
+		case c == '_':
+		case c >= 'A' && c <= 'Z':
+		case c >= 'a' && c <= 'z':
+		case c >= '0' && c <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validateExecExtras validates env/cwd/argv before any node resources are
+// acquired. It is defense in depth, not the isolation boundary: the warden
+// re-validates everything it receives. Returns *execHTTPError (400).
+func validateExecExtras(env map[string]string, cwd string, argv []string) error {
+	bad := func(msg string) error { return &execHTTPError{code: http.StatusBadRequest, msg: msg} }
+
+	if len(env) > maxExecEnvEntries {
+		return bad(fmt.Sprintf("env has %d entries; maximum is %d", len(env), maxExecEnvEntries))
+	}
+	total := 0
+	for k, v := range env {
+		if !validExecEnvKey(k) {
+			return bad(fmt.Sprintf("invalid env key %q (must match [A-Za-z_][A-Za-z0-9_]*)", k))
+		}
+		if _, reserved := reservedExecEnvKeys[k]; reserved {
+			return bad(fmt.Sprintf("env key %q is reserved by the sandbox environment and cannot be overridden", k))
+		}
+		if strings.ContainsRune(k, 0) || strings.ContainsRune(v, 0) {
+			return bad(fmt.Sprintf("env %q contains a NUL byte", k))
+		}
+		// '=' plus a NUL separator (the last NUL is absent, so this is one
+		// byte conservative — the encoded blob never exceeds this count).
+		total += len(k) + len(v) + 2
+		if total > maxExecEnvBytes {
+			return bad(fmt.Sprintf("env exceeds the %d-byte limit", maxExecEnvBytes))
+		}
+	}
+
+	if cwd != "" {
+		if len(cwd) > maxExecCwdBytes {
+			return bad(fmt.Sprintf("cwd exceeds the %d-byte limit", maxExecCwdBytes))
+		}
+		if !strings.HasPrefix(cwd, "/") {
+			return bad("cwd must be an absolute path")
+		}
+		if strings.ContainsRune(cwd, 0) {
+			return bad("cwd contains a NUL byte")
+		}
+	}
+
+	if len(argv) > 0 {
+		if len(argv) > maxExecArgvEntries {
+			return bad(fmt.Sprintf("argv has %d elements; maximum is %d", len(argv), maxExecArgvEntries))
+		}
+		total := 0
+		for i, a := range argv {
+			if a == "" {
+				return bad(fmt.Sprintf("argv[%d] is empty", i))
+			}
+			if strings.ContainsRune(a, 0) {
+				return bad(fmt.Sprintf("argv[%d] contains a NUL byte", i))
+			}
+			total += len(a) + 1
+			if total > maxExecArgvBytes {
+				return bad(fmt.Sprintf("argv exceeds the %d-byte limit", maxExecArgvBytes))
+			}
+		}
+	}
+	return nil
+}
+
 // MaxBackgroundLeaseSecCap is the representable ceiling for the bg lease cap:
 // the request path converts the cap to milliseconds in a uint32, so a cap above
 // this many seconds would silently wrap. cmd/main.go rejects startup configs
@@ -66,13 +173,20 @@ var opDebug atomic.Bool
 func SetDebugLogging(on bool) { opDebug.Store(on) }
 
 // ExecuteRequest is the request body for POST /agent/execute.
+//
+// Code and Argv are mutually exclusive: exactly one of them is required.
+// Language only applies to Code (it selects the interpreter prefix the
+// gateway wraps around the code); Argv is executed without a shell.
 type ExecuteRequest struct {
-	SandfsID      string `json:"sandfs_id"` // SandFS instance (required — no implicit default)
-	Code          string `json:"code"`
-	Language      string `json:"language"`                 // "python", "shell", "node", etc.
-	Timeout       int    `json:"timeout,omitempty"`        // seconds; sync command timeout (0 = gateway default)
-	Background    bool   `json:"background,omitempty"`     // true = start as background exec, return exec_id
-	LeaseDuration int    `json:"lease_duration,omitempty"` // seconds; background exec VM hold (0 = the configured -max-background-lease-sec cap)
+	SandfsID      string            `json:"sandfs_id"` // SandFS instance (required — no implicit default)
+	Code          string            `json:"code"`
+	Language      string            `json:"language"`                 // "python", "shell", "node", etc.
+	Env           map[string]string `json:"env,omitempty"`            // per-command env merged over the fixed agent env
+	Cwd           string            `json:"cwd,omitempty"`            // absolute dir inside the sandbox (default /workspace)
+	Argv          []string          `json:"argv,omitempty"`           // direct exec vector (no shell); exclusive with Code
+	Timeout       int               `json:"timeout,omitempty"`        // seconds; sync command timeout (0 = gateway default)
+	Background    bool              `json:"background,omitempty"`     // true = start as background exec, return exec_id
+	LeaseDuration int               `json:"lease_duration,omitempty"` // seconds; background exec VM hold (0 = the configured -max-background-lease-sec cap)
 }
 
 // ExecuteResponse is the response body for POST /agent/execute.
@@ -83,6 +197,8 @@ type ExecuteResponse struct {
 	Error             string `json:"error,omitempty"`
 	ExecID            string `json:"exec_id,omitempty"`             // background only
 	Status            string `json:"status,omitempty"`              // "done"|"running"|"timed_out"|"killed"|"not_found"|"expired"
+	StdoutTruncated   bool   `json:"stdout_truncated"`              // true = stdout is a prefix of the command output (warden output cap)
+	StderrTruncated   bool   `json:"stderr_truncated"`              // true = stderr is a prefix of the command output (warden output cap)
 	ExecDurationNs    uint64 `json:"exec_duration_ns,omitempty"`    // warden: full exec() call (warm) / warden total incl. mount (cold)
 	SandlotDurationNs uint64 `json:"sandlot_duration_ns,omitempty"` // sandlot: dispatch-to-response (ns)
 	GatewayDurationNs uint64 `json:"gateway_duration_ns,omitempty"` // gateway: E2E elapsed time (ns)
@@ -314,6 +430,8 @@ type ExecuteDirectResult struct {
 	Stdout            string
 	Stderr            string
 	ExitCode          int
+	StdoutTruncated   bool
+	StderrTruncated   bool
 	ExecID            string
 	Status            string
 	ExecDurationNs    uint64
@@ -340,8 +458,14 @@ func (h *ExecuteHandler) ExecuteDirect(ctx context.Context, apiKey string, req E
 	// Reject values above the configured cap up front, before any
 	// ownership/mountLock/node resources are acquired (a later reject would
 	// leak the held mountLock).
-	if req.Code == "" {
-		return nil, &execHTTPError{code: http.StatusBadRequest, msg: "code is required"}
+	if len(req.Argv) == 0 && req.Code == "" {
+		return nil, &execHTTPError{code: http.StatusBadRequest, msg: "code or argv is required"}
+	}
+	if len(req.Argv) > 0 && req.Code != "" {
+		return nil, &execHTTPError{code: http.StatusBadRequest, msg: "argv and code are mutually exclusive"}
+	}
+	if err := validateExecExtras(req.Env, req.Cwd, req.Argv); err != nil {
+		return nil, err
 	}
 	if req.Timeout < 0 {
 		return nil, &execHTTPError{code: http.StatusBadRequest, msg: "timeout must be >= 0"}
@@ -612,6 +736,9 @@ func (h *ExecuteHandler) executeAdmitted(ctx context.Context, identity *Resolved
 		VolumePath:      identity.RootFSPath,
 		VolumeEpoch:     identity.VolumeEpoch,
 		Command:         command,
+		Env:             req.Env,
+		Cwd:             req.Cwd,
+		Argv:            req.Argv,
 		Background:      req.Background,
 		TimeoutMs:       timeoutMs,
 		LeaseDurationMs: leaseMs,
@@ -802,6 +929,8 @@ func (h *ExecuteHandler) executeAdmitted(ctx context.Context, identity *Resolved
 		Stdout:            execRes.Stdout,
 		Stderr:            execRes.Stderr,
 		ExitCode:          execRes.ExitCode,
+		StdoutTruncated:   execRes.StdoutTruncated,
+		StderrTruncated:   execRes.StderrTruncated,
 		ExecID:            execRes.ExecID,
 		Status:            execRes.Status,
 		ExecDurationNs:    execRes.ExecDurationNs,
@@ -1068,6 +1197,8 @@ func (h *ExecuteHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Stdout:            result.Stdout,
 		Stderr:            result.Stderr,
 		ExitCode:          result.ExitCode,
+		StdoutTruncated:   result.StdoutTruncated,
+		StderrTruncated:   result.StderrTruncated,
 		ExecID:            result.ExecID,
 		Status:            result.Status,
 		ExecDurationNs:    result.ExecDurationNs,
@@ -1335,14 +1466,32 @@ func (h *ExecuteHandler) HandleExecKill(w http.ResponseWriter, r *http.Request) 
 // (4xx): HTTP renders the 413, MCP a structured tool error (error_code
 // EXEC_TOO_LARGE, retryable:false).
 func prepareExecCommand(req ExecuteRequest) (string, error) {
-	// Cheap lower bound first: the wrap is never shorter than the code, so an
-	// oversize code is refused without allocating the wrapped copy.
-	if len(req.Code) > maxFileOpDataBytes {
-		return "", commandTooLargeErr(len(req.Code))
+	command := ""
+	if len(req.Argv) == 0 {
+		// Cheap lower bound first: the wrap is never shorter than the code, so
+		// an oversize code is refused without allocating the wrapped copy.
+		// argv mode (handled below) spawns no shell, so there is nothing to wrap.
+		if len(req.Code) > maxFileOpDataBytes {
+			return "", commandTooLargeErr(len(req.Code))
+		}
+		command = wrapCommand(req.Language, req.Code)
 	}
-	command := wrapCommand(req.Language, req.Code)
-	if len(command) > maxFileOpDataBytes {
-		return "", commandTooLargeErr(len(command))
+	// Every exec field rides ONE gRPC message and then ONE warden vsock frame.
+	// An oversize field breaches the stream message limit on Send, which CLOSES
+	// the node stream and kills every co-tenant in-flight command on that
+	// sandlot (see the comment above prepareExecCommand). Count the command plus
+	// env/cwd/argv together so the new fields cannot reopen that path.
+	total := len(command) + len(req.Cwd)
+	for k, v := range req.Env {
+		// '=' plus the NUL separator in the warden encoding (one byte
+		// conservative: the final separator is absent).
+		total += len(k) + len(v) + 2
+	}
+	for _, a := range req.Argv {
+		total += len(a) + 1 // NUL separator (one byte conservative)
+	}
+	if total > maxFileOpDataBytes {
+		return "", commandTooLargeErr(total)
 	}
 	return command, nil
 }

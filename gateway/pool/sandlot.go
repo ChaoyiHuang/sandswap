@@ -31,11 +31,18 @@ var ErrNoAvailableSandbox = errors.New("no available sandbox on node")
 // Under delegation the gateway addresses the workload by sandfs_id and selects a
 // NODE; sandlot resolves the sandfs to a VM locally.
 type ExecRequest struct {
-	NodeAddr        string
-	SandfsID        string
-	AgentID         string // authenticated agent identity; forwarded to sandlot for the egress identity binding
-	VolumePath      string
-	Command         string
+	NodeAddr   string
+	SandfsID   string
+	AgentID    string // authenticated agent identity; forwarded to sandlot for the egress identity binding
+	VolumePath string
+	Command    string
+	// Env is merged over the warden's fixed agent environment; Cwd is an
+	// absolute directory applied inside the chroot; Argv selects direct-exec
+	// mode (mutually exclusive with a non-empty Command). All three are
+	// validated by the gateway before dispatch.
+	Env             map[string]string
+	Cwd             string
+	Argv            []string
 	Background      bool   // true = start_exec, return immediately with ExecID
 	TimeoutMs       uint32 // 0 = warden default (sync only)
 	LeaseDurationMs uint32 // 0 = default sticky lease (background only)
@@ -59,12 +66,17 @@ type ExecRequest struct {
 // ExecResult carries the reply. For sync exec: Stdout + Stderr + ExitCode + Status
 // ("done"|"timed_out'). For background exec: ExecID + Status="running".
 type ExecResult struct {
-	Stdout         string
-	Stderr         string // command stderr (sync exec only)
-	ExitCode       int
-	ExecID         string
-	Status         string // "done" | "running" | "timed_out" | "killed" | "not_found" | "expired"
-	ExecDurationNs uint64 // warden monotonic: full exec() call (warm sync); warden-side
+	Stdout   string
+	Stderr   string // command stderr (sync exec only)
+	ExitCode int
+	// StdoutTruncated / StderrTruncated report that the warden's per-stream
+	// output cap discarded bytes, so the corresponding field is a prefix.
+	// Only meaningful for sync exec; false for background ops and errors.
+	StdoutTruncated bool
+	StderrTruncated bool
+	ExecID          string
+	Status          string // "done" | "running" | "timed_out" | "killed" | "not_found" | "expired"
+	ExecDurationNs  uint64 // warden monotonic: full exec() call (warm sync); warden-side
 	//                  total mount+exec (cold MountRootfsAndExecute); unmount elapsed time
 	SandlotDurationNs uint64 // sandlot monotonic: dispatch-to-response (ns)
 	// Spec is the actual VM spec that served the mount: the gateway

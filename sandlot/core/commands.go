@@ -1058,7 +1058,7 @@ func (h *Handler) handleMountRootfsAndExecute(ctx context.Context, cmd *pb.VMCom
 				h.scheduleDirtyVMDestroy(state, "warm async op without a recorded mount identity")
 				return &pb.CommandResponse{CommandId: cmd.CommandId, Success: false, Error: "mount identity not recorded — retry"}
 			}
-			execID, aerr := agt.AsyncExec(req.Command, req.InstallPackages, mountedID)
+			execID, aerr := agt.AsyncExec(req.Command, execSpec(req), req.InstallPackages, mountedID)
 			done(isWardenTransportErr(aerr))
 			if aerr != nil {
 				return &pb.CommandResponse{CommandId: cmd.CommandId, Success: false, Error: fmt.Sprintf("warden async_exec: %v", aerr)}
@@ -1091,7 +1091,7 @@ func (h *Handler) handleMountRootfsAndExecute(ctx context.Context, cmd *pb.VMCom
 			}
 			return &pb.CommandResponse{CommandId: cmd.CommandId, Success: false, Error: fmt.Sprintf("warden get: %v", err)}
 		}
-		execID, mountedB, aerr := agt.MountAndAsyncExec(alias, "/mnt/rootfs", req.Command, req.InstallPackages, req.VolumeMode)
+		execID, mountedB, aerr := agt.MountAndAsyncExec(alias, "/mnt/rootfs", req.Command, execSpec(req), req.InstallPackages, req.VolumeMode)
 		transport := isWardenTransportErr(aerr)
 		done(transport)
 		if errors.Is(aerr, warden.ErrMountTargetNotExported) {
@@ -1193,7 +1193,7 @@ func (h *Handler) handleMountRootfsAndExecute(ctx context.Context, cmd *pb.VMCom
 			h.scheduleDirtyVMDestroy(state, "warm exec without a recorded mount identity")
 			return &pb.CommandResponse{CommandId: cmd.CommandId, Success: false, Error: "mount identity not recorded — retry"}
 		}
-		stdout, stderr, exitCode, status, execDurationNs, xerr := agt.ExecWorkspace(req.Command, timeout, req.InstallPackages, mountedID)
+		stdout, stderr, exitCode, status, execDurationNs, stdoutTrunc, stderrTrunc, xerr := agt.ExecWorkspace(req.Command, execSpec(req), timeout, req.InstallPackages, mountedID)
 		done(isWardenTransportErr(xerr))
 		if xerr != nil {
 			return &pb.CommandResponse{CommandId: cmd.CommandId, Success: false, Error: fmt.Sprintf("warden exec: %v", xerr)}
@@ -1208,6 +1208,8 @@ func (h *Handler) handleMountRootfsAndExecute(ctx context.Context, cmd *pb.VMCom
 			Spec:              state.SpecID,
 			Stdout:            sanitizeExecOutput(stdout),
 			Stderr:            sanitizeExecOutput(stderr),
+			StdoutTruncated:   stdoutTrunc,
+			StderrTruncated:   stderrTrunc,
 			ExitCode:          int32(exitCode),
 			Status:            status,
 			ExecDurationNs:    execDurationNs,
@@ -1217,7 +1219,7 @@ func (h *Handler) handleMountRootfsAndExecute(ctx context.Context, cmd *pb.VMCom
 
 	// Cold: ONE-RTT mount + exec combined RPC — no lock held across the exec
 	// wait (see ensureSwitchReady for the locking rationale).
-	stdout, stderr, exitCode, status, execDurationNs, mountedB, xerr := agt.MountAndExec(alias, "/mnt/rootfs", req.Command, timeout, req.InstallPackages, req.VolumeMode)
+	stdout, stderr, exitCode, status, execDurationNs, mountedB, stdoutTrunc, stderrTrunc, xerr := agt.MountAndExec(alias, "/mnt/rootfs", req.Command, execSpec(req), timeout, req.InstallPackages, req.VolumeMode)
 	transport := isWardenTransportErr(xerr)
 	done(transport)
 	if errors.Is(xerr, warden.ErrMountTargetNotExported) {
@@ -1277,11 +1279,30 @@ func (h *Handler) handleMountRootfsAndExecute(ctx context.Context, cmd *pb.VMCom
 		Spec:              state.SpecID,
 		Stdout:            sanitizeExecOutput(stdout),
 		Stderr:            sanitizeExecOutput(stderr),
+		StdoutTruncated:   stdoutTrunc,
+		StderrTruncated:   stderrTrunc,
 		ExitCode:          int32(exitCode),
 		Status:            status,
 		ExecDurationNs:    execDurationNs,
 		SandlotDurationNs: sandlotDurationNs,
 	}
+}
+
+// execSpec converts the wire's structured exec extras into the warden client
+// form. Duplicate env keys cannot occur on the gateway path (the gateway
+// decodes a JSON object); on a direct proto caller the last entry wins, the
+// same semantics as the warden's envp merge.
+func execSpec(req *pb.MountRootfsAndExecute) warden.ExecSpec {
+	spec := warden.ExecSpec{Cwd: req.GetCwd(), Argv: req.GetArgv()}
+	if len(req.GetEnv()) > 0 {
+		spec.Env = make(map[string]string, len(req.GetEnv()))
+		for _, e := range req.GetEnv() {
+			if e != nil {
+				spec.Env[e.Key] = e.Value
+			}
+		}
+	}
+	return spec
 }
 
 // handleStatusExec polls a background exec's liveness + log tail. The warden

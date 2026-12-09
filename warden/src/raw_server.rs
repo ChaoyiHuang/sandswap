@@ -131,6 +131,52 @@ const IDX_EXEC_VOLUME: usize = 3;
 const IDX_ASYNC_EXEC_VOLUME: usize = 2;
 const IDX_FILE_VOLUME: usize = 5;
 
+// Per-request exec extras (appended AFTER the mounted-volume identity, so the
+// existing identity positions never move). The layout is pinned on both sides
+// (sandlot/warden/client.go):
+//   OP_EXEC:                  4 env, 5 cwd, 6 argv
+//   OP_ASYNC_EXEC:            3 env, 4 cwd, 5 argv
+//   OP_MOUNT_AND_EXEC:        7 env, 8 cwd, 9 argv
+//   OP_MOUNT_AND_ASYNC_EXEC:  6 env, 7 cwd, 8 argv
+// env/argv are NUL-separated blobs; cwd is an absolute path. An absent field
+// reads as empty, so an old sandlot that never sets them keeps working.
+const IDX_EXEC_ENV: usize = 4;
+const IDX_EXEC_CWD: usize = 5;
+const IDX_EXEC_ARGV: usize = 6;
+const IDX_ASYNC_EXEC_ENV: usize = 3;
+const IDX_ASYNC_EXEC_CWD: usize = 4;
+const IDX_ASYNC_EXEC_ARGV: usize = 5;
+const IDX_MOUNT_EXEC_ENV: usize = 7;
+const IDX_MOUNT_EXEC_CWD: usize = 8;
+const IDX_MOUNT_EXEC_ARGV: usize = 9;
+const IDX_MOUNT_ASYNC_EXEC_ENV: usize = 6;
+const IDX_MOUNT_ASYNC_EXEC_CWD: usize = 7;
+const IDX_MOUNT_ASYNC_EXEC_ARGV: usize = 8;
+
+// Exec-extra limits. The gateway enforces the same bounds first; the warden
+// re-validates because the protocol peer is assumed hostile (the gateway and
+// sandlot are separate processes, and any peer that reaches the port with the
+// session key can send arbitrary fields).
+const MAX_EXEC_ENV_BYTES: usize = 64 * 1024;
+const MAX_EXEC_ENV_ENTRIES: usize = 1024;
+const MAX_EXEC_CWD_BYTES: usize = 4096;
+const MAX_EXEC_ARGV_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EXEC_ARGV_ENTRIES: usize = 8192;
+
+/// Warden-policy environment keys a request may not override
+/// (apply_exec_env's fixed agent environment). They are not security controls
+/// — the agent can still set them through a shell preamble — but silently
+/// diverging from the documented sandbox environment is worse than a named
+/// refusal.
+const RESERVED_ENV_KEYS: [&str; 6] = [
+    "HOME",
+    "PATH",
+    "PYTHONUSERBASE",
+    "npm_config_prefix",
+    "CARGO_HOME",
+    "GOPATH",
+];
+
 /// Name of the warm-op refusal when the request's mounted-volume identity does
 /// not match the volume the warden actually holds. Carried as the leading
 /// token of the transport-error message — the named outcome an operator greps
@@ -396,6 +442,15 @@ impl Drop for ConnGuard {
 pub(crate) const CODE_OK: u8 = 0; // success; for sync exec, exit_code holds the real code
 pub(crate) const CODE_APP_ERROR: u8 = 1; // business failure (FileOp ENOENT, MemStats unreadable); VM healthy
 pub(crate) const CODE_TRANSPORT_ERROR: u8 = 2; // handler/transport/protocol error; sandlot invalidates the connection
+
+// Response header flag bits (header byte 7, formerly reserved). Set on a sync
+// exec response when the per-stream output cap (max_output_bytes) discarded
+// bytes, so the corresponding response segment is a prefix of the command's
+// output. Informational and deliberately outside the header tag, exactly as
+// the reserved byte was: it annotates already-authenticated bytes and cannot
+// change the output, the exit code, or the mounted identity.
+pub(crate) const RESP_FLAG_STDOUT_TRUNCATED: u8 = 1 << 0;
+pub(crate) const RESP_FLAG_STDERR_TRUNCATED: u8 = 1 << 1;
 pub(crate) const CODE_BG_RUNNING: u8 = 3; // status_exec: background exec still running
 pub(crate) const CODE_BG_KILLED: u8 = 4; // status_exec/kill_exec: killed by the agent
 pub(crate) const CODE_BG_NOT_FOUND: u8 = 5; // status_exec/kill_exec: exec_id not in registry
@@ -780,6 +835,9 @@ struct Response {
     /// Process exit code for sync exec on CODE_OK (0–255, 128+signum for signal
     /// death). 0 for all other ops and for non-OK codes.
     exit_code: u8,
+    /// Header flag byte (RESP_FLAG_*): sync-exec output truncation. 0 for every
+    /// other op and every error response.
+    flags: u8,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     /// Mounted-volume identity (basename, e.g. "sf-a51f3c2d9e...") — the exclusive-
@@ -802,6 +860,7 @@ impl Response {
             version: PROTOCOL_VERSION,
             code: CODE_OK,
             exit_code: 0,
+            flags: 0,
             stdout: Vec::new(),
             stderr: Vec::new(),
             mounted: Vec::new(),
@@ -809,11 +868,12 @@ impl Response {
         }
     }
     /// ok_exec is CODE_OK with a real process exit code (sync exec done path).
-    fn ok_exec(exit_code: u8, stdout: Vec<u8>, stderr: Vec<u8>, exec_duration_ns: u64) -> Self {
+    fn ok_exec(exit_code: u8, stdout: Vec<u8>, stderr: Vec<u8>, flags: u8, exec_duration_ns: u64) -> Self {
         Response {
             version: PROTOCOL_VERSION,
             code: CODE_OK,
             exit_code,
+            flags,
             stdout,
             stderr,
             mounted: Vec::new(),
@@ -828,6 +888,7 @@ impl Response {
             version: PROTOCOL_VERSION,
             code: CODE_OK,
             exit_code: 0,
+            flags: 0,
             stdout: Vec::new(),
             stderr: Vec::new(),
             mounted: Vec::new(),
@@ -842,6 +903,7 @@ impl Response {
             version: PROTOCOL_VERSION,
             code: CODE_TRANSPORT_ERROR,
             exit_code: 0,
+            flags: 0,
             stdout: Vec::new(),
             stderr: format!("{}: {}", what, e).into_bytes(),
             mounted: Vec::new(),
@@ -858,6 +920,7 @@ impl Response {
             version: PROTOCOL_VERSION,
             code: CODE_APP_ERROR,
             exit_code: 0,
+            flags: 0,
             stdout: format!("{}: {}", what, e).into_bytes(),
             stderr: Vec::new(),
             mounted: Vec::new(),
@@ -872,6 +935,7 @@ impl Response {
             version: PROTOCOL_VERSION,
             code,
             exit_code: 0,
+            flags: 0,
             stdout: format!("{}: {}", what, e).into_bytes(),
             stderr: Vec::new(),
             mounted: Vec::new(),
@@ -1106,7 +1170,7 @@ fn verify_body_mac_with_key(
 }
 
 /// Write one response frame (60-byte header):
-/// [u32 magic][u8 version][u8 code][u8 exit_code][u8 reserved][u32 stdout_len][u32 stderr_len][u64 exec_duration_ns][u32 mounted_len][u8 tag[32]][stdout][stderr][mounted][mounted_mac[32]]
+/// [u32 magic][u8 version][u8 code][u8 exit_code][u8 flags][u32 stdout_len][u32 stderr_len][u64 exec_duration_ns][u32 mounted_len][u8 tag[32]][stdout][stderr][mounted][mounted_mac[32]]
 ///
 /// The trailing mounted_mac is a keyed MAC over the mounted bytes, bound to the
 /// request nonce: the header tag authenticates the mounted LENGTH before any
@@ -1127,7 +1191,7 @@ fn encode_response_header(resp: &Response, nonce: &[u8; NONCE_LEN]) -> [u8; RESP
     hdr[4] = resp.version;
     hdr[5] = resp.code;
     hdr[6] = resp.exit_code;
-    hdr[7] = 0; // reserved
+    hdr[7] = resp.flags; // RESP_FLAG_* (formerly reserved)
     let stdout_len = resp.stdout.len() as u32;
     let stderr_len = resp.stderr.len() as u32;
     let mounted_len = resp.mounted.len() as u32;
@@ -1232,13 +1296,156 @@ fn validate_mount_point(mp: &str) -> bool {
     mp == crate::mount::MOUNT_POINT
 }
 
-/// Mount-only request: an OP_MOUNT_AND_EXEC whose command is EMPTY asks the
-/// warden to establish the mount and nothing else (the cold FileOp path —
-/// sandlot's ensureMounted; see the dispatch branch). Whitespace is NOT
-/// mount-only: a blank-but-nonempty string is still a real shell command.
+/// Mount-only request: an OP_MOUNT_AND_EXEC with NO exec spec at all — empty
+/// command, no argv, no env, no cwd — asks the warden to establish the mount
+/// and nothing else (the cold FileOp path — sandlot's ensureMounted; see the
+/// dispatch branch). Whitespace is NOT mount-only: a blank-but-nonempty
+/// string is still a real shell command. Env/cwd alone also mean "run a
+/// command": silently ignoring them would be worse than the (empty) exec.
 /// Extracted as a pure function so the semantics boundary is unit-testable.
-fn is_mount_only(command: &str) -> bool {
-    command.is_empty()
+fn is_mount_only(spec: &crate::exec::ExecSpec) -> bool {
+    spec.command.is_empty()
+        && spec.argv.is_none()
+        && spec.env.is_empty()
+        && spec.cwd.is_none()
+}
+
+/// Portable environment-variable name charset: [A-Za-z_][A-Za-z0-9_]*.
+fn valid_exec_env_key(k: &str) -> bool {
+    let mut bytes = k.bytes();
+    match bytes.next() {
+        Some(c) if c == b'_' || c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    bytes.all(|c| c == b'_' || c.is_ascii_alphanumeric())
+}
+
+/// Decode and validate one exec request's extras into an ExecSpec.
+///
+/// Wire encoding (see the IDX_*_ENV/CWD/ARGV constants):
+///   env  — NUL-separated `KEY=VALUE` entries (split at the FIRST '='; values
+///          may contain '=' and newlines). Keys are validated; the reserved
+///          keys are refused. Total ≤ 64 KiB, ≤ 1024 entries.
+///   cwd  — one absolute path, ≤ 4096 bytes, UTF-8, no NUL. Any `..` in it is
+///          resolved by the KERNEL inside the chroot root (never by the
+///          warden parent, which would resolve in the wrong namespace).
+///   argv — NUL-separated non-empty elements, ≥ 1 element, ≤ 8192 entries,
+///          total ≤ 8 MiB. A non-empty argv requires an empty command
+///          (mutually exclusive execution modes).
+///
+/// All fields must be valid UTF-8: anything else is a protocol violation and
+/// is refused rather than lossily converted (a lossy argv could execute a
+/// different binary than the caller sent). Failures are TRANSPORT_ERROR, the
+/// same class as the other wire-contract violations (invalid volume_mode,
+/// mount_point): the peer violated the protocol, and the caller has already
+/// validated the same fields at the gateway.
+fn parse_exec_spec(
+    req: &Request,
+    command: String,
+    env_idx: usize,
+    cwd_idx: usize,
+    argv_idx: usize,
+) -> Result<crate::exec::ExecSpec, Response> {
+    let bad = |msg: String| Response::err("exec", anyhow::anyhow!(msg));
+
+    let env_bytes = req.field_bytes(env_idx);
+    let cwd_bytes = req.field_bytes(cwd_idx);
+    let argv_bytes = req.field_bytes(argv_idx);
+
+    let cwd = if cwd_bytes.is_empty() {
+        None
+    } else {
+        if cwd_bytes.len() > MAX_EXEC_CWD_BYTES {
+            return Err(bad(format!(
+                "exec cwd exceeds {} bytes",
+                MAX_EXEC_CWD_BYTES
+            )));
+        }
+        let s = std::str::from_utf8(cwd_bytes)
+            .map_err(|_| bad("exec cwd is not valid UTF-8".to_string()))?;
+        if !s.starts_with('/') {
+            return Err(bad("exec cwd must be an absolute path".to_string()));
+        }
+        if s.as_bytes().contains(&0) {
+            return Err(bad("exec cwd contains a NUL byte".to_string()));
+        }
+        Some(s.to_string())
+    };
+
+    let mut env = Vec::new();
+    if !env_bytes.is_empty() {
+        if env_bytes.len() > MAX_EXEC_ENV_BYTES {
+            return Err(bad(format!(
+                "exec env exceeds {} bytes",
+                MAX_EXEC_ENV_BYTES
+            )));
+        }
+        let text = std::str::from_utf8(env_bytes)
+            .map_err(|_| bad("exec env is not valid UTF-8".to_string()))?;
+        for entry in text.split('\0') {
+            let (k, v) = entry
+                .split_once('=')
+                .ok_or_else(|| bad("exec env entry is missing '='".to_string()))?;
+            if !valid_exec_env_key(k) {
+                return Err(bad(format!(
+                    "invalid exec env key {:?} (must match [A-Za-z_][A-Za-z0-9_]*)",
+                    k
+                )));
+            }
+            if RESERVED_ENV_KEYS.contains(&k) {
+                return Err(bad(format!(
+                    "exec env key {:?} is reserved by the sandbox environment",
+                    k
+                )));
+            }
+            env.push((k.to_string(), v.to_string()));
+            if env.len() > MAX_EXEC_ENV_ENTRIES {
+                return Err(bad(format!(
+                    "exec env has more than {} entries",
+                    MAX_EXEC_ENV_ENTRIES
+                )));
+            }
+        }
+    }
+
+    let argv = if argv_bytes.is_empty() {
+        None
+    } else {
+        if argv_bytes.len() > MAX_EXEC_ARGV_BYTES {
+            return Err(bad(format!(
+                "exec argv exceeds {} bytes",
+                MAX_EXEC_ARGV_BYTES
+            )));
+        }
+        if !command.is_empty() {
+            return Err(bad(
+                "exec argv and command are mutually exclusive".to_string()
+            ));
+        }
+        let text = std::str::from_utf8(argv_bytes)
+            .map_err(|_| bad("exec argv is not valid UTF-8".to_string()))?;
+        let mut v = Vec::new();
+        for a in text.split('\0') {
+            if a.is_empty() {
+                return Err(bad("exec argv contains an empty element".to_string()));
+            }
+            v.push(a.to_string());
+            if v.len() > MAX_EXEC_ARGV_ENTRIES {
+                return Err(bad(format!(
+                    "exec argv has more than {} elements",
+                    MAX_EXEC_ARGV_ENTRIES
+                )));
+            }
+        }
+        Some(v)
+    };
+
+    Ok(crate::exec::ExecSpec {
+        command,
+        argv,
+        env,
+        cwd,
+    })
 }
 
 /// The identity record's volume mode. The warden mounts according to this
@@ -1347,6 +1554,16 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
             let timeout = parse_timeout_ms(&field(&req, 4));
             let install_packages = field(&req, 5) == "1";
             let volume_mode = field(&req, 6);
+            let spec = match parse_exec_spec(
+                &req,
+                command,
+                IDX_MOUNT_EXEC_ENV,
+                IDX_MOUNT_EXEC_CWD,
+                IDX_MOUNT_EXEC_ARGV,
+            ) {
+                Ok(s) => s,
+                Err(r) => return r,
+            };
             if !validate_mount_point(&mount_point) {
                 return mount_point_rejected();
             }
@@ -1404,7 +1621,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
             // warden given "" runs `sh -c ''` (exit 0, harmless, just slower);
             // an old sandlot never sends "" (it sends "true"). No protocol
             // version bump: the wire format is unchanged.
-            if is_mount_only(&command) {
+            if is_mount_only(&spec) {
                 let exec_duration_ns = start.elapsed().as_nanos() as u64;
                 debug!(
                     logger,
@@ -1415,6 +1632,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                     version: PROTOCOL_VERSION,
                     code: CODE_OK,
                     exit_code: 0,
+                    flags: 0,
                     stdout: Vec::new(),
                     stderr: Vec::new(),
                     mounted: mounted_id.into_bytes(),
@@ -1432,7 +1650,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
             let resp = exec(
                 sandbox,
                 &logger,
-                &command,
+                &spec,
                 // Cold op: the wire carries no identity field, but the exec
                 // must still ASSERT the volume this op just mounted. The mount
                 // gate is released when ensure_mounted_once returns, so a
@@ -1517,6 +1735,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                     version: PROTOCOL_VERSION,
                     code: CODE_UNMOUNT_NOT_MOUNTED,
                     exit_code: 0,
+                    flags: 0,
                     stdout: Vec::new(),
                     stderr: Vec::new(),
                     mounted: current.unwrap_or_default().into_bytes(),
@@ -1533,6 +1752,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                         version: PROTOCOL_VERSION,
                         code: CODE_UNMOUNT_MISMATCH,
                         exit_code: 0,
+                        flags: 0,
                         stdout: b"unmount_identity_mismatch: live mount identity does not match the request; nothing torn down".to_vec(),
                         stderr: Vec::new(),
                         mounted: current_str.into_bytes(),
@@ -1666,10 +1886,20 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
             let command = field(&req, 0);
             let timeout = parse_timeout_ms(&field(&req, 1));
             let install_packages = field(&req, 2) == "1";
+            let spec = match parse_exec_spec(
+                &req,
+                command,
+                IDX_EXEC_ENV,
+                IDX_EXEC_CWD,
+                IDX_EXEC_ARGV,
+            ) {
+                Ok(s) => s,
+                Err(r) => return r,
+            };
             exec(
                 sandbox,
                 &logger,
-                &command,
+                &spec,
                 Some(field_bytes(&req, IDX_EXEC_VOLUME)),
                 timeout,
                 install_packages,
@@ -1685,6 +1915,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                     version: PROTOCOL_VERSION,
                     code: CODE_OK,
                     exit_code: 0,
+                    flags: 0,
                     stdout: format!("{} {}", avail, total).into_bytes(),
                     stderr: Vec::new(),
                     mounted: Vec::new(),
@@ -1703,7 +1934,20 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
             // Async exec warm path: already mounted, just start background exec.
             // Read gate + mount check: the spawn must not race a concurrent
             // unmount (the cgroup the pgid is written into could vanish).
-            // The identity rides field 2 (see IDX_ASYNC_EXEC_VOLUME).
+            // The identity rides field 2 (see IDX_ASYNC_EXEC_VOLUME); the exec
+            // extras start at field 3.
+            let command = field(&req, 0);
+            let install_packages = field(&req, 1) == "1";
+            let spec = match parse_exec_spec(
+                &req,
+                command,
+                IDX_ASYNC_EXEC_ENV,
+                IDX_ASYNC_EXEC_CWD,
+                IDX_ASYNC_EXEC_ARGV,
+            ) {
+                Ok(s) => s,
+                Err(r) => return r,
+            };
             let _mount_gate =
                 match mount_read_guard(sandbox, Some(field_bytes(&req, IDX_ASYNC_EXEC_VOLUME)))
                     .await
@@ -1711,8 +1955,6 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                     Ok(g) => g,
                     Err(r) => return r,
                 };
-            let command = field(&req, 0);
-            let install_packages = field(&req, 1) == "1";
             // Lazy cgroup creation: sync-only mounts never created one, but a
             // background exec needs it (memory cap + cgroup.kill at unmount).
             // The dispatch-time snapshot may be stale (None) — re-ensure here
@@ -1728,7 +1970,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
             let mount_generation = sandbox.lock().await.mount_generation;
             async_exec(
                 &logger,
-                &command,
+                &spec,
                 cg_path.as_deref(),
                 &bg_execs,
                 install_packages,
@@ -1745,6 +1987,16 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
             let command = field(&req, 3);
             let install_packages = field(&req, 4) == "1";
             let volume_mode = field(&req, 5);
+            let spec = match parse_exec_spec(
+                &req,
+                command,
+                IDX_MOUNT_ASYNC_EXEC_ENV,
+                IDX_MOUNT_ASYNC_EXEC_CWD,
+                IDX_MOUNT_ASYNC_EXEC_ARGV,
+            ) {
+                Ok(s) => s,
+                Err(r) => return r,
+            };
             if !validate_mount_point(&mount_point) {
                 return mount_point_rejected();
             }
@@ -1813,7 +2065,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                 let mount_generation = sandbox.lock().await.mount_generation;
                 async_exec(
                     &logger,
-                    &command,
+                    &spec,
                     cg_path.as_deref(),
                     &bg_execs,
                     install_packages,
@@ -1892,6 +2144,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                             version: PROTOCOL_VERSION,
                             code: CODE_OK,
                             exit_code: 0,
+                            flags: 0,
                             stdout: data,
                             stderr: Vec::new(),
                             mounted: Vec::new(),
@@ -1938,6 +2191,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                                 version: PROTOCOL_VERSION,
                                 code: CODE_OK,
                                 exit_code: 0,
+                                flags: 0,
                                 stdout: json,
                                 stderr: Vec::new(),
                                 mounted: Vec::new(),
@@ -1970,6 +2224,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                                 version: PROTOCOL_VERSION,
                                 code: CODE_OK,
                                 exit_code: 0,
+                                flags: 0,
                                 stdout: json,
                                 stderr: Vec::new(),
                                 mounted: Vec::new(),
@@ -2020,6 +2275,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                     version: PROTOCOL_VERSION,
                     code: CODE_TRANSPORT_ERROR,
                     exit_code: 0,
+                    flags: 0,
                     stdout: Vec::new(),
                     stderr: format!("unknown file sub_op: {}", sub_op).into_bytes(),
                     mounted: Vec::new(),
@@ -2036,6 +2292,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
             version: PROTOCOL_VERSION,
             code: CODE_TRANSPORT_ERROR,
             exit_code: 0,
+            flags: 0,
             stdout: Vec::new(),
             stderr: format!("unknown op {}", op).into_bytes(),
             mounted: Vec::new(),
@@ -2056,10 +2313,23 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
 /// slip between check and fork (TOCTOU fix — the sandlot's execMu no longer
 /// serializes this). `identity` is the warm path's mounted-volume assertion;
 /// the cold combined op passes None (it mounted the requested volume itself).
+/// Pack the truncation booleans into the response header's flag byte.
+fn truncation_flags(stdout_truncated: bool, stderr_truncated: bool) -> u8 {
+    (if stdout_truncated {
+        RESP_FLAG_STDOUT_TRUNCATED
+    } else {
+        0
+    }) | (if stderr_truncated {
+        RESP_FLAG_STDERR_TRUNCATED
+    } else {
+        0
+    })
+}
+
 async fn exec(
     sandbox: &Arc<Mutex<Sandbox>>,
     logger: &Logger,
-    command: &str,
+    spec: &crate::exec::ExecSpec,
     identity: Option<&[u8]>,
     timeout: std::time::Duration,
     install_packages: bool,
@@ -2069,7 +2339,7 @@ async fn exec(
         Err(r) => return r,
     };
     let start = Instant::now();
-    match AgentService::do_exec(logger, command, start, timeout, install_packages).await {
+    match AgentService::do_exec(logger, spec, start, timeout, install_packages).await {
         Ok((outcome, spawn_ms, wait_ms)) => {
             let exec_duration_ns = start.elapsed().as_nanos() as u64;
             match outcome {
@@ -2087,7 +2357,8 @@ async fn exec(
                     );
                     // r.stdout/r.stderr are already Vec<u8> (drained straight from
                     // the child pipe), so they move into the frame body with zero copy.
-                    Response::ok_exec(r.exit_code, r.stdout, r.stderr, exec_duration_ns)
+                    let flags = truncation_flags(r.stdout_truncated, r.stderr_truncated);
+                    Response::ok_exec(r.exit_code, r.stdout, r.stderr, flags, exec_duration_ns)
                 }
                 crate::exec::ExecOutcome::TimedOut(r) => {
                     // debug level: timeouts are per-op outcomes the agent can
@@ -2103,10 +2374,12 @@ async fn exec(
                     );
                     // CODE_TIMED_OUT carries the partial output in stdout; exit_code
                     // is 0 (no real exit code — the command was killed mid-run).
+                    let flags = truncation_flags(r.stdout_truncated, r.stderr_truncated);
                     Response {
                         version: PROTOCOL_VERSION,
                         code: CODE_TIMED_OUT,
                         exit_code: 0,
+                        flags,
                         stdout: r.stdout,
                         stderr: r.stderr,
                         mounted: Vec::new(),
@@ -2654,7 +2927,7 @@ async fn mount_read_guard(
 /// async_exec wrapper: spawn a background exec, return exec_id in stdout.
 async fn async_exec(
     logger: &Logger,
-    command: &str,
+    spec: &crate::exec::ExecSpec,
     agent_cgroup_path: Option<&str>,
     bg_execs: &Arc<tokio::sync::Mutex<HashMap<String, crate::sandbox::BgExec>>>,
     install_packages: bool,
@@ -2662,7 +2935,7 @@ async fn async_exec(
 ) -> Response {
     match crate::exec::start_exec(
         logger,
-        command,
+        spec,
         agent_cgroup_path,
         bg_execs,
         install_packages,
@@ -2674,6 +2947,7 @@ async fn async_exec(
             version: PROTOCOL_VERSION,
             code: CODE_OK,
             exit_code: 0,
+            flags: 0,
             stdout: exec_id.into_bytes(),
             stderr: Vec::new(),
             mounted: Vec::new(),
@@ -2695,6 +2969,7 @@ async fn status_exec(
             version: PROTOCOL_VERSION,
             code,
             exit_code: 0,
+            flags: 0,
             stdout: tail,
             stderr: Vec::new(),
             mounted: Vec::new(),
@@ -2716,6 +2991,7 @@ async fn kill_exec(
             version: PROTOCOL_VERSION,
             code,
             exit_code: 0,
+            flags: 0,
             stdout: Vec::new(),
             stderr: Vec::new(),
             mounted: Vec::new(),
@@ -3151,6 +3427,7 @@ mod tests {
             version: PROTOCOL_VERSION,
             code: CODE_OK,
             exit_code: 42,
+            flags: 0,
             stdout: vec![0xAB; 10],
             stderr: vec![0xCD; 5],
             mounted: b"sandfs-xy".to_vec(),
@@ -3750,6 +4027,7 @@ mod tests {
                 version: PROTOCOL_VERSION,
                 code,
                 exit_code: 0,
+                flags: 0,
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 mounted: Vec::new(),
@@ -3826,13 +4104,118 @@ mod tests {
 
     #[test]
     fn mount_only_boundary() {
-        // Empty command = mount-only (the cold FileOp path skips the exec).
-        assert!(is_mount_only(""));
+        use crate::exec::ExecSpec;
+        // Empty command + no exec extras = mount-only (the cold FileOp path
+        // skips the exec).
+        assert!(is_mount_only(&ExecSpec::shell("")));
         // Everything else — including the legacy "true" placeholder and
         // whitespace — is a real shell command and must exec.
-        assert!(!is_mount_only("true"));
-        assert!(!is_mount_only(" "));
-        assert!(!is_mount_only("echo hi"));
+        assert!(!is_mount_only(&ExecSpec::shell("true")));
+        assert!(!is_mount_only(&ExecSpec::shell(" ")));
+        assert!(!is_mount_only(&ExecSpec::shell("echo hi")));
+        // env/cwd/argv alone also force a real exec: silently ignoring them
+        // for a mount would hide caller mistakes.
+        let mut spec = ExecSpec::shell("");
+        spec.cwd = Some("/workspace".to_string());
+        assert!(!is_mount_only(&spec));
+        let mut spec = ExecSpec::shell("");
+        spec.env.push(("A".to_string(), "b".to_string()));
+        assert!(!is_mount_only(&spec));
+        let mut spec = ExecSpec::shell("");
+        spec.argv = Some(vec!["/bin/true".to_string()]);
+        assert!(!is_mount_only(&spec));
+    }
+
+    // ── parse_exec_spec: env/cwd/argv wire contract ─────────────────
+
+    #[test]
+    fn parse_exec_spec_accepts_valid_extras() {
+        // OP_EXEC layout: 0 command, 1 timeout, 2 install, 3 identity,
+        // 4 env, 5 cwd, 6 argv.
+        let req = request(
+            OP_EXEC,
+            &[
+                b"",
+                b"0",
+                b"0",
+                b"alias",
+                b"A=1\0B=two=2",
+                b"/workspace/sub",
+                b"/bin/echo\0hi",
+            ],
+        );
+        let spec = match parse_exec_spec(
+            &req,
+            String::new(),
+            IDX_EXEC_ENV,
+            IDX_EXEC_CWD,
+            IDX_EXEC_ARGV,
+        ) {
+            Ok(s) => s,
+            Err(_) => panic!("valid extras must parse"),
+        };
+        assert_eq!(spec.cwd.as_deref(), Some("/workspace/sub"));
+        assert_eq!(
+            spec.env,
+            vec![
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "two=2".to_string())
+            ]
+        );
+        assert_eq!(
+            spec.argv,
+            Some(vec!["/bin/echo".to_string(), "hi".to_string()])
+        );
+    }
+
+    #[test]
+    fn parse_exec_spec_rejects_bad_env() {
+        for (env, needle) in [
+            (&b"HOME=/x"[..], "reserved"),
+            (&b"1BAD=x"[..], "invalid exec env key"),
+            (&b"NOEQUALS"[..], "missing '='"),
+            (&b"A=\xff"[..], "not valid UTF-8"),
+        ] {
+            let req = request(OP_EXEC, &[b"true", b"0", b"0", b"alias", env]);
+            let r = parse_exec_spec(&req, "true".to_string(), IDX_EXEC_ENV, IDX_EXEC_CWD, IDX_EXEC_ARGV);
+            assert!(r.is_err(), "env {env:?} must be refused");
+            // err paths put the reason in stderr.
+            let resp = r.err().unwrap();
+            let text = String::from_utf8_lossy(&resp.stderr).into_owned();
+            assert!(text.contains(needle), "message {text:?} missing {needle:?}");
+        }
+    }
+
+    #[test]
+    fn parse_exec_spec_rejects_bad_cwd() {
+        for (cwd, needle) in [
+            (&b"relative/dir"[..], "absolute"),
+            (&b"/bad\0path"[..], "NUL"),
+            (&[b'x'; MAX_EXEC_CWD_BYTES + 1][..], "exceeds"),
+            (&b"/bad\xff"[..], "not valid UTF-8"),
+        ] {
+            let req = request(OP_EXEC, &[b"true", b"0", b"0", b"alias", b"", cwd]);
+            let r = parse_exec_spec(&req, "true".to_string(), IDX_EXEC_ENV, IDX_EXEC_CWD, IDX_EXEC_ARGV);
+            assert!(r.is_err(), "cwd {cwd:?} must be refused");
+            let resp = r.err().unwrap();
+            let text = String::from_utf8_lossy(&resp.stderr).into_owned();
+            assert!(text.contains(needle), "message {text:?} missing {needle:?}");
+        }
+    }
+
+    #[test]
+    fn parse_exec_spec_rejects_bad_argv() {
+        // Mutual exclusion: argv with a non-empty command.
+        let req = request(OP_EXEC, &[b"echo hi", b"0", b"0", b"alias", b"", b"", b"/bin/echo\0hi"]);
+        let r = parse_exec_spec(&req, "echo hi".to_string(), IDX_EXEC_ENV, IDX_EXEC_CWD, IDX_EXEC_ARGV);
+        assert!(r.is_err());
+        assert!(String::from_utf8_lossy(&r.err().unwrap().stderr).contains("mutually exclusive"));
+
+        // Empty argv element.
+        let req = request(OP_EXEC, &[b"", b"0", b"0", b"alias", b"", b"", b"/bin/echo\0\0x"]);
+        let r = parse_exec_spec(&req, String::new(), IDX_EXEC_ENV, IDX_EXEC_CWD, IDX_EXEC_ARGV);
+        assert!(r.is_err());
+        assert!(String::from_utf8_lossy(&r.err().unwrap().stderr).contains("empty element"));
     }
 
     // ── parse_fields: field-count cap ───────────────────────────────

@@ -67,22 +67,35 @@ func (s *MCPServer) buildToolsList(agentID string) []mcpTool {
 	// is read live from the ExecuteHandler (hot-reload aware), so the stated
 	// bound always equals the enforced one.
 	capDesc := fmt.Sprintf("Execute code in a SandFS sandbox. Sync commands should finish within ~10s and are HARD-CAPPED at %d seconds (a larger timeout is clamped and the command killed at the cap): anything that may run longer MUST use background:true with lease_duration, polled via exec_status. On 503 errors with retryable:true, retry the SAME request after retry_after_ms (do not change the request body).", s.liveMaxExecTimeoutSec())
+	// execModeDesc is repeated in the tool description (not only in the
+	// per-property schema descriptions) because agents read the tool
+	// description first and deployments may replace the server instructions
+	// file wholesale. It states the argv semantics an agent cannot infer:
+	// in-chroot argv[0] resolution, no metacharacter interpretation, the
+	// explicit-shell escape hatch, the preferred non-shell forms, mutual
+	// exclusion, and that env/cwd work with both modes.
+	const execModeDesc = " Exec modes: send exactly ONE of code or argv — they are mutually exclusive. code is a shell/interpreter string (language selects the wrapper). argv is direct exec with NO shell: argv[0] resolves inside the sandbox chroot (absolute path or fixed PATH lookup); shell metacharacters are not interpreted — use [\"/bin/bash\",\"-c\",\"...\"] for pipes/redirects, and prefer [\"python3\",\"-c\",code], [\"node\",\"-e\",code] or [\"ruby\",\"-e\",code] for non-shell code. env (HOME/PATH/PYTHONUSERBASE/npm_config_prefix/CARGO_HOME/GOPATH are reserved) and cwd (absolute, default /workspace) work with both modes. Sync results report stdout_truncated/stderr_truncated when the output cap truncated."
 
 	return []mcpTool{
 		{
 			Name:        "execute",
-			Description: capDesc + abortContract + sandfsDesc,
+			Description: capDesc + execModeDesc + abortContract + sandfsDesc,
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
-					"sandfs_id":      sandfsIDProp,
-					"code":           map[string]interface{}{"type": "string", "description": "Code or command to execute"},
-					"language":       map[string]interface{}{"type": "string", "description": "Language: python, shell, node, etc."},
-					"timeout":        map[string]interface{}{"type": "integer", "description": "Timeout in seconds (0 = default; values above the sync cap are clamped)"},
-					"background":     map[string]interface{}{"type": "boolean", "description": "Start as background exec, return exec_id"},
+					"sandfs_id": sandfsIDProp,
+					"code":      map[string]interface{}{"type": "string", "description": "Shell command or interpreter code (mutually exclusive with argv)."},
+					"language":  map[string]interface{}{"type": "string", "description": "Interpreter for code; ignored with argv."},
+					"argv":      map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "Direct-exec vector; no shell. Mutually exclusive with code. See the tool description for argv[0] resolution, metacharacter rules and preferred forms."},
+					"env":       map[string]interface{}{"type": "object", "additionalProperties": map[string]interface{}{"type": "string"}, "description": "Environment entries merged over the fixed sandbox env (reserved sandbox keys are refused)."},
+					"cwd":       map[string]interface{}{"type": "string", "description": "Absolute working directory inside the sandbox (default /workspace)."},
+					"timeout":   map[string]interface{}{"type": "integer", "description": "Timeout in seconds (0 = default; values above the sync cap are clamped)"},
+					"background": map[string]interface{}{
+						"type": "boolean", "description": "Start as background exec, return exec_id (works with code or argv)",
+					},
 					"lease_duration": map[string]interface{}{"type": "integer", "description": "VM hold duration in seconds for background execs"},
 				},
-				"required": []string{"sandfs_id", "code", "language"},
+				"required": []string{"sandfs_id"},
 			},
 		},
 		{

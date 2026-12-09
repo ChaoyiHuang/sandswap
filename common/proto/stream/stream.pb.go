@@ -1011,7 +1011,26 @@ type MountRootfsAndExecute struct {
 	// volume_epoch is the per-volume random identity minted at sandfs create.
 	// The exec node compares it with the signed stamp so a stale record for a
 	// reused sandfs id cannot mount the new owner's volume.
-	VolumeEpoch   string `protobuf:"bytes,12,opt,name=volume_epoch,json=volumeEpoch,proto3" json:"volume_epoch,omitempty"`
+	VolumeEpoch string `protobuf:"bytes,12,opt,name=volume_epoch,json=volumeEpoch,proto3" json:"volume_epoch,omitempty"`
+	// env is the per-command environment merged over the warden's fixed agent
+	// environment (HOME, PATH, PYTHONUSERBASE, ...). Keys must match
+	// [A-Za-z_][A-Za-z0-9_]*; the reserved keys HOME, PATH, PYTHONUSERBASE,
+	// npm_config_prefix, CARGO_HOME and GOPATH are refused. Keys and values are
+	// UTF-8 with no NUL; the total encoded size is capped at 64 KiB. The warden
+	// applies these pre-fork via Command::envs (never to its own environment).
+	Env []*ExecEnvVar `protobuf:"bytes,17,rep,name=env,proto3" json:"env,omitempty"`
+	// cwd is an absolute working directory applied with chdir(2) INSIDE the
+	// guest chroot, after chroot(2), on the exec child (never in the warden
+	// parent). Empty keeps the default /workspace. `..` resolves against the
+	// chroot root (the kernel clamps it there); a missing directory fails the
+	// command — there is no silent fallback. Capped at 4096 bytes.
+	Cwd string `protobuf:"bytes,18,opt,name=cwd,proto3" json:"cwd,omitempty"`
+	// argv selects direct-exec mode: argv[0] is resolved INSIDE the chroot
+	// (absolute path or PATH lookup against the fixed agent PATH) and no shell
+	// is spawned. Mutually exclusive with command (a non-empty argv requires an
+	// empty command); elements are UTF-8 with no NUL, must be non-empty, and the
+	// total encoded size is capped at 8 MiB. Empty argv = shell mode.
+	Argv          []string `protobuf:"bytes,19,rep,name=argv,proto3" json:"argv,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1123,6 +1142,80 @@ func (x *MountRootfsAndExecute) GetVolumeEpoch() string {
 	return ""
 }
 
+func (x *MountRootfsAndExecute) GetEnv() []*ExecEnvVar {
+	if x != nil {
+		return x.Env
+	}
+	return nil
+}
+
+func (x *MountRootfsAndExecute) GetCwd() string {
+	if x != nil {
+		return x.Cwd
+	}
+	return ""
+}
+
+func (x *MountRootfsAndExecute) GetArgv() []string {
+	if x != nil {
+		return x.Argv
+	}
+	return nil
+}
+
+// ExecEnvVar is one environment entry for MountRootfsAndExecute.env.
+type ExecEnvVar struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Key           string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Value         string                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExecEnvVar) Reset() {
+	*x = ExecEnvVar{}
+	mi := &file_proto_stream_stream_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExecEnvVar) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExecEnvVar) ProtoMessage() {}
+
+func (x *ExecEnvVar) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_stream_stream_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExecEnvVar.ProtoReflect.Descriptor instead.
+func (*ExecEnvVar) Descriptor() ([]byte, []int) {
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ExecEnvVar) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *ExecEnvVar) GetValue() string {
+	if x != nil {
+		return x.Value
+	}
+	return ""
+}
+
 // StatusExec polls a background exec: returns its liveness (running/done/killed/
 // not_found) and a tail of its captured output log.
 type StatusExec struct {
@@ -1135,7 +1228,7 @@ type StatusExec struct {
 
 func (x *StatusExec) Reset() {
 	*x = StatusExec{}
-	mi := &file_proto_stream_stream_proto_msgTypes[9]
+	mi := &file_proto_stream_stream_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1147,7 +1240,7 @@ func (x *StatusExec) String() string {
 func (*StatusExec) ProtoMessage() {}
 
 func (x *StatusExec) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[9]
+	mi := &file_proto_stream_stream_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1160,7 +1253,7 @@ func (x *StatusExec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusExec.ProtoReflect.Descriptor instead.
 func (*StatusExec) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{9}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *StatusExec) GetSandfsId() string {
@@ -1188,7 +1281,7 @@ type KillExec struct {
 
 func (x *KillExec) Reset() {
 	*x = KillExec{}
-	mi := &file_proto_stream_stream_proto_msgTypes[10]
+	mi := &file_proto_stream_stream_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1200,7 +1293,7 @@ func (x *KillExec) String() string {
 func (*KillExec) ProtoMessage() {}
 
 func (x *KillExec) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[10]
+	mi := &file_proto_stream_stream_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1213,7 +1306,7 @@ func (x *KillExec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KillExec.ProtoReflect.Descriptor instead.
 func (*KillExec) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{10}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *KillExec) GetSandfsId() string {
@@ -1241,7 +1334,7 @@ type CleanupOverlay struct {
 
 func (x *CleanupOverlay) Reset() {
 	*x = CleanupOverlay{}
-	mi := &file_proto_stream_stream_proto_msgTypes[11]
+	mi := &file_proto_stream_stream_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1253,7 +1346,7 @@ func (x *CleanupOverlay) String() string {
 func (*CleanupOverlay) ProtoMessage() {}
 
 func (x *CleanupOverlay) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[11]
+	mi := &file_proto_stream_stream_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1266,7 +1359,7 @@ func (x *CleanupOverlay) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CleanupOverlay.ProtoReflect.Descriptor instead.
 func (*CleanupOverlay) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{11}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *CleanupOverlay) GetVolumePath() string {
@@ -1315,7 +1408,7 @@ type FileOp struct {
 
 func (x *FileOp) Reset() {
 	*x = FileOp{}
-	mi := &file_proto_stream_stream_proto_msgTypes[12]
+	mi := &file_proto_stream_stream_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1327,7 +1420,7 @@ func (x *FileOp) String() string {
 func (*FileOp) ProtoMessage() {}
 
 func (x *FileOp) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[12]
+	mi := &file_proto_stream_stream_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1340,7 +1433,7 @@ func (x *FileOp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FileOp.ProtoReflect.Descriptor instead.
 func (*FileOp) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{12}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *FileOp) GetSandfsId() string {
@@ -1501,14 +1594,20 @@ type CommandResponse struct {
 	//
 	// Empty for successful responses and for errors without a specific code
 	// (the gateway falls back to substring matching on `error`).
-	ErrorCode     string `protobuf:"bytes,16,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ErrorCode string `protobuf:"bytes,16,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
+	// stdout_truncated / stderr_truncated report that the warden's per-stream
+	// output cap (warden.max_output_bytes, default 1 MiB per stream) discarded
+	// bytes, so the returned stdout/stderr is a prefix. Only meaningful on sync
+	// exec responses; false everywhere else.
+	StdoutTruncated bool `protobuf:"varint,17,opt,name=stdout_truncated,json=stdoutTruncated,proto3" json:"stdout_truncated,omitempty"`
+	StderrTruncated bool `protobuf:"varint,18,opt,name=stderr_truncated,json=stderrTruncated,proto3" json:"stderr_truncated,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CommandResponse) Reset() {
 	*x = CommandResponse{}
-	mi := &file_proto_stream_stream_proto_msgTypes[13]
+	mi := &file_proto_stream_stream_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1520,7 +1619,7 @@ func (x *CommandResponse) String() string {
 func (*CommandResponse) ProtoMessage() {}
 
 func (x *CommandResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[13]
+	mi := &file_proto_stream_stream_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1533,7 +1632,7 @@ func (x *CommandResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandResponse.ProtoReflect.Descriptor instead.
 func (*CommandResponse) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{13}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *CommandResponse) GetCommandId() string {
@@ -1634,6 +1733,20 @@ func (x *CommandResponse) GetErrorCode() string {
 	return ""
 }
 
+func (x *CommandResponse) GetStdoutTruncated() bool {
+	if x != nil {
+		return x.StdoutTruncated
+	}
+	return false
+}
+
+func (x *CommandResponse) GetStderrTruncated() bool {
+	if x != nil {
+		return x.StderrTruncated
+	}
+	return false
+}
+
 type VMEvent struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	VmId          string                 `protobuf:"bytes,1,opt,name=vm_id,json=vmId,proto3" json:"vm_id,omitempty"`
@@ -1645,7 +1758,7 @@ type VMEvent struct {
 
 func (x *VMEvent) Reset() {
 	*x = VMEvent{}
-	mi := &file_proto_stream_stream_proto_msgTypes[14]
+	mi := &file_proto_stream_stream_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1657,7 +1770,7 @@ func (x *VMEvent) String() string {
 func (*VMEvent) ProtoMessage() {}
 
 func (x *VMEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[14]
+	mi := &file_proto_stream_stream_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1670,7 +1783,7 @@ func (x *VMEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VMEvent.ProtoReflect.Descriptor instead.
 func (*VMEvent) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{14}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *VMEvent) GetVmId() string {
@@ -1735,7 +1848,7 @@ type Heartbeat struct {
 
 func (x *Heartbeat) Reset() {
 	*x = Heartbeat{}
-	mi := &file_proto_stream_stream_proto_msgTypes[15]
+	mi := &file_proto_stream_stream_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1747,7 +1860,7 @@ func (x *Heartbeat) String() string {
 func (*Heartbeat) ProtoMessage() {}
 
 func (x *Heartbeat) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[15]
+	mi := &file_proto_stream_stream_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1760,7 +1873,7 @@ func (x *Heartbeat) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Heartbeat.ProtoReflect.Descriptor instead.
 func (*Heartbeat) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{15}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *Heartbeat) GetActiveVmCount() uint32 {
@@ -1877,7 +1990,7 @@ type NodeMetrics struct {
 
 func (x *NodeMetrics) Reset() {
 	*x = NodeMetrics{}
-	mi := &file_proto_stream_stream_proto_msgTypes[16]
+	mi := &file_proto_stream_stream_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1889,7 +2002,7 @@ func (x *NodeMetrics) String() string {
 func (*NodeMetrics) ProtoMessage() {}
 
 func (x *NodeMetrics) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[16]
+	mi := &file_proto_stream_stream_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1902,7 +2015,7 @@ func (x *NodeMetrics) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeMetrics.ProtoReflect.Descriptor instead.
 func (*NodeMetrics) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{16}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *NodeMetrics) GetDutyShort() float64 {
@@ -2063,7 +2176,7 @@ type SpecCapacity struct {
 
 func (x *SpecCapacity) Reset() {
 	*x = SpecCapacity{}
-	mi := &file_proto_stream_stream_proto_msgTypes[17]
+	mi := &file_proto_stream_stream_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2075,7 +2188,7 @@ func (x *SpecCapacity) String() string {
 func (*SpecCapacity) ProtoMessage() {}
 
 func (x *SpecCapacity) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[17]
+	mi := &file_proto_stream_stream_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2088,7 +2201,7 @@ func (x *SpecCapacity) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpecCapacity.ProtoReflect.Descriptor instead.
 func (*SpecCapacity) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{17}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *SpecCapacity) GetSpecId() string {
@@ -2138,7 +2251,7 @@ type VmMemInfo struct {
 
 func (x *VmMemInfo) Reset() {
 	*x = VmMemInfo{}
-	mi := &file_proto_stream_stream_proto_msgTypes[18]
+	mi := &file_proto_stream_stream_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2150,7 +2263,7 @@ func (x *VmMemInfo) String() string {
 func (*VmMemInfo) ProtoMessage() {}
 
 func (x *VmMemInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[18]
+	mi := &file_proto_stream_stream_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2163,7 +2276,7 @@ func (x *VmMemInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VmMemInfo.ProtoReflect.Descriptor instead.
 func (*VmMemInfo) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{18}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *VmMemInfo) GetVmId() string {
@@ -2205,7 +2318,7 @@ type VmSpec struct {
 
 func (x *VmSpec) Reset() {
 	*x = VmSpec{}
-	mi := &file_proto_stream_stream_proto_msgTypes[19]
+	mi := &file_proto_stream_stream_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2217,7 +2330,7 @@ func (x *VmSpec) String() string {
 func (*VmSpec) ProtoMessage() {}
 
 func (x *VmSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[19]
+	mi := &file_proto_stream_stream_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2230,7 +2343,7 @@ func (x *VmSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VmSpec.ProtoReflect.Descriptor instead.
 func (*VmSpec) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{19}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *VmSpec) GetId() string {
@@ -2293,7 +2406,7 @@ type ProvisionCommand struct {
 
 func (x *ProvisionCommand) Reset() {
 	*x = ProvisionCommand{}
-	mi := &file_proto_stream_stream_proto_msgTypes[20]
+	mi := &file_proto_stream_stream_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2305,7 +2418,7 @@ func (x *ProvisionCommand) String() string {
 func (*ProvisionCommand) ProtoMessage() {}
 
 func (x *ProvisionCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[20]
+	mi := &file_proto_stream_stream_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2318,7 +2431,7 @@ func (x *ProvisionCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProvisionCommand.ProtoReflect.Descriptor instead.
 func (*ProvisionCommand) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{20}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ProvisionCommand) GetCommandId() string {
@@ -2517,7 +2630,7 @@ type EnsureVolume struct {
 
 func (x *EnsureVolume) Reset() {
 	*x = EnsureVolume{}
-	mi := &file_proto_stream_stream_proto_msgTypes[21]
+	mi := &file_proto_stream_stream_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2529,7 +2642,7 @@ func (x *EnsureVolume) String() string {
 func (*EnsureVolume) ProtoMessage() {}
 
 func (x *EnsureVolume) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[21]
+	mi := &file_proto_stream_stream_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2542,7 +2655,7 @@ func (x *EnsureVolume) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnsureVolume.ProtoReflect.Descriptor instead.
 func (*EnsureVolume) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{21}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *EnsureVolume) GetSandfsId() string {
@@ -2585,7 +2698,7 @@ type DeleteVolume struct {
 
 func (x *DeleteVolume) Reset() {
 	*x = DeleteVolume{}
-	mi := &file_proto_stream_stream_proto_msgTypes[22]
+	mi := &file_proto_stream_stream_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2597,7 +2710,7 @@ func (x *DeleteVolume) String() string {
 func (*DeleteVolume) ProtoMessage() {}
 
 func (x *DeleteVolume) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[22]
+	mi := &file_proto_stream_stream_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2610,7 +2723,7 @@ func (x *DeleteVolume) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteVolume.ProtoReflect.Descriptor instead.
 func (*DeleteVolume) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{22}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *DeleteVolume) GetSandfsId() string {
@@ -2638,7 +2751,7 @@ type VerifyVolume struct {
 
 func (x *VerifyVolume) Reset() {
 	*x = VerifyVolume{}
-	mi := &file_proto_stream_stream_proto_msgTypes[23]
+	mi := &file_proto_stream_stream_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2650,7 +2763,7 @@ func (x *VerifyVolume) String() string {
 func (*VerifyVolume) ProtoMessage() {}
 
 func (x *VerifyVolume) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[23]
+	mi := &file_proto_stream_stream_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2663,7 +2776,7 @@ func (x *VerifyVolume) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifyVolume.ProtoReflect.Descriptor instead.
 func (*VerifyVolume) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{23}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *VerifyVolume) GetSandfsId() string {
@@ -2702,7 +2815,7 @@ type SwapTemplate struct {
 
 func (x *SwapTemplate) Reset() {
 	*x = SwapTemplate{}
-	mi := &file_proto_stream_stream_proto_msgTypes[24]
+	mi := &file_proto_stream_stream_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2714,7 +2827,7 @@ func (x *SwapTemplate) String() string {
 func (*SwapTemplate) ProtoMessage() {}
 
 func (x *SwapTemplate) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[24]
+	mi := &file_proto_stream_stream_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2727,7 +2840,7 @@ func (x *SwapTemplate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SwapTemplate.ProtoReflect.Descriptor instead.
 func (*SwapTemplate) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{24}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *SwapTemplate) GetSandfsId() string {
@@ -2770,7 +2883,7 @@ type DeleteTemplate struct {
 
 func (x *DeleteTemplate) Reset() {
 	*x = DeleteTemplate{}
-	mi := &file_proto_stream_stream_proto_msgTypes[25]
+	mi := &file_proto_stream_stream_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2782,7 +2895,7 @@ func (x *DeleteTemplate) String() string {
 func (*DeleteTemplate) ProtoMessage() {}
 
 func (x *DeleteTemplate) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[25]
+	mi := &file_proto_stream_stream_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2795,7 +2908,7 @@ func (x *DeleteTemplate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteTemplate.ProtoReflect.Descriptor instead.
 func (*DeleteTemplate) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{25}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *DeleteTemplate) GetTemplateRef() string {
@@ -2829,7 +2942,7 @@ type PullTemplate struct {
 
 func (x *PullTemplate) Reset() {
 	*x = PullTemplate{}
-	mi := &file_proto_stream_stream_proto_msgTypes[26]
+	mi := &file_proto_stream_stream_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2841,7 +2954,7 @@ func (x *PullTemplate) String() string {
 func (*PullTemplate) ProtoMessage() {}
 
 func (x *PullTemplate) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[26]
+	mi := &file_proto_stream_stream_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2854,7 +2967,7 @@ func (x *PullTemplate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PullTemplate.ProtoReflect.Descriptor instead.
 func (*PullTemplate) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{26}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *PullTemplate) GetTemplateRef() string {
@@ -2881,7 +2994,7 @@ type PushTemplate struct {
 
 func (x *PushTemplate) Reset() {
 	*x = PushTemplate{}
-	mi := &file_proto_stream_stream_proto_msgTypes[27]
+	mi := &file_proto_stream_stream_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2893,7 +3006,7 @@ func (x *PushTemplate) String() string {
 func (*PushTemplate) ProtoMessage() {}
 
 func (x *PushTemplate) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[27]
+	mi := &file_proto_stream_stream_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2906,7 +3019,7 @@ func (x *PushTemplate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushTemplate.ProtoReflect.Descriptor instead.
 func (*PushTemplate) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{27}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *PushTemplate) GetTemplateRef() string {
@@ -2938,7 +3051,7 @@ type SaveAsTemplate struct {
 
 func (x *SaveAsTemplate) Reset() {
 	*x = SaveAsTemplate{}
-	mi := &file_proto_stream_stream_proto_msgTypes[28]
+	mi := &file_proto_stream_stream_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2950,7 +3063,7 @@ func (x *SaveAsTemplate) String() string {
 func (*SaveAsTemplate) ProtoMessage() {}
 
 func (x *SaveAsTemplate) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[28]
+	mi := &file_proto_stream_stream_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2963,7 +3076,7 @@ func (x *SaveAsTemplate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SaveAsTemplate.ProtoReflect.Descriptor instead.
 func (*SaveAsTemplate) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{28}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *SaveAsTemplate) GetSandfsId() string {
@@ -3009,7 +3122,7 @@ type ListTemplates struct {
 
 func (x *ListTemplates) Reset() {
 	*x = ListTemplates{}
-	mi := &file_proto_stream_stream_proto_msgTypes[29]
+	mi := &file_proto_stream_stream_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3021,7 +3134,7 @@ func (x *ListTemplates) String() string {
 func (*ListTemplates) ProtoMessage() {}
 
 func (x *ListTemplates) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[29]
+	mi := &file_proto_stream_stream_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3034,7 +3147,7 @@ func (x *ListTemplates) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTemplates.ProtoReflect.Descriptor instead.
 func (*ListTemplates) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{29}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{30}
 }
 
 // StatTemplate resolves a ref WITHOUT materializing anything: existence,
@@ -3048,7 +3161,7 @@ type StatTemplate struct {
 
 func (x *StatTemplate) Reset() {
 	*x = StatTemplate{}
-	mi := &file_proto_stream_stream_proto_msgTypes[30]
+	mi := &file_proto_stream_stream_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3060,7 +3173,7 @@ func (x *StatTemplate) String() string {
 func (*StatTemplate) ProtoMessage() {}
 
 func (x *StatTemplate) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[30]
+	mi := &file_proto_stream_stream_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3073,7 +3186,7 @@ func (x *StatTemplate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatTemplate.ProtoReflect.Descriptor instead.
 func (*StatTemplate) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{30}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *StatTemplate) GetTemplateRef() string {
@@ -3138,7 +3251,7 @@ type ProvisionResponse struct {
 
 func (x *ProvisionResponse) Reset() {
 	*x = ProvisionResponse{}
-	mi := &file_proto_stream_stream_proto_msgTypes[31]
+	mi := &file_proto_stream_stream_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3150,7 +3263,7 @@ func (x *ProvisionResponse) String() string {
 func (*ProvisionResponse) ProtoMessage() {}
 
 func (x *ProvisionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[31]
+	mi := &file_proto_stream_stream_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3163,7 +3276,7 @@ func (x *ProvisionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProvisionResponse.ProtoReflect.Descriptor instead.
 func (*ProvisionResponse) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{31}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ProvisionResponse) GetCommandId() string {
@@ -3331,7 +3444,7 @@ type TemplateSummary struct {
 
 func (x *TemplateSummary) Reset() {
 	*x = TemplateSummary{}
-	mi := &file_proto_stream_stream_proto_msgTypes[32]
+	mi := &file_proto_stream_stream_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3343,7 +3456,7 @@ func (x *TemplateSummary) String() string {
 func (*TemplateSummary) ProtoMessage() {}
 
 func (x *TemplateSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_stream_stream_proto_msgTypes[32]
+	mi := &file_proto_stream_stream_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3356,7 +3469,7 @@ func (x *TemplateSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TemplateSummary.ProtoReflect.Descriptor instead.
 func (*TemplateSummary) Descriptor() ([]byte, []int) {
-	return file_proto_stream_stream_proto_rawDescGZIP(), []int{32}
+	return file_proto_stream_stream_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *TemplateSummary) GetRef() string {
@@ -3475,7 +3588,7 @@ const file_proto_stream_stream_proto_rawDesc = "" +
 	"\tsandfs_id\x18\x01 \x01(\tR\bsandfsId\x12\x1f\n" +
 	"\vvolume_path\x18\x02 \x01(\tR\n" +
 	"volumePath\x12!\n" +
-	"\fvolume_epoch\x18\x03 \x01(\tR\vvolumeEpoch\"\x87\x03\n" +
+	"\fvolume_epoch\x18\x03 \x01(\tR\vvolumeEpoch\"\xdf\x03\n" +
 	"\x15MountRootfsAndExecute\x12\x1b\n" +
 	"\tsandfs_id\x18\x01 \x01(\tR\bsandfsId\x12\x1f\n" +
 	"\vvolume_path\x18\x02 \x01(\tR\n" +
@@ -3493,7 +3606,14 @@ const file_proto_stream_stream_proto_rawDesc = "" +
 	" \x01(\tR\vtemplateRef\x12\x1f\n" +
 	"\vvolume_mode\x18\v \x01(\tR\n" +
 	"volumeMode\x12!\n" +
-	"\fvolume_epoch\x18\f \x01(\tR\vvolumeEpoch\"B\n" +
+	"\fvolume_epoch\x18\f \x01(\tR\vvolumeEpoch\x120\n" +
+	"\x03env\x18\x11 \x03(\v2\x1e.sandswap.stream.v1.ExecEnvVarR\x03env\x12\x10\n" +
+	"\x03cwd\x18\x12 \x01(\tR\x03cwd\x12\x12\n" +
+	"\x04argv\x18\x13 \x03(\tR\x04argv\"4\n" +
+	"\n" +
+	"ExecEnvVar\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value\"B\n" +
 	"\n" +
 	"StatusExec\x12\x1b\n" +
 	"\tsandfs_id\x18\x01 \x01(\tR\bsandfsId\x12\x17\n" +
@@ -3522,7 +3642,7 @@ const file_proto_stream_stream_proto_rawDesc = "" +
 	"\ftemplate_ref\x18\r \x01(\tR\vtemplateRef\x12\x1f\n" +
 	"\vvolume_mode\x18\x0e \x01(\tR\n" +
 	"volumeMode\x12!\n" +
-	"\fvolume_epoch\x18\x0f \x01(\tR\vvolumeEpoch\"\x9f\x03\n" +
+	"\fvolume_epoch\x18\x0f \x01(\tR\vvolumeEpoch\"\xf5\x03\n" +
 	"\x0fCommandResponse\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12\x18\n" +
@@ -3540,7 +3660,9 @@ const file_proto_stream_stream_proto_rawDesc = "" +
 	"\x13sandlot_duration_ns\x18\x0e \x01(\x04R\x11sandlotDurationNs\x12\x12\n" +
 	"\x04spec\x18\x0f \x01(\tR\x04spec\x12\x1d\n" +
 	"\n" +
-	"error_code\x18\x10 \x01(\tR\terrorCode\"m\n" +
+	"error_code\x18\x10 \x01(\tR\terrorCode\x12)\n" +
+	"\x10stdout_truncated\x18\x11 \x01(\bR\x0fstdoutTruncated\x12)\n" +
+	"\x10stderr_truncated\x18\x12 \x01(\bR\x0fstderrTruncated\"m\n" +
 	"\aVMEvent\x12\x13\n" +
 	"\x05vm_id\x18\x01 \x01(\tR\x04vmId\x123\n" +
 	"\x04type\x18\x02 \x01(\x0e2\x1f.sandswap.stream.v1.VMEventTypeR\x04type\x12\x18\n" +
@@ -3712,7 +3834,7 @@ func file_proto_stream_stream_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_stream_stream_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_stream_stream_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
+var file_proto_stream_stream_proto_msgTypes = make([]protoimpl.MessageInfo, 34)
 var file_proto_stream_stream_proto_goTypes = []any{
 	(VMEventType)(0),              // 0: sandswap.stream.v1.VMEventType
 	(*NodeMessage)(nil),           // 1: sandswap.stream.v1.NodeMessage
@@ -3724,71 +3846,73 @@ var file_proto_stream_stream_proto_goTypes = []any{
 	(*VMCommand)(nil),             // 7: sandswap.stream.v1.VMCommand
 	(*UnmountRootfs)(nil),         // 8: sandswap.stream.v1.UnmountRootfs
 	(*MountRootfsAndExecute)(nil), // 9: sandswap.stream.v1.MountRootfsAndExecute
-	(*StatusExec)(nil),            // 10: sandswap.stream.v1.StatusExec
-	(*KillExec)(nil),              // 11: sandswap.stream.v1.KillExec
-	(*CleanupOverlay)(nil),        // 12: sandswap.stream.v1.CleanupOverlay
-	(*FileOp)(nil),                // 13: sandswap.stream.v1.FileOp
-	(*CommandResponse)(nil),       // 14: sandswap.stream.v1.CommandResponse
-	(*VMEvent)(nil),               // 15: sandswap.stream.v1.VMEvent
-	(*Heartbeat)(nil),             // 16: sandswap.stream.v1.Heartbeat
-	(*NodeMetrics)(nil),           // 17: sandswap.stream.v1.NodeMetrics
-	(*SpecCapacity)(nil),          // 18: sandswap.stream.v1.SpecCapacity
-	(*VmMemInfo)(nil),             // 19: sandswap.stream.v1.VmMemInfo
-	(*VmSpec)(nil),                // 20: sandswap.stream.v1.VmSpec
-	(*ProvisionCommand)(nil),      // 21: sandswap.stream.v1.ProvisionCommand
-	(*EnsureVolume)(nil),          // 22: sandswap.stream.v1.EnsureVolume
-	(*DeleteVolume)(nil),          // 23: sandswap.stream.v1.DeleteVolume
-	(*VerifyVolume)(nil),          // 24: sandswap.stream.v1.VerifyVolume
-	(*SwapTemplate)(nil),          // 25: sandswap.stream.v1.SwapTemplate
-	(*DeleteTemplate)(nil),        // 26: sandswap.stream.v1.DeleteTemplate
-	(*PullTemplate)(nil),          // 27: sandswap.stream.v1.PullTemplate
-	(*PushTemplate)(nil),          // 28: sandswap.stream.v1.PushTemplate
-	(*SaveAsTemplate)(nil),        // 29: sandswap.stream.v1.SaveAsTemplate
-	(*ListTemplates)(nil),         // 30: sandswap.stream.v1.ListTemplates
-	(*StatTemplate)(nil),          // 31: sandswap.stream.v1.StatTemplate
-	(*ProvisionResponse)(nil),     // 32: sandswap.stream.v1.ProvisionResponse
-	(*TemplateSummary)(nil),       // 33: sandswap.stream.v1.TemplateSummary
+	(*ExecEnvVar)(nil),            // 10: sandswap.stream.v1.ExecEnvVar
+	(*StatusExec)(nil),            // 11: sandswap.stream.v1.StatusExec
+	(*KillExec)(nil),              // 12: sandswap.stream.v1.KillExec
+	(*CleanupOverlay)(nil),        // 13: sandswap.stream.v1.CleanupOverlay
+	(*FileOp)(nil),                // 14: sandswap.stream.v1.FileOp
+	(*CommandResponse)(nil),       // 15: sandswap.stream.v1.CommandResponse
+	(*VMEvent)(nil),               // 16: sandswap.stream.v1.VMEvent
+	(*Heartbeat)(nil),             // 17: sandswap.stream.v1.Heartbeat
+	(*NodeMetrics)(nil),           // 18: sandswap.stream.v1.NodeMetrics
+	(*SpecCapacity)(nil),          // 19: sandswap.stream.v1.SpecCapacity
+	(*VmMemInfo)(nil),             // 20: sandswap.stream.v1.VmMemInfo
+	(*VmSpec)(nil),                // 21: sandswap.stream.v1.VmSpec
+	(*ProvisionCommand)(nil),      // 22: sandswap.stream.v1.ProvisionCommand
+	(*EnsureVolume)(nil),          // 23: sandswap.stream.v1.EnsureVolume
+	(*DeleteVolume)(nil),          // 24: sandswap.stream.v1.DeleteVolume
+	(*VerifyVolume)(nil),          // 25: sandswap.stream.v1.VerifyVolume
+	(*SwapTemplate)(nil),          // 26: sandswap.stream.v1.SwapTemplate
+	(*DeleteTemplate)(nil),        // 27: sandswap.stream.v1.DeleteTemplate
+	(*PullTemplate)(nil),          // 28: sandswap.stream.v1.PullTemplate
+	(*PushTemplate)(nil),          // 29: sandswap.stream.v1.PushTemplate
+	(*SaveAsTemplate)(nil),        // 30: sandswap.stream.v1.SaveAsTemplate
+	(*ListTemplates)(nil),         // 31: sandswap.stream.v1.ListTemplates
+	(*StatTemplate)(nil),          // 32: sandswap.stream.v1.StatTemplate
+	(*ProvisionResponse)(nil),     // 33: sandswap.stream.v1.ProvisionResponse
+	(*TemplateSummary)(nil),       // 34: sandswap.stream.v1.TemplateSummary
 }
 var file_proto_stream_stream_proto_depIdxs = []int32{
 	3,  // 0: sandswap.stream.v1.NodeMessage.hello:type_name -> sandswap.stream.v1.NodeHello
-	14, // 1: sandswap.stream.v1.NodeMessage.response:type_name -> sandswap.stream.v1.CommandResponse
-	15, // 2: sandswap.stream.v1.NodeMessage.vm_event:type_name -> sandswap.stream.v1.VMEvent
-	16, // 3: sandswap.stream.v1.NodeMessage.heartbeat:type_name -> sandswap.stream.v1.Heartbeat
-	32, // 4: sandswap.stream.v1.NodeMessage.provision_response:type_name -> sandswap.stream.v1.ProvisionResponse
+	15, // 1: sandswap.stream.v1.NodeMessage.response:type_name -> sandswap.stream.v1.CommandResponse
+	16, // 2: sandswap.stream.v1.NodeMessage.vm_event:type_name -> sandswap.stream.v1.VMEvent
+	17, // 3: sandswap.stream.v1.NodeMessage.heartbeat:type_name -> sandswap.stream.v1.Heartbeat
+	33, // 4: sandswap.stream.v1.NodeMessage.provision_response:type_name -> sandswap.stream.v1.ProvisionResponse
 	6,  // 5: sandswap.stream.v1.GatewayMessage.hello_ack:type_name -> sandswap.stream.v1.HelloAck
 	7,  // 6: sandswap.stream.v1.GatewayMessage.vm_command:type_name -> sandswap.stream.v1.VMCommand
-	21, // 7: sandswap.stream.v1.GatewayMessage.provision_command:type_name -> sandswap.stream.v1.ProvisionCommand
+	22, // 7: sandswap.stream.v1.GatewayMessage.provision_command:type_name -> sandswap.stream.v1.ProvisionCommand
 	5,  // 8: sandswap.stream.v1.NodeHello.vms:type_name -> sandswap.stream.v1.VMInfo
-	20, // 9: sandswap.stream.v1.NodeHello.specs:type_name -> sandswap.stream.v1.VmSpec
+	21, // 9: sandswap.stream.v1.NodeHello.specs:type_name -> sandswap.stream.v1.VmSpec
 	4,  // 10: sandswap.stream.v1.NodeHello.timing:type_name -> sandswap.stream.v1.NodeTiming
 	8,  // 11: sandswap.stream.v1.VMCommand.unmount_rootfs:type_name -> sandswap.stream.v1.UnmountRootfs
 	9,  // 12: sandswap.stream.v1.VMCommand.mount_rootfs_and_execute:type_name -> sandswap.stream.v1.MountRootfsAndExecute
-	10, // 13: sandswap.stream.v1.VMCommand.status_exec:type_name -> sandswap.stream.v1.StatusExec
-	11, // 14: sandswap.stream.v1.VMCommand.kill_exec:type_name -> sandswap.stream.v1.KillExec
-	13, // 15: sandswap.stream.v1.VMCommand.file_op:type_name -> sandswap.stream.v1.FileOp
-	12, // 16: sandswap.stream.v1.VMCommand.cleanup_overlay:type_name -> sandswap.stream.v1.CleanupOverlay
-	0,  // 17: sandswap.stream.v1.VMEvent.type:type_name -> sandswap.stream.v1.VMEventType
-	19, // 18: sandswap.stream.v1.Heartbeat.vm_mem:type_name -> sandswap.stream.v1.VmMemInfo
-	18, // 19: sandswap.stream.v1.Heartbeat.spec_capacity:type_name -> sandswap.stream.v1.SpecCapacity
-	17, // 20: sandswap.stream.v1.Heartbeat.metrics:type_name -> sandswap.stream.v1.NodeMetrics
-	22, // 21: sandswap.stream.v1.ProvisionCommand.ensure_volume:type_name -> sandswap.stream.v1.EnsureVolume
-	23, // 22: sandswap.stream.v1.ProvisionCommand.delete_volume:type_name -> sandswap.stream.v1.DeleteVolume
-	27, // 23: sandswap.stream.v1.ProvisionCommand.pull_template:type_name -> sandswap.stream.v1.PullTemplate
-	28, // 24: sandswap.stream.v1.ProvisionCommand.push_template:type_name -> sandswap.stream.v1.PushTemplate
-	29, // 25: sandswap.stream.v1.ProvisionCommand.save_as_template:type_name -> sandswap.stream.v1.SaveAsTemplate
-	30, // 26: sandswap.stream.v1.ProvisionCommand.list_templates:type_name -> sandswap.stream.v1.ListTemplates
-	31, // 27: sandswap.stream.v1.ProvisionCommand.stat_template:type_name -> sandswap.stream.v1.StatTemplate
-	25, // 28: sandswap.stream.v1.ProvisionCommand.swap_template:type_name -> sandswap.stream.v1.SwapTemplate
-	26, // 29: sandswap.stream.v1.ProvisionCommand.delete_template:type_name -> sandswap.stream.v1.DeleteTemplate
-	24, // 30: sandswap.stream.v1.ProvisionCommand.verify_volume:type_name -> sandswap.stream.v1.VerifyVolume
-	33, // 31: sandswap.stream.v1.ProvisionResponse.templates:type_name -> sandswap.stream.v1.TemplateSummary
-	1,  // 32: sandswap.stream.v1.NodeStream.Connect:input_type -> sandswap.stream.v1.NodeMessage
-	2,  // 33: sandswap.stream.v1.NodeStream.Connect:output_type -> sandswap.stream.v1.GatewayMessage
-	33, // [33:34] is the sub-list for method output_type
-	32, // [32:33] is the sub-list for method input_type
-	32, // [32:32] is the sub-list for extension type_name
-	32, // [32:32] is the sub-list for extension extendee
-	0,  // [0:32] is the sub-list for field type_name
+	11, // 13: sandswap.stream.v1.VMCommand.status_exec:type_name -> sandswap.stream.v1.StatusExec
+	12, // 14: sandswap.stream.v1.VMCommand.kill_exec:type_name -> sandswap.stream.v1.KillExec
+	14, // 15: sandswap.stream.v1.VMCommand.file_op:type_name -> sandswap.stream.v1.FileOp
+	13, // 16: sandswap.stream.v1.VMCommand.cleanup_overlay:type_name -> sandswap.stream.v1.CleanupOverlay
+	10, // 17: sandswap.stream.v1.MountRootfsAndExecute.env:type_name -> sandswap.stream.v1.ExecEnvVar
+	0,  // 18: sandswap.stream.v1.VMEvent.type:type_name -> sandswap.stream.v1.VMEventType
+	20, // 19: sandswap.stream.v1.Heartbeat.vm_mem:type_name -> sandswap.stream.v1.VmMemInfo
+	19, // 20: sandswap.stream.v1.Heartbeat.spec_capacity:type_name -> sandswap.stream.v1.SpecCapacity
+	18, // 21: sandswap.stream.v1.Heartbeat.metrics:type_name -> sandswap.stream.v1.NodeMetrics
+	23, // 22: sandswap.stream.v1.ProvisionCommand.ensure_volume:type_name -> sandswap.stream.v1.EnsureVolume
+	24, // 23: sandswap.stream.v1.ProvisionCommand.delete_volume:type_name -> sandswap.stream.v1.DeleteVolume
+	28, // 24: sandswap.stream.v1.ProvisionCommand.pull_template:type_name -> sandswap.stream.v1.PullTemplate
+	29, // 25: sandswap.stream.v1.ProvisionCommand.push_template:type_name -> sandswap.stream.v1.PushTemplate
+	30, // 26: sandswap.stream.v1.ProvisionCommand.save_as_template:type_name -> sandswap.stream.v1.SaveAsTemplate
+	31, // 27: sandswap.stream.v1.ProvisionCommand.list_templates:type_name -> sandswap.stream.v1.ListTemplates
+	32, // 28: sandswap.stream.v1.ProvisionCommand.stat_template:type_name -> sandswap.stream.v1.StatTemplate
+	26, // 29: sandswap.stream.v1.ProvisionCommand.swap_template:type_name -> sandswap.stream.v1.SwapTemplate
+	27, // 30: sandswap.stream.v1.ProvisionCommand.delete_template:type_name -> sandswap.stream.v1.DeleteTemplate
+	25, // 31: sandswap.stream.v1.ProvisionCommand.verify_volume:type_name -> sandswap.stream.v1.VerifyVolume
+	34, // 32: sandswap.stream.v1.ProvisionResponse.templates:type_name -> sandswap.stream.v1.TemplateSummary
+	1,  // 33: sandswap.stream.v1.NodeStream.Connect:input_type -> sandswap.stream.v1.NodeMessage
+	2,  // 34: sandswap.stream.v1.NodeStream.Connect:output_type -> sandswap.stream.v1.GatewayMessage
+	34, // [34:35] is the sub-list for method output_type
+	33, // [33:34] is the sub-list for method input_type
+	33, // [33:33] is the sub-list for extension type_name
+	33, // [33:33] is the sub-list for extension extendee
+	0,  // [0:33] is the sub-list for field type_name
 }
 
 func init() { file_proto_stream_stream_proto_init() }
@@ -3816,7 +3940,7 @@ func file_proto_stream_stream_proto_init() {
 		(*VMCommand_FileOp)(nil),
 		(*VMCommand_CleanupOverlay)(nil),
 	}
-	file_proto_stream_stream_proto_msgTypes[20].OneofWrappers = []any{
+	file_proto_stream_stream_proto_msgTypes[21].OneofWrappers = []any{
 		(*ProvisionCommand_EnsureVolume)(nil),
 		(*ProvisionCommand_DeleteVolume)(nil),
 		(*ProvisionCommand_PullTemplate)(nil),
@@ -3834,7 +3958,7 @@ func file_proto_stream_stream_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_stream_stream_proto_rawDesc), len(file_proto_stream_stream_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   33,
+			NumMessages:   34,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

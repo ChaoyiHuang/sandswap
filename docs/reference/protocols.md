@@ -150,7 +150,7 @@ identity binding (tap/IP → agent/sandfs). Exactly one action is set:
 
 | Action | Fields | Purpose |
 |--------|--------|---------|
-| `MountRootfsAndExecute` | `sandfs_id`, `volume_path`, `volume_epoch`, `command`, `background`, `timeout_ms`, `lease_duration_ms`, `install_packages`, `min_spec`, `template_ref`, `volume_mode` | Combined attach + (sync or background) exec in one RPC; the cold path is one warden `mount_and_exec` round trip, the warm path is exec-only. |
+| `MountRootfsAndExecute` | `sandfs_id`, `volume_path`, `volume_epoch`, `command`, `argv`, `env`, `cwd`, `background`, `timeout_ms`, `lease_duration_ms`, `install_packages`, `min_spec`, `template_ref`, `volume_mode` | Combined attach + (sync or background) exec in one RPC; the cold path is one warden `mount_and_exec` round trip, the warm path is exec-only. `argv` selects direct-exec mode; the node encodes the extras into the warden frame below. |
 | `UnmountRootfs` | `sandfs_id`, `volume_path`, `volume_epoch` | Bind umount of `/mnt/rootfs` + clear the virtio-fs `allowed_dirs` filter. A different path/epoch names a SUPERSEDED generation: idempotent success without touching the live mount. |
 | `StatusExec` | `sandfs_id`, `exec_id` | Poll a background exec (liveness + log tail). |
 | `KillExec` | `sandfs_id`, `exec_id` | Kill a background exec's process group. |
@@ -177,6 +177,12 @@ Field semantics:
   which use the default sticky window.
 - `install_packages` — retained on the wire for compatibility; the gateway
   fills it from the sandfs mode (flat → true, overlay → false).
+- `argv` / `env` / `cwd` — optional exec extras. `argv` and `command` are
+  mutually exclusive; the node re-validates and encodes them into the warden
+  frame's appended fields (field-layout table below). API semantics:
+  [agent-api](agent-api.md#post-agentexecute); confinement rationale:
+  [Isolation §5.1.2](../how-it-works/isolation-and-swap.md#512-per-exec-confinement).
+  The whole serialized command + extras is bounded by the single-op wire cap.
 - `min_spec` — minimum VM spec the sandfs requires; the node picks the
   smallest CLEAN VM that satisfies it. Empty = any VM.
 - `template_ref` — **an empty value is a positive statement: the volume is
@@ -240,6 +246,7 @@ re-signs it).
 | `vm_id` | The serving VM. |
 | `stdout`, `stdout_raw` | Text output; `stdout_raw` carries binary-safe bytes (FileOp reads) and takes precedence. |
 | `stderr` | Standard error (sync exec). |
+| `stdout_truncated`, `stderr_truncated` | Sync exec only: the warden output cap truncated the stream (see the response flags below), so the corresponding field is a prefix. False everywhere else. |
 | `exit_code` | Real process exit code for a completed sync exec (0–255; 128+signum for signal death); 0 for timed-out/background/FileOp results. |
 | `exec_id`, `status` | Background-exec handle and the sentinel set `done` / `running` / `killed` / `timed_out` / `expired` / `not_found`. |
 | `exec_duration_ns` | Warden-side elapsed time (monotonic clock) of the operation this response closes: spawn-to-wait for a warm sync exec; mount + exec for the cold combined op; the unmount for `UnmountRootfs`; for `FileOp`, the sub-op (0 when the sub-op itself fails) plus the mount-only time on a cold op. Zero for other ops and for sandlot-side failure responses. |
@@ -313,7 +320,7 @@ Transport: kernel vhost-vsock (zero user-space intermediary; see
 
 | Op | Code | Description |
 |----|------|-------------|
-| `OP_MOUNT_AND_EXEC` | 1 | Mount + sync exec in one RTT (cold path). An EMPTY `command` field means mount-only: establish the mount and skip the exec. |
+| `OP_MOUNT_AND_EXEC` | 1 | Mount + sync exec in one RTT (cold path). An EMPTY `command` with NO `env`/`cwd`/`argv` means mount-only: establish the mount and skip the exec. |
 | `OP_UNMOUNT` | 2 | cgroup.kill + teardown + umount + drop_caches |
 | `OP_EXEC` | 3 | Sync exec only (warm path, already mounted) |
 | `OP_MEM_STATS` | 4 | Heartbeat: guest MemAvailable / MemTotal |
@@ -331,12 +338,12 @@ op's ABI:
 
 | Op | Fields (index order) |
 |----|----------------------|
-| `OP_MOUNT_AND_EXEC` | 0 `mount_identity` (this generation's export alias, one component `[A-Za-z0-9._-]{1,64}`), 1 `mount_point` (must be exactly `/mnt/rootfs`), 2 `fs_type` (ignored), 3 `command` (empty = mount-only), 4 `timeout_ms` (ASCII), 5 `install_packages` (`"1"` = true), 6 `volume_mode` (`flat`/`overlay`, from the identity record; empty/unknown is refused) |
+| `OP_MOUNT_AND_EXEC` | 0 `mount_identity` (this generation's export alias, one component `[A-Za-z0-9._-]{1,64}`), 1 `mount_point` (must be exactly `/mnt/rootfs`), 2 `fs_type` (ignored), 3 `command` (empty = mount-only only when 7–9 are also empty), 4 `timeout_ms` (ASCII), 5 `install_packages` (`"1"` = true), 6 `volume_mode` (`flat`/`overlay`, from the identity record; empty/unknown is refused), 7 `env`, 8 `cwd`, 9 `argv` |
 | `OP_UNMOUNT` | 0 `mount_point` (must be exactly `/mnt/rootfs`), 1 `mount_identity` (empty only with `forced`), 2 `forced` (`"1"` = tear down without an identity match; reserved for re-adopt/dirty cleanup of a non-selectable VM) |
-| `OP_EXEC` | 0 `command`, 1 `timeout_ms` (ASCII), 2 `install_packages`, 3 mounted-volume identity |
+| `OP_EXEC` | 0 `command`, 1 `timeout_ms` (ASCII), 2 `install_packages`, 3 mounted-volume identity, 4 `env`, 5 `cwd`, 6 `argv` |
 | `OP_MEM_STATS` | none |
-| `OP_ASYNC_EXEC` | 0 `command`, 1 `install_packages`, 2 mounted-volume identity |
-| `OP_MOUNT_AND_ASYNC_EXEC` | 0 `mount_identity` (alias, as above), 1 `mount_point`, 2 `fs_type`, 3 `command`, 4 `install_packages`, 5 `volume_mode` (`flat`/`overlay`) |
+| `OP_ASYNC_EXEC` | 0 `command`, 1 `install_packages`, 2 mounted-volume identity, 3 `env`, 4 `cwd`, 5 `argv` |
+| `OP_MOUNT_AND_ASYNC_EXEC` | 0 `mount_identity` (alias, as above), 1 `mount_point`, 2 `fs_type`, 3 `command`, 4 `install_packages`, 5 `volume_mode` (`flat`/`overlay`), 6 `env`, 7 `cwd`, 8 `argv` |
 | `OP_STATUS_EXEC` | 0 `exec_id` |
 | `OP_KILL_EXEC` | 0 `exec_id` |
 | `OP_FILE` | 0 `sub_op` (one byte), 1 `path`, then sub-op fields; 5 mounted-volume identity |
@@ -344,6 +351,28 @@ op's ABI:
 
 `timeout_ms` 0 (or unparsable) selects the warden's configured default;
 values above its maximum are clamped.
+
+**Exec extras (`env`, `cwd`, `argv`)** — appended after the pinned identity
+field so the earlier indices never move:
+
+- `env`: NUL-separated `KEY=VALUE` entries (split at the first `=`), merged
+  over the warden's fixed agent environment for the child only.
+- `cwd`: one absolute path.
+- `argv`: NUL-separated non-empty elements; a non-empty `argv` requires an
+  empty `command`.
+
+The key charset, reserved keys, per-field caps and validation rules are the
+API contract ([agent-api](agent-api.md#post-agentexecute)); the warden
+enforces the same bounds on the wire.
+
+`cwd` is applied in the exec child's `pre_exec`, after `chroot(2)`,
+`chdir("/")` and the capability drop — never by the parent path machinery.
+A missing explicit `cwd` fails the spawn (no fallback); only the default
+`/workspace` keeps the legacy `/` fallback. The kernel-side resolution rules
+(magic-link refusal, `..` clamping) and the rationale are in
+[Isolation §5.1.2](../how-it-works/isolation-and-swap.md#512-per-exec-confinement).
+All three fields are re-validated by the warden; any violation is a
+`TRANSPORT_ERROR` (protocol violation).
 
 ### File I/O sub-operations (`OP_FILE`)
 
@@ -392,11 +421,15 @@ point-to-point kernel vsock channel, and a full-body MAC would tax large file
 writes.
 
 **Response**: `[u32 magic][u8 version][u8 code][u8 exit_code][u8
-reserved][u32 stdout_len][u32 stderr_len][u64 exec_duration_ns][u32
+flags][u32 stdout_len][u32 stderr_len][u64 exec_duration_ns][u32
 mounted_len][u8 tag[32]][stdout][stderr][mounted]` (60-byte header). The
 response tag is HMAC-SHA256 over the response label, the REQUEST nonce, and
 the fixed response fields; the sandlot refuses a response whose tag does not
-verify (and destroys the VM). The `mounted`
+verify (and destroys the VM). Header byte 7 is the **flags** byte (formerly
+reserved): bit 0 = `stdout` truncated, bit 1 = `stderr` truncated by the
+per-stream output cap. Like the reserved byte it replaces it sits outside the
+header tag — it annotates already-authenticated bytes and cannot change them.
+The `mounted`
 segment carries the basename of the volume the op left at `/mnt/rootfs`
 — non-empty only on successful mount-family ops (`OP_MOUNT_AND_EXEC`
 including mount-only, `OP_MOUNT_AND_ASYNC_EXEC`), so the sandlot can

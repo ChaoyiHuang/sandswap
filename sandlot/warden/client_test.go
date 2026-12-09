@@ -162,6 +162,15 @@ func buildResponseMounted(code uint8, exitCode uint8, stdout, stderr, mounted st
 	return buildResponseFull(code, exitCode, stdout, stderr, 0, mounted)
 }
 
+// buildResponseFlags is buildResponse with the response flag byte set (the
+// sync-exec output-truncation bits). The flag byte is outside the header tag,
+// so patching it after signing is exactly what a real warden frame allows.
+func buildResponseFlags(code, exitCode uint8, stdout, stderr string, flags uint8) []byte {
+	b := buildResponseFull(code, exitCode, stdout, stderr, 0, "")
+	b[7] = flags
+	return b
+}
+
 // --- TransportError type tests ---
 
 func TestTransportErrorError(t *testing.T) {
@@ -560,7 +569,7 @@ func TestExecWorkspace(t *testing.T) {
 	fc.respBuf.Write(resp)
 	c := newTestClient(fc)
 
-	stdout, stderr, exitCode, _, _, err := c.ExecWorkspace("ls -la", 0, false, "sandfs-a")
+	stdout, stderr, exitCode, _, _, _, _, err := c.ExecWorkspace("ls -la", ExecSpec{}, 0, false, "sandfs-a")
 	if err != nil {
 		t.Fatalf("ExecWorkspace unexpected error: %v", err)
 	}
@@ -593,12 +602,12 @@ func TestWarmOpsCarryVolumeIdentityAtPinnedPositions(t *testing.T) {
 	fc := &fakeConn{}
 	fc.respBuf.Write(buildResponse(codeOk, 0, "out", ""))
 	c := newTestClient(fc)
-	if _, _, _, _, _, err := c.ExecWorkspace("echo hi", 0, false, "sandfs-a"); err != nil {
+	if _, _, _, _, _, _, _, err := c.ExecWorkspace("echo hi", ExecSpec{}, 0, false, "sandfs-a"); err != nil {
 		t.Fatalf("ExecWorkspace: %v", err)
 	}
 	fields := parseRequestFields(t, fc.buf.Bytes())
-	if len(fields) != 4 {
-		t.Fatalf("OP_EXEC field count = %d, want 4 (identity at index 3)", len(fields))
+	if len(fields) != 7 {
+		t.Fatalf("OP_EXEC field count = %d, want 7 (identity at index 3; env/cwd/argv at 4/5/6)", len(fields))
 	}
 	if got := string(fields[3]); got != "sandfs-a" {
 		t.Errorf("OP_EXEC identity field = %q, want sandfs-a", got)
@@ -608,12 +617,12 @@ func TestWarmOpsCarryVolumeIdentityAtPinnedPositions(t *testing.T) {
 	fc = &fakeConn{}
 	fc.respBuf.Write(buildResponse(codeOk, 0, "bg-exec-1", ""))
 	c = newTestClient(fc)
-	if _, err := c.AsyncExec("sleep 1", false, "sandfs-a"); err != nil {
+	if _, err := c.AsyncExec("sleep 1", ExecSpec{}, false, "sandfs-a"); err != nil {
 		t.Fatalf("AsyncExec: %v", err)
 	}
 	fields = parseRequestFields(t, fc.buf.Bytes())
-	if len(fields) != 3 {
-		t.Fatalf("OP_ASYNC_EXEC field count = %d, want 3 (identity at index 2)", len(fields))
+	if len(fields) != 6 {
+		t.Fatalf("OP_ASYNC_EXEC field count = %d, want 6 (identity at index 2; env/cwd/argv at 3/4/5)", len(fields))
 	}
 	if got := string(fields[2]); got != "sandfs-a" {
 		t.Errorf("OP_ASYNC_EXEC identity field = %q, want sandfs-a", got)
@@ -732,7 +741,7 @@ func TestMountAndExec_Success(t *testing.T) {
 	fc.respBuf.Write(resp)
 	c := newTestClient(fc)
 
-	stdout, stderr, exitCode, _, durNs, _, err := c.MountAndExec("/dev/vda", "/mnt/rootfs", "echo hi", 30*time.Second, false, "flat")
+	stdout, stderr, exitCode, _, durNs, _, _, _, err := c.MountAndExec("/dev/vda", "/mnt/rootfs", "echo hi", ExecSpec{}, 30*time.Second, false, "flat")
 	if err != nil {
 		t.Fatalf("MountAndExec: %v", err)
 	}
@@ -747,8 +756,8 @@ func TestMountAndExec_Success(t *testing.T) {
 	if frame := fc.buf.Bytes(); frame[5] != opMountAndExec {
 		t.Errorf("op = %d, want %d", frame[5], opMountAndExec)
 	}
-	if len(fields) != 7 {
-		t.Fatalf("field count = %d, want 7", len(fields))
+	if len(fields) != 10 {
+		t.Fatalf("field count = %d, want 10", len(fields))
 	}
 	want := []string{"/dev/vda", "/mnt/rootfs", "none", "echo hi", "30000", ""}
 	for i, w := range want {
@@ -804,7 +813,7 @@ func TestMountAndExec_NonZeroExitWithDuration(t *testing.T) {
 	fc.respBuf.Write(resp)
 	c := newTestClient(fc)
 
-	_, _, exitCode, _, _, _, err := c.MountAndExec("/dev/vda", "/mnt/rootfs", "false", 0, true, "flat")
+	_, _, exitCode, _, _, _, _, _, err := c.MountAndExec("/dev/vda", "/mnt/rootfs", "false", ExecSpec{}, 0, true, "flat")
 	if err != nil {
 		t.Fatalf("non-zero exit should not be an error: %v", err)
 	}
@@ -824,7 +833,7 @@ func TestMountAndExec_RPCError(t *testing.T) {
 	fc.respBuf.Write(resp)
 	c := newTestClient(fc)
 
-	_, _, _, _, _, _, err := c.MountAndExec("/dev/nope", "/mnt/rootfs", "ls", 0, false, "flat")
+	_, _, _, _, _, _, _, _, err := c.MountAndExec("/dev/nope", "/mnt/rootfs", "ls", ExecSpec{}, 0, false, "flat")
 	if err == nil {
 		t.Fatal("expected RPC error")
 	}
@@ -858,7 +867,7 @@ func TestExecWorkspace_Fields(t *testing.T) {
 			fc.respBuf.Write(buildResponse(codeOk, 0, "", ""))
 			c := newTestClient(fc)
 
-			if _, _, _, _, _, err := c.ExecWorkspace("pip install x", tt.timeout, tt.installPackages, "sandfs-a"); err != nil {
+			if _, _, _, _, _, _, _, err := c.ExecWorkspace("pip install x", ExecSpec{}, tt.timeout, tt.installPackages, "sandfs-a"); err != nil {
 				t.Fatalf("ExecWorkspace: %v", err)
 			}
 			frame := fc.buf.Bytes()
@@ -866,10 +875,15 @@ func TestExecWorkspace_Fields(t *testing.T) {
 				t.Errorf("op = %d, want %d", frame[5], opExec)
 			}
 			fields := parseRequestFields(t, frame)
-			// Current layout: the identity field is appended at index 3 (see
-			// TestWarmOpsCarryVolumeIdentityAtPinnedPositions).
-			if len(fields) != 4 {
-				t.Fatalf("field count = %d, want 4", len(fields))
+			// Current layout: identity at index 3, env/cwd/argv at 4/5/6
+			// (see TestWarmOpsCarryVolumeIdentityAtPinnedPositions).
+			if len(fields) != 7 {
+				t.Fatalf("field count = %d, want 7", len(fields))
+			}
+			for i := 4; i <= 6; i++ {
+				if len(fields[i]) != 0 {
+					t.Errorf("field[%d] = %q, want empty (no exec extras)", i, fields[i])
+				}
 			}
 			if string(fields[1]) != tt.wantTimeout {
 				t.Errorf("timeout field = %q, want %q", fields[1], tt.wantTimeout)
@@ -889,7 +903,7 @@ func TestExecWorkspace_TimedOutStatus(t *testing.T) {
 	fc.respBuf.Write(buildResponse(codeTimedOut, 0, "", "timed out after 300s"))
 	c := newTestClient(fc)
 
-	_, _, _, status, _, err := c.ExecWorkspace("sleep 999", time.Second, false, "sandfs-a")
+	_, _, _, status, _, _, _, err := c.ExecWorkspace("sleep 999", ExecSpec{}, time.Second, false, "sandfs-a")
 	if err != nil {
 		t.Fatalf("timedOut should not be an error: %v", err)
 	}
@@ -905,7 +919,7 @@ func TestAsyncExec_Success(t *testing.T) {
 	fc.respBuf.Write(buildResponse(codeOk, 0, "bg-abc123", ""))
 	c := newTestClient(fc)
 
-	execID, err := c.AsyncExec("python server.py", false, "sandfs-a")
+	execID, err := c.AsyncExec("python server.py", ExecSpec{}, false, "sandfs-a")
 	if err != nil {
 		t.Fatalf("AsyncExec: %v", err)
 	}
@@ -917,10 +931,10 @@ func TestAsyncExec_Success(t *testing.T) {
 		t.Errorf("op = %d, want %d", frame[5], opAsyncExec)
 	}
 	fields := parseRequestFields(t, frame)
-	// Current layout: identity appended at index 2 (see
+	// Current layout: identity at index 2, env/cwd/argv at 3/4/5 (see
 	// TestWarmOpsCarryVolumeIdentityAtPinnedPositions).
-	if len(fields) != 3 {
-		t.Fatalf("field count = %d, want 3", len(fields))
+	if len(fields) != 6 {
+		t.Fatalf("field count = %d, want 6", len(fields))
 	}
 	if string(fields[1]) != "" {
 		t.Errorf("install field = %q, want empty", fields[1])
@@ -935,7 +949,7 @@ func TestAsyncExec_Error(t *testing.T) {
 	fc.respBuf.Write(buildResponse(codeTransportErr, 0, "", "spawn failed"))
 	c := newTestClient(fc)
 
-	execID, err := c.AsyncExec("x", false, "sandfs-a")
+	execID, err := c.AsyncExec("x", ExecSpec{}, false, "sandfs-a")
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -949,7 +963,7 @@ func TestMountAndAsyncExec_Success(t *testing.T) {
 	fc.respBuf.Write(buildResponse(codeOk, 0, "bg-77", ""))
 	c := newTestClient(fc)
 
-	execID, _, err := c.MountAndAsyncExec("/dev/vda", "/mnt/rootfs", "top", false, "flat")
+	execID, _, err := c.MountAndAsyncExec("/dev/vda", "/mnt/rootfs", "top", ExecSpec{}, false, "flat")
 	if err != nil {
 		t.Fatalf("MountAndAsyncExec: %v", err)
 	}
@@ -961,8 +975,8 @@ func TestMountAndAsyncExec_Success(t *testing.T) {
 		t.Errorf("op = %d, want %d", frame[5], opMountAndAsyncExec)
 	}
 	fields := parseRequestFields(t, frame)
-	if len(fields) != 6 {
-		t.Fatalf("field count = %d, want 6", len(fields))
+	if len(fields) != 9 {
+		t.Fatalf("field count = %d, want 9", len(fields))
 	}
 	if string(fields[2]) != "none" {
 		t.Errorf("fs_type field = %q, want none", fields[2])
@@ -977,7 +991,7 @@ func TestMountAndAsyncExec_Error(t *testing.T) {
 	fc.respBuf.Write(buildResponse(codeTransportErr, 0, "", "no such device"))
 	c := newTestClient(fc)
 
-	execID, _, err := c.MountAndAsyncExec("/dev/x", "/mnt/rootfs", "y", false, "flat")
+	execID, _, err := c.MountAndAsyncExec("/dev/x", "/mnt/rootfs", "y", ExecSpec{}, false, "flat")
 	if err == nil || execID != "" {
 		t.Fatalf("want error and empty execID, got (%q, %v)", execID, err)
 	}
@@ -1697,7 +1711,7 @@ func TestMountAndExec_CarriesMountedAssertion(t *testing.T) {
 	fc.respBuf.Write(buildResponseMounted(codeOk, 0, "hi\n", "", "sandfs-xyz"))
 	c := newTestClient(fc)
 
-	stdout, _, _, status, _, mounted, err := c.MountAndExec("/vols/sandfs-xyz", "/mnt/rootfs", "echo hi", 0, false, "flat")
+	stdout, _, _, status, _, mounted, _, _, err := c.MountAndExec("/vols/sandfs-xyz", "/mnt/rootfs", "echo hi", ExecSpec{}, 0, false, "flat")
 	if err != nil {
 		t.Fatalf("MountAndExec: %v", err)
 	}
@@ -1714,7 +1728,7 @@ func TestMountAndAsyncExec_CarriesMountedAssertion(t *testing.T) {
 	fc.respBuf.Write(buildResponseMounted(codeOk, 0, "bg-7", "", "sandfs-xyz"))
 	c := newTestClient(fc)
 
-	execID, mounted, err := c.MountAndAsyncExec("/vols/sandfs-xyz", "/mnt/rootfs", "sleep 10", false, "flat")
+	execID, mounted, err := c.MountAndAsyncExec("/vols/sandfs-xyz", "/mnt/rootfs", "sleep 10", ExecSpec{}, false, "flat")
 	if err != nil {
 		t.Fatalf("MountAndAsyncExec: %v", err)
 	}
@@ -1749,5 +1763,78 @@ func TestClassifyTransportRefusal(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "warden rpc failed") {
 		t.Errorf("generic form preserved: %v", err)
+	}
+}
+
+// TestExecWorkspace_SendsExtrasAndReadsTruncationFlags pins the OP_EXEC
+// extras layout (env at 4, cwd at 5, argv at 6) and the response flag byte
+// decode — the two halves of the exec-interface enhancement that cross the
+// vsock wire.
+func TestExecWorkspace_SendsExtrasAndReadsTruncationFlags(t *testing.T) {
+	fc := &fakeConn{}
+	fc.respBuf.Write(buildResponseFlags(codeOk, 3, "out", "err",
+		respFlagStdoutTruncated|respFlagStderrTruncated))
+	c := newTestClient(fc)
+
+	stdout, stderr, exitCode, status, _, outTrunc, errTrunc, err := c.ExecWorkspace("", ExecSpec{
+		Env:  map[string]string{"B": "two=2", "A": "1"},
+		Cwd:  "/workspace/sub",
+		Argv: []string{"/bin/echo", "hi"},
+	}, 0, false, "sandfs-a")
+	if err != nil {
+		t.Fatalf("ExecWorkspace: %v", err)
+	}
+	if stdout != "out" || stderr != "err" || exitCode != 3 || status != "done" {
+		t.Errorf("result = (%q,%q,%d,%q)", stdout, stderr, exitCode, status)
+	}
+	if !outTrunc || !errTrunc {
+		t.Errorf("truncation flags = (%v,%v), want (true,true)", outTrunc, errTrunc)
+	}
+
+	fields := parseRequestFields(t, fc.buf.Bytes())
+	if len(fields) != 7 {
+		t.Fatalf("OP_EXEC field count = %d, want 7", len(fields))
+	}
+	if got := string(fields[3]); got != "sandfs-a" {
+		t.Errorf("identity field = %q, want sandfs-a", got)
+	}
+	// env is sorted by key (deterministic wire bytes).
+	if got := string(fields[4]); got != "A=1\x00B=two=2" {
+		t.Errorf("env field = %q", got)
+	}
+	if got := string(fields[5]); got != "/workspace/sub" {
+		t.Errorf("cwd field = %q", got)
+	}
+	if got := string(fields[6]); got != "/bin/echo\x00hi" {
+		t.Errorf("argv field = %q", got)
+	}
+}
+
+func TestEncodeExecEnv_RejectsAmbiguousEntries(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"empty key": {"": "x"},
+		"NUL value": {"A": "x\x00y"},
+		"NUL key":   {"A\x00": "x"},
+	} {
+		if _, err := encodeExecEnv(env); err == nil {
+			t.Errorf("%s: encodeExecEnv must refuse", name)
+		}
+	}
+	if b, err := encodeExecEnv(nil); err != nil || b != nil {
+		t.Errorf("nil env = (%q,%v), want (nil,nil)", b, err)
+	}
+}
+
+func TestEncodeExecArgv_RejectsEmptyOrNUL(t *testing.T) {
+	for name, argv := range map[string][]string{
+		"empty element": {"a", ""},
+		"NUL element":   {"a\x00b"},
+	} {
+		if _, err := encodeExecArgv(argv); err == nil {
+			t.Errorf("%s: encodeExecArgv must refuse", name)
+		}
+	}
+	if b, err := encodeExecArgv(nil); err != nil || b != nil {
+		t.Errorf("nil argv = (%q,%v), want (nil,nil)", b, err)
 	}
 }

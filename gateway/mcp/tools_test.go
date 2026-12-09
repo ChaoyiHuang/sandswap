@@ -81,7 +81,7 @@ func TestBuildToolsList_RequiredFields(t *testing.T) {
 	tools := env.server.buildToolsList(env.agentID)
 
 	wantRequired := map[string][]string{
-		"execute":       {"sandfs_id", "code", "language"},
+		"execute":       {"sandfs_id"},
 		"file_read":     {"sandfs_id", "path"},
 		"file_write":    {"sandfs_id", "path"},
 		"file_stat":     {"sandfs_id", "path"},
@@ -213,5 +213,44 @@ func TestBuildToolsList_DescriptionFallback(t *testing.T) {
 	}
 	if !strings.Contains(execTool.Description, "(no description)") {
 		t.Errorf("expected '(no description)' fallback in execute description:\n%s", execTool.Description)
+	}
+}
+
+// TestExecuteToolAdvertisesArgvSemantics pins the agent-facing argv contract:
+// an agent cannot infer in-chroot argv[0] resolution, the absence of shell
+// metacharacter interpretation, the explicit-shell escape hatch, the preferred
+// non-shell forms, or the code/argv mutual exclusion from the field names
+// alone. The tool description and the argv schema must both carry them.
+func TestExecuteToolAdvertisesArgvSemantics(t *testing.T) {
+	env := newTestEnv(t)
+	var execTool mcpTool
+	found := false
+	for _, tl := range env.server.buildToolsList(env.agentID) {
+		if tl.Name == "execute" {
+			execTool = tl
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("execute tool missing")
+	}
+	for _, want := range []string{
+		"argv", "NO shell", "argv[0]", "metacharacters", "mutually exclusive", "python3",
+	} {
+		if !strings.Contains(strings.ToLower(execTool.Description), strings.ToLower(want)) {
+			t.Errorf("execute tool description missing %q:\n%s", want, execTool.Description)
+		}
+	}
+	props, _ := execTool.InputSchema["properties"].(map[string]interface{})
+	argv, _ := props["argv"].(map[string]interface{})
+	desc, _ := argv["description"].(string)
+	// The schema property is a fields-level description; the choice guidance
+	// lives ONCE in the tool description above. The property only has to state
+	// the mutual exclusion and point at that guidance.
+	for _, want := range []string{"mutually exclusive", "See the tool description"} {
+		if !strings.Contains(strings.ToLower(desc), strings.ToLower(want)) {
+			t.Errorf("argv property description missing %q: %s", want, desc)
+		}
 	}
 }

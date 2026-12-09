@@ -246,6 +246,31 @@ message MountRootfsAndExecute {
   // The exec node compares it with the signed stamp so a stale record for a
   // reused sandfs id cannot mount the new owner's volume.
   string volume_epoch = 12;
+  // env is the per-command environment merged over the warden's fixed agent
+  // environment (HOME, PATH, PYTHONUSERBASE, ...). Keys must match
+  // [A-Za-z_][A-Za-z0-9_]*; the reserved keys HOME, PATH, PYTHONUSERBASE,
+  // npm_config_prefix, CARGO_HOME and GOPATH are refused. Keys and values are
+  // UTF-8 with no NUL; the total encoded size is capped at 64 KiB. The warden
+  // applies these pre-fork via Command::envs (never to its own environment).
+  repeated ExecEnvVar env = 17;
+  // cwd is an absolute working directory applied with chdir(2) INSIDE the
+  // guest chroot, after chroot(2), on the exec child (never in the warden
+  // parent). Empty keeps the default /workspace. `..` resolves against the
+  // chroot root (the kernel clamps it there); a missing directory fails the
+  // command — there is no silent fallback. Capped at 4096 bytes.
+  string cwd = 18;
+  // argv selects direct-exec mode: argv[0] is resolved INSIDE the chroot
+  // (absolute path or PATH lookup against the fixed agent PATH) and no shell
+  // is spawned. Mutually exclusive with command (a non-empty argv requires an
+  // empty command); elements are UTF-8 with no NUL, must be non-empty, and the
+  // total encoded size is capped at 8 MiB. Empty argv = shell mode.
+  repeated string argv = 19;
+}
+
+// ExecEnvVar is one environment entry for MountRootfsAndExecute.env.
+message ExecEnvVar {
+  string key = 1;
+  string value = 2;
 }
 
 // StatusExec polls a background exec: returns its liveness (running/done/killed/
@@ -352,6 +377,12 @@ message CommandResponse {
   // Empty for successful responses and for errors without a specific code
   // (the gateway falls back to substring matching on `error`).
   string error_code = 16;
+  // stdout_truncated / stderr_truncated report that the warden's per-stream
+  // output cap (warden.max_output_bytes, default 1 MiB per stream) discarded
+  // bytes, so the returned stdout/stderr is a prefix. Only meaningful on sync
+  // exec responses; false everywhere else.
+  bool stdout_truncated = 17;
+  bool stderr_truncated = 18;
 }
 
 // VMEvent is an async notification from sandlot.
