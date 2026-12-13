@@ -111,6 +111,7 @@ type boxoutRequest struct {
 	// ExpectedTemplateRef (mount_overlay): the identity record's template ref.
 	// Boxout compares it with its tracked overlay ref and remounts from the
 	// volume's .template marker on a swap-stale mismatch.
+	OverlayRW           bool   `json:"overlay_rw,omitempty"`
 	ExpectedTemplateRef string `json:"expected_template_ref,omitempty"`
 
 	// net_stamp_identity (egress identity contract) and
@@ -267,11 +268,12 @@ func (m *BoxoutManager) ReclaimNetwork(ctx context.Context, vmID string, spec vm
 // identity record's template ref — boxout's tracking set compares it with the
 // ref its mount serves and remounts from the marker on a swap-stale mismatch.
 // Returns the ref actually backing the mount.
-func (m *BoxoutManager) MountOverlay(ctx context.Context, volumePath, expectedRef string) (string, error) {
+func (m *BoxoutManager) MountOverlay(ctx context.Context, volumePath, expectedRef string, rw bool) (string, error) {
 	resp, err := m.roundTrip(ctx, boxoutRequest{
 		Type:                "mount_overlay",
 		VolumePath:          volumePath,
 		ExpectedTemplateRef: expectedRef,
+		OverlayRW:           rw,
 	})
 	if err != nil {
 		return "", err

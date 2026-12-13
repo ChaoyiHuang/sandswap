@@ -113,7 +113,7 @@ func resolveFromAgent(store identity.Store, agent *identity.Agent, sandfsID stri
 	// again, but the gateway must not ship a corrupt record down the mount
 	// path. These are construction bugs / storage corruption, not user input —
 	// the create path validates both fields.
-	if sandfs.Mode != "flat" && sandfs.Mode != "overlay" {
+	if sandfs.Mode != "flat" && sandfs.Mode != "overlay" && sandfs.Mode != "overlay-rw" {
 		return nil, &authHTTPError{code: http.StatusInternalServerError, msg: "sandfs record has an invalid volume mode"}
 	}
 	if sandfs.RootFSPath == "" {
@@ -129,7 +129,7 @@ func resolveFromAgent(store identity.Store, agent *identity.Agent, sandfsID stri
 		MinMemoryMB:     sandfs.MinMemoryMB,
 		Template:        sandfs.Template,
 		Mode:            sandfs.Mode,
-		InstallPackages: sandfs.AllowsPackageInstall(), // derived from mode: flat→allow, overlay→deny
+		InstallPackages: sandfs.AllowsPackageInstall(), // derived from mode: flat/overlay-rw→allow, overlay→deny
 		Status:          sandfs.Status,
 		Frozen:          sandfs.Frozen,
 	}, nil

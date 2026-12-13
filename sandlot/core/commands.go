@@ -252,6 +252,15 @@ func (h *Handler) checkVolumePathContained(volumePath string) error {
 	return nil
 }
 
+func (h *Handler) prepareVolumeLower(ctx context.Context, path, ref, mode string) error {
+	rw := mode == "overlay-rw"
+	mounted, err := h.vm.MountOverlay(ctx, path, ref, rw)
+	if err == nil && rw && mounted != ref {
+		return fmt.Errorf("overlay-rw lower disagrees with record")
+	}
+	return err
+}
+
 // validateVolumeMode enforces the identity record's volume mode contract at
 // the node, before any host overlay mount or guest mount is attempted. The
 // warden mounts according to this value and never probes the volume's layout,
@@ -266,12 +275,12 @@ func validateVolumeMode(volumeMode, templateRef string) error {
 		if templateRef != "" {
 			return fmt.Errorf("volume mode flat carries template_ref %q — refusing an inconsistent mount record", templateRef)
 		}
-	case "overlay":
+	case "overlay", "overlay-rw":
 		if templateRef == "" {
 			return fmt.Errorf("volume mode overlay requires a template_ref — refusing the mount")
 		}
 	default:
-		return fmt.Errorf("volume mode %q is not flat/overlay — refusing the mount", volumeMode)
+		return fmt.Errorf("volume mode %q is not flat/overlay/overlay-rw — refusing the mount", volumeMode)
 	}
 	return nil
 }
@@ -654,7 +663,7 @@ func (h *Handler) ensureSwitchReady(ctx context.Context, state *VMState, agentID
 	if err := h.verifyVolumeIdentity(ctx, sandfsID, volumePath, volumeEpoch); err != nil {
 		return "", 0, false, err
 	}
-	if _, err := h.vm.MountOverlay(ctx, volumePath, templateRef); err != nil {
+	if err := h.prepareVolumeLower(ctx, volumePath, templateRef, volumeMode); err != nil {
 		h.unbindSandfs(sandfsID)
 		return "", 0, false, fmt.Errorf("overlay mount: %v", err)
 	}
@@ -696,7 +705,7 @@ func (h *Handler) ensureSwitchReady(ctx context.Context, state *VMState, agentID
 	state.pendingMount = &pendingMount{sandfsID: sandfsID, volumePath: volumePath, alias: alias, gen: gen, agentID: agentID, templateRef: templateRef, volumeMode: volumeMode, volumeEpoch: volumeEpoch}
 
 	setFsStart := time.Now()
-	if err := setFsAllowedDirs(ctx, state.VM.Client, []string{volumePath}, alias); err != nil {
+	if err := setFsExport(ctx, state.VM.Client, []string{volumePath}, alias, volumeMode == "overlay-rw"); err != nil {
 		// a failed filter swap leaves the VMM's exported set
 		// uncertain — the queued event may still apply late. Never reuse this
 		// VM; destroy it, exactly like the unmount clear path.
@@ -885,7 +894,7 @@ func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sa
 		if err := h.verifyVolumeIdentity(ctx, sandfsID, volumePath, volumeEpoch); err != nil {
 			return 0, err
 		}
-		if _, err := h.vm.MountOverlay(ctx, volumePath, templateRef); err != nil {
+		if err := h.prepareVolumeLower(ctx, volumePath, templateRef, volumeMode); err != nil {
 			h.unbindSandfs(sandfsID)
 			return 0, fmt.Errorf("overlay mount: %v", err)
 		}
@@ -923,7 +932,7 @@ func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sa
 		gen = state.mountGen.Load()
 		state.pendingMount = &pendingMount{sandfsID: sandfsID, volumePath: volumePath, alias: alias, gen: gen, agentID: agentID, templateRef: templateRef, volumeMode: volumeMode, volumeEpoch: volumeEpoch}
 		setFsStart := time.Now()
-		if err := setFsAllowedDirs(ctx, state.VM.Client, []string{volumePath}, alias); err != nil {
+		if err := setFsExport(ctx, state.VM.Client, []string{volumePath}, alias, volumeMode == "overlay-rw"); err != nil {
 			// same fail-closed rule as ensureSwitchReady — the VMM's
 			// exported set is uncertain, so the VM must not be reused.
 			state.pendingMount = nil

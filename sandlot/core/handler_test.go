@@ -76,7 +76,7 @@ func (*noopVMLifecycleManager) ReleaseNetwork(context.Context, string) error { r
 func (*noopVMLifecycleManager) ReclaimNetwork(context.Context, string, vmm.VMNetSpec) error {
 	return nil
 }
-func (*noopVMLifecycleManager) MountOverlay(context.Context, string, string) (string, error) {
+func (*noopVMLifecycleManager) MountOverlay(context.Context, string, string, bool) (string, error) {
 	return "", nil
 }
 func (*noopVMLifecycleManager) UnmountOverlay(context.Context, string) error { return nil }

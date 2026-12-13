@@ -152,6 +152,7 @@ the PROV instance, not here.
 
 | CLI flag | YAML key | Default | Modes |
 |---|---|---|---|
+| `-enable-overlay-rw` | `enable_overlay_rw` | false — allow new writable overlay volumes after all nodes have upgraded. Restart required. Existing volumes keep working when disabled. | all |
 | `-storage-op-deadline-sec` | `storage_op_deadline_sec` | 300 — bounds one storage op on the executing prov instance (template pulls can move GBs) | all |
 
 The API surface is unchanged: `/human/templates*` and `/human/sandfs` relay to

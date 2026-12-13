@@ -121,8 +121,8 @@ func (m *embeddedManager) ReclaimNetwork(ctx context.Context, vmID string, spec 
 // MountOverlay mounts a read-only OverlayFS at volumePath/rootfs (verifying
 // it serves expectedRef — remounting from the marker on a swap-stale
 // mismatch). Returns the ref actually backing the mount.
-func (m *embeddedManager) MountOverlay(ctx context.Context, volumePath, expectedRef string) (string, error) {
-	return m.handler.ensureReadonlyOverlayMounted(volumePath, expectedRef)
+func (m *embeddedManager) MountOverlay(ctx context.Context, volumePath, expectedRef string, rw bool) (string, error) {
+	return m.handler.ensureLower(volumePath, expectedRef, rw)
 }
 
 // UnmountOverlay unmounts the OverlayFS at volumePath/rootfs.

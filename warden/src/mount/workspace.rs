@@ -208,7 +208,7 @@ pub async fn mount_workspace(
     vol: RootAnchor,
     alias: &str,
     mount_point: &str,
-    volume_mode: &str, // identity record's mode: "flat" | "overlay"
+    volume_mode: &str, // identity record mode
     known_clean: bool, // /mnt/rootfs provably carries no leftover child mounts
 ) -> Result<()> {
     // debug level: printed at op START, so its console drain runs concurrently
@@ -253,11 +253,11 @@ pub async fn mount_workspace(
     // bind's read-only intent and skip the flat-mode stamp cover). Unknown
     // modes fail closed.
     let overlay_mode = match volume_mode {
-        "overlay" => true,
+        "overlay" | "overlay-rw" => true,
         "flat" => false,
         other => {
             return Err(anyhow!(
-                "invalid volume mode {:?}: the mount mode must come from the identity record (flat/overlay)",
+                "invalid volume mode {:?}: the mount mode must come from the identity record (flat/overlay/overlay-rw)",
                 other
             ))
         }
@@ -268,24 +268,25 @@ pub async fn mount_workspace(
     step!("mkdir_mp");
 
     if overlay_mode {
-        // ── Overlay mode: read-only overlay + writable workspace/home ──
-
-        // 1. Bind mount the overlay rootfs → /mnt/rootfs. The read-only-ness
-        //    comes from the HOST-side overlay mount (MS_RDONLY there; writes
-        //    return EROFS through virtiofsd) — the kernel drops MS_RDONLY
-        //    passed in the same call as MS_BIND (share_bind_flags_land_in_
-        //    mountinfo pins that). The source fd pins the inode: mount(2) sees
-        //    /proc/self/fd/N and cannot re-resolve a swapped path.
+        // The host kernel enforces read-only access for overlay. In
+        // overlay-rw, virtiofsd merges the same lower with a private upper.
+        // Use pinned sources for all three binds in either mode.
         let rootfs_src = vol.open_dir_strict("rootfs", logger)?;
         baremount(
             Path::new(&format!("/proc/self/fd/{}", rootfs_src.as_raw_fd())),
             Path::new(mount_point),
             "none",
-            MsFlags::MS_BIND | MsFlags::MS_RDONLY | share_harden_flags(),
+            MsFlags::MS_BIND
+                | share_harden_flags()
+                | if volume_mode == "overlay" {
+                    MsFlags::MS_RDONLY
+                } else {
+                    MsFlags::empty()
+                },
             "",
             logger,
         )
-        .context("bind mount read-only overlay")?;
+        .context("bind mount overlay root")?;
         drop(rootfs_src);
         step!("bind_rootfs");
 
@@ -348,7 +349,7 @@ pub async fn mount_workspace(
         step!("masked_proc");
         setup_minimal_dev(&root, logger, known_clean)?;
         step!("minimal_dev");
-        inject_guest_resolv_conf(&root, logger).await;
+        inject_guest_resolv_conf(&root, logger, volume_mode == "overlay-rw").await;
         step!("resolv");
     } else {
         // ── Bind-mount mode: whole directory is the rootfs ──
@@ -377,7 +378,7 @@ pub async fn mount_workspace(
         step!("minimal_dev");
         mask_volume_stamp(&root, logger, known_clean)?;
         step!("stamp_mask");
-        inject_guest_resolv_conf(&root, logger).await;
+        inject_guest_resolv_conf(&root, logger, false).await;
         step!("resolv");
     }
 
@@ -419,7 +420,7 @@ pub async fn mount_workspace(
     if overlay_mode {
         debug!(
             logger,
-            "workspace mounted: alias={} (ro overlay + rw workspace + rw home)", alias
+            "workspace mounted: alias={} (overlay + rw workspace + rw home)", alias
         );
     } else {
         debug!(logger, "workspace mounted: alias={} (bind mount)", alias);

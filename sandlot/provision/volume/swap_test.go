@@ -295,3 +295,111 @@ func TestDeleteTemplateGarbageCollectsOnlyUnreferencedLayers(t *testing.T) {
 		t.Fatal("deleted ref still resolvable")
 	}
 }
+
+func TestOverlayRWResetAndRecovery(t *testing.T) {
+	p, _, _ := newOverlayFixture(t)
+	ctx := context.Background()
+	id := "sandfs-rw"
+	if _, err := p.EnsureVolume(ctx, id, "overlay-rw", "app:v1"); err != nil {
+		t.Fatal(err)
+	}
+	dir := volPath(p, id)
+	if ok, err := upperMatches(dir, "app:v1"); err != nil || !ok {
+		t.Fatal("fresh upper missing")
+	}
+	if n, _, err := p.scanTemplateInUse(ctx, "app:v1"); err != nil || n != 2 {
+		t.Fatalf("pins %d: %v", n, err)
+	}
+	for _, name := range []string{"workspace", "home", "rootfs-upper"} {
+		if err := os.WriteFile(filepath.Join(dir, name, "probe"), []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, policy := range []string{HomeKeep, HomeArchive} {
+		if _, err := p.SwapTemplate(ctx, id, "app:v2", policy); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("accepted %s: %v", policy, err)
+		}
+	}
+	if _, err := p.SwapTemplate(ctx, id, "missing:v1", ""); err == nil {
+		t.Fatal("accepted missing target")
+	}
+	for _, name := range []string{"home", "rootfs-upper"} {
+		if _, err := os.Stat(filepath.Join(dir, name, "probe")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := p.SwapTemplate(ctx, id, "app:v2", ""); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := upperMatches(dir, "app:v2"); err != nil || !ok || markerRef(t, dir) != "app:v2" {
+		t.Fatal("mismatched committed layout")
+	}
+	for _, name := range []string{"home", "rootfs-upper"} {
+		if _, err := os.Stat(filepath.Join(dir, name, "probe")); !os.IsNotExist(err) {
+			t.Fatalf("retained %s: %v", name, err)
+		}
+	}
+	probe := filepath.Join(dir, "rootfs-upper", "installed")
+	if err := os.WriteFile(probe, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.SwapTemplate(ctx, id, "app:v2", HomeReset); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(probe); err != nil {
+		t.Fatal("retry wiped committed upper")
+	}
+	// An invalid stamp must not turn an idempotent retry into data loss.
+	if err := writeTemplateMarker(filepath.Join(dir, "rootfs-upper", ".sandswap-meta"), "unknown"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.SwapTemplate(ctx, id, "app:v2", ""); !errors.Is(err, ErrVolumeIdentityMismatch) {
+		t.Fatalf("malformed stamp: %v", err)
+	}
+	if _, err := os.Stat(probe); err != nil {
+		t.Fatal("invalid stamp caused data loss")
+	}
+	// Simulate interruption before the final marker commit.
+	if err := writeTemplateMarker(filepath.Join(dir, "rootfs-upper", ".sandswap-meta"), "v1\napp:v1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.SwapTemplate(ctx, id, "app:v2", HomeReset); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := upperMatches(dir, "app:v2"); err != nil || !ok {
+		t.Fatal("same-ref repair failed")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "workspace", "probe")); err != nil || string(b) != "data" {
+		t.Fatalf("workspace: %q, %v", b, err)
+	}
+	if err := p.DeleteVolume(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("private storage survived delete: %v", err)
+	}
+}
+
+func TestOverlayRWQuotaFailureAndRetry(t *testing.T) {
+	p, _, _ := newOverlayFixture(t)
+	original := stampQuota
+	t.Cleanup(func() { stampQuota = original })
+	p.QuotaStampCmd = "/storage/stamp"
+	stampQuota = func(context.Context, string, string, string) error { return ErrQuotaStamp }
+	ctx := context.Background()
+	const id = "sandfs-quota"
+	if _, err := p.EnsureVolume(ctx, id, "overlay-rw", "app:v1"); !errors.Is(err, ErrQuotaStamp) {
+		t.Fatalf("quota error: %v", err)
+	}
+	dir := volPath(p, id)
+	if !hasProvisioningMarker(dir) {
+		t.Fatal("uncommitted volume missing partial marker")
+	}
+	stampQuota = func(context.Context, string, string, string) error { return nil }
+	if _, err := p.EnsureVolume(ctx, id, "overlay-rw", "app:v1"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := upperMatches(dir, "app:v1"); err != nil || !ok || hasProvisioningMarker(dir) {
+		t.Fatalf("incomplete quota retry: %v", err)
+	}
+}

@@ -267,6 +267,7 @@ type GatewayConfig struct {
 	Lease             LeaseConfig             `yaml:"lease"`
 	Exec              ExecConfig              `yaml:"exec"`
 	UnmountStats      UnmountStatsConfig      `yaml:"unmount_stats"`
+	EnableOverlayRW   bool                    `yaml:"enable_overlay_rw"`
 	// StorageOpDeadlineSec bounds one storage-plane op on the executing node
 	// (template pulls can move GBs). Default 300.
 	StorageOpDeadlineSec int                `yaml:"storage_op_deadline_sec"`
@@ -876,6 +877,7 @@ type GatewayFlags struct {
 	StreamTLSCA   string
 
 	// Storage plane
+	EnableOverlayRW      bool
 	StorageOpDeadlineSec int // -storage-op-deadline-sec
 
 	// Stream concurrency / transport
@@ -1088,6 +1090,9 @@ func (cfg *GatewayConfig) ApplyFlagOverrides(flags *GatewayFlags, explicitSet ma
 		cfg.Stream.TLSCA = flags.StreamTLSCA
 	}
 	// Storage plane
+	if explicitSet["enable-overlay-rw"] {
+		cfg.EnableOverlayRW = flags.EnableOverlayRW
+	}
 	if explicitSet["storage-op-deadline-sec"] {
 		cfg.StorageOpDeadlineSec = flags.StorageOpDeadlineSec
 	}

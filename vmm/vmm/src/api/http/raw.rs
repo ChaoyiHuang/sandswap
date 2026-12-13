@@ -48,9 +48,11 @@ use virtio_devices::fs::BackendFsConfig;
 /// rejection frame.
 pub const RAW_PROTO_VERSION: u8 = 1;
 
-/// Operations. PING carries no body; SET_FS carries the encoded whitelist.
+/// Operations. PING carries no body; SET_FS carries the encoded whitelist;
+/// SET_FS_OVERLAY activates native Rust CoW overlay-rw mode for the generation.
 pub const OP_PING: u8 = 0;
 pub const OP_SET_FS: u8 = 1;
+pub const OP_SET_FS_OVERLAY: u8 = 2;
 
 /// Total request-body budget == micro_http MAX_PAYLOAD_SIZE.
 pub const MAX_FRAME_BODY: usize = 51_200;
@@ -243,9 +245,21 @@ pub fn serve_raw_connection(mut stream: UnixStream) {
                 Ok(_) => (STATUS_OK, String::new()),
                 Err(e) => (STATUS_ERROR, format!("{e}")),
             },
-            OP_SET_FS => match parse_set_fs_body(body) {
+            OP_SET_FS | OP_SET_FS_OVERLAY => match parse_set_fs_body(body) {
+                Ok(req)
+                    if header.op == OP_SET_FS_OVERLAY
+                        && (req.allowed_dirs.len() != 1 || req.alias.is_empty()) =>
+                {
+                    (
+                        STATUS_ERROR,
+                        "overlay-rw requires one volume and an alias".into(),
+                    )
+                }
                 Ok(req) => {
-                    let cfg = build_fs_config(&req.tag, &req.id, req.allowed_dirs, req.alias);
+                    let mut cfg = build_fs_config(&req.tag, &req.id, req.allowed_dirs, req.alias);
+                    if let Some(backend) = cfg.backendfs_config.as_mut() {
+                        backend.overlay_rw = header.op == OP_SET_FS_OVERLAY;
+                    }
                     match vm_set_fs(Arc::new(cfg)) {
                         Ok(_) => (STATUS_OK, String::new()),
                         Err(e) => (STATUS_ERROR, format!("{e}")),
@@ -293,6 +307,7 @@ mod tests {
     fn raw_op_wire_values_are_pinned() {
         assert_eq!(OP_PING, 0, "PING is wire op 0");
         assert_eq!(OP_SET_FS, 1, "SET_FS is wire op 1");
+        assert_eq!(OP_SET_FS_OVERLAY, 2, "SET_FS_OVERLAY is wire op 2");
     }
 
     /// encode_response must truncate on a UTF-8 BYTE boundary: MAX_RESP_BODY
@@ -483,6 +498,30 @@ mod tests {
                 client.read_exact(&mut msg).unwrap();
                 assert!(String::from_utf8(msg).unwrap().contains("not init"));
             }
+        }
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn overlay_op_refuses_clear_and_legacy_trailing_fields() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let handle = std::thread::spawn(move || serve_raw_connection(server));
+        let mut legacy = set_fs_body("sandswap", "fs0", &["/vol/a"], "alias");
+        legacy.extend_from_slice(&42u64.to_be_bytes());
+        for body in [set_fs_body("sandswap", "fs0", &[], ""), legacy] {
+            let mut frame = vec![RAW_PROTO_VERSION, OP_SET_FS_OVERLAY, 0, 0];
+            frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&body);
+            client.write_all(&frame).unwrap();
+            let mut resp = [0u8; RESP_HEADER_LEN];
+            client.read_exact(&mut resp).unwrap();
+            let h = ResponseHeader::parse(&resp);
+            assert_eq!(h.status, STATUS_ERROR);
+            let mut message = vec![0; h.body_len as usize];
+            client.read_exact(&mut message).unwrap();
+            let reason = String::from_utf8(message).unwrap();
+            assert!(reason.contains("requires one volume") || reason.contains("trailing bytes"));
         }
         drop(client);
         handle.join().unwrap();

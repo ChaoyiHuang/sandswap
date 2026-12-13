@@ -160,7 +160,7 @@ type Record struct {
 	// cannot mount a newer owner's volume.
 	VolumeEpoch string    `json:"volume_epoch,omitempty"`
 	Template    string    `json:"template"`                // template ref (e.g., "mysql:v1")
-	Mode        string    `json:"mode,omitempty"`          // "flat" | "overlay"; determines how template is consumed
+	Mode        string    `json:"mode,omitempty"`          // "flat" | "overlay" | "overlay-rw"; determines how template is consumed
 	MinVCPUs    uint32    `json:"min_vcpus,omitempty"`     // minimum vCPUs; 0 = no requirement
 	MinMemoryMB uint64    `json:"min_memory_mb,omitempty"` // minimum memory MB; 0 = no requirement
 	CreatedAt   time.Time `json:"created_at"`
@@ -203,6 +203,8 @@ type Record struct {
 	// SaveLock is the save-in-progress guard (nil except during a capture);
 	// unfreeze refuses while it is live.
 	SaveLock *SaveLock `json:"-"`
+	// Detached storage reset through atomic activation. Never exposed to clients.
+	AttachLock *SaveLock `json:"-"`
 }
 
 // SaveLock is one in-flight capture reservation: Until is the crash backstop
@@ -285,11 +287,16 @@ func (r *Record) UsesOverlayFS() bool {
 	return r.Template != "" && r.Mode != "flat"
 }
 
+// IsOverlayVolume requires an explicit supported mode for destructive operations.
+func (r *Record) IsOverlayVolume() bool {
+	return r.Mode == "overlay" || r.Mode == "overlay-rw"
+}
+
 // AllowsPackageInstall reports whether OS package installation is permitted in
-// this sandfs. Derived from mode: flat mode retains ambient caps so apt/dpkg
+// this sandfs. Derived from mode: flat and overlay-rw retain ambient caps so apt/dpkg
 // work; overlay mode drops all caps (maximum isolation). Not stored per-record.
 func (r *Record) AllowsPackageInstall() bool {
-	return r.Mode == "flat"
+	return r.Mode == "flat" || r.Mode == "overlay-rw"
 }
 
 // Store is the interface for Agent and SandFS authentication and metadata.
@@ -403,7 +410,7 @@ type CreateSandFSRequest struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"` // ≤200 chars, for agent discovery
 	Template    string `json:"template,omitempty"`    // Template reference (e.g., "mysql:v1")
-	Mode        string `json:"mode,omitempty"`        // "flat" | "overlay" (required)
+	Mode        string `json:"mode,omitempty"`        // "flat" | "overlay" | "overlay-rw" (required)
 	VCPUs       uint32 `json:"vcpus,omitempty"`       // minimum vCPUs; overrides the template default
 	MemoryMB    uint64 `json:"memory_mb,omitempty"`   // minimum memory MB; overrides the template default
 	VolumeEpoch string `json:"volume_epoch,omitempty"`

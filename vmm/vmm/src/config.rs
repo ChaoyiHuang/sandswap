@@ -1591,6 +1591,7 @@ impl FsConfig {
             security_label,
             allowed_dirs,
             alias,
+            overlay_rw: false,
         })
     }
 
@@ -2722,6 +2723,7 @@ impl VmConfig {
         if !dirs.is_empty() {
             backend.alias = new_backend.alias.clone();
         }
+        backend.overlay_rw = new_backend.overlay_rw;
         backend.allowed_dirs = Some(dirs);
 
         Ok(())

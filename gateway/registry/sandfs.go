@@ -46,9 +46,11 @@ var ErrSandfsNotDeleting = errors.New("sandfs is not in the deleting state")
 // It composes identity.Store for identity management; the storage half lives
 // behind the storage.Ops seam.
 type Registry struct {
-	store   identity.Store // auth/identity storage (MemoryStore or EtcdStore)
-	volRoot string         // shared storage root: path convention only (string joins for exec-node RPCs), never a mount
-	storage storage.Ops    // storage-plane executor; nil = unavailable (named 503, never a silent fallback)
+	// EnableOverlayRW gates new volumes only. Set once before serving.
+	EnableOverlayRW bool
+	store           identity.Store // auth/identity storage (MemoryStore or EtcdStore)
+	volRoot         string         // shared storage root: path convention only (string joins for exec-node RPCs), never a mount
+	storage         storage.Ops    // storage-plane executor; nil = unavailable (named 503, never a silent fallback)
 	// specCeiling returns the largest advertised VM spec (vcpus, memory_mb)
 	// the deployment can schedule. Storage-plane-declared minimum resources
 	// are clamped to it before they become a persistent placement
@@ -152,8 +154,10 @@ func ValidateVolumePath(volRoot, path string) error {
 	return nil
 }
 
+var ErrOverlayRWDisabled = fmt.Errorf("overlay-rw creation is disabled on this gateway")
+
 // CreateSandFS creates a new SandFS with a dedicated directory on shared storage.
-// A template reference and mode ("flat" | "overlay") are both required — mode is
+// A template reference and mode ("flat" | "overlay" | "overlay-rw") are both required — mode is
 // not auto-detected. The context bounds template downloads (flat templates
 // materialized from an OCI registry can move substantial data).
 // Returns the sandfs record (no API key — auth is via the agent's API key) and
@@ -173,8 +177,11 @@ func (r *Registry) CreateSandFS(ctx context.Context, agentID string, req identit
 	}
 
 	// 2. Mode is required (no auto-detect)
-	if req.Mode != "flat" && req.Mode != "overlay" {
-		return nil, false, fmt.Errorf("mode is required: must be \"flat\" or \"overlay\"")
+	if req.Mode == "overlay-rw" && !r.EnableOverlayRW {
+		return nil, false, ErrOverlayRWDisabled
+	}
+	if req.Mode != "flat" && req.Mode != "overlay" && req.Mode != "overlay-rw" {
+		return nil, false, fmt.Errorf("mode is required: must be \"flat\", \"overlay\" or \"overlay-rw\"")
 	}
 
 	// Storage plane must be available (named 503 upstream, never a silent

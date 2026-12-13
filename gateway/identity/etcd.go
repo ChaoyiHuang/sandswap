@@ -831,7 +831,8 @@ type etcdSandfsJSON struct {
 	// SaveLock is transient (only during a live save) and co-located with
 	// Frozen so the unfreeze-vs-save check and the clear are one etcd
 	// transaction; never serialized on the API Record.
-	SaveLock *etcdSaveLockJSON `json:"save_lock,omitempty"`
+	SaveLock   *etcdSaveLockJSON `json:"save_lock,omitempty"`
+	AttachLock *etcdSaveLockJSON `json:"attach_lock,omitempty"`
 }
 
 // etcdSaveLockJSON is the hot-record wire form of identity.SaveLock.
@@ -855,6 +856,7 @@ func encodeSandfsRecord(rec *Record) ([]byte, error) {
 		Namespace:   rec.Namespace,
 		Frozen:      rec.Frozen,
 		SaveLock:    encodeSaveLock(rec.SaveLock),
+		AttachLock:  encodeSaveLock(rec.AttachLock),
 	})
 }
 
@@ -877,6 +879,7 @@ func decodeSandfsRecord(data []byte) *Record {
 		Namespace:   ej.Namespace,
 		Frozen:      ej.Frozen,
 		SaveLock:    decodeSaveLock(ej.SaveLock),
+		AttachLock:  decodeSaveLock(ej.AttachLock),
 	}
 }
 
@@ -1652,7 +1655,7 @@ func (s *EtcdStore) CountSandFSByTemplate(templateRef string) (int, []string) {
 	for id, rec := range s.sandfs {
 		// Ref identity is the ref FILE identity (see MemoryStore): colliding
 		// encodings name the same template and must count as in use.
-		if rec.Mode == "overlay" && sandfs.RefToFilename(rec.Template) == sandfs.RefToFilename(templateRef) {
+		if rec.IsOverlayVolume() && sandfs.RefToFilename(rec.Template) == sandfs.RefToFilename(templateRef) {
 			count++
 			if len(sample) < templateInUseSampleSize {
 				sample = append(sample, id)

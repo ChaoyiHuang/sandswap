@@ -421,3 +421,26 @@ func TestIsPreviousTenantRefs(t *testing.T) {
 		}
 	}
 }
+
+func TestSetFsOverlayNoFallback(t *testing.T) {
+	forceRawTransport(t)
+	expected, err := encodeSetFsBody("fs0", "sandswap", []string{"/vol/a"}, "gen1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeRawVMM(t, func(op byte, body []byte) (byte, string) {
+		if op != 2 || string(body) != string(expected) {
+			t.Errorf("unexpected frame %d %x", op, body)
+		}
+		return rawStatusErr, "unknown op"
+	})
+	c := NewClient(f.socket())
+	if err := c.SetFsOverlay(context.Background(), "fs0", "sandswap", "/vol/a", "gen1"); err == nil {
+		t.Fatal("old peer must refuse activation")
+	}
+	for _, pair := range [][2]string{{"", "alias"}, {"/vol/a", ""}, {"relative", "alias"}, {"/vol/a", ".."}} {
+		if err := c.SetFsOverlay(context.Background(), "fs0", "sandswap", pair[0], pair[1]); err == nil {
+			t.Fatalf("accepted %v", pair)
+		}
+	}
+}

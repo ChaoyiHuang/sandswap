@@ -742,3 +742,47 @@ func TestEtcdFreezeStateAndSaveLock(t *testing.T) {
 		t.Fatalf("unfreeze left display state: %+v", got)
 	}
 }
+
+func TestEtcdOverlayRWAttachAcrossGateways(t *testing.T) {
+	first := newTestEtcdStore(t)
+	agent, _, err := first.CreateAgent(CreateAgentRequest{Name: "rw-agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := first.CreateSandFS(agent.ID, CreateSandFSRequest{Name: "rw", Template: "app:v1", Mode: "overlay-rw"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.SetSandfsStatus(rec.ID, SandfsStatusDetached); err != nil {
+		t.Fatal(err)
+	}
+	second, err := NewEtcdStore([]string{etcdEndpoint}, first.prefix, "/tmp/nonexistent-volroot", nil, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if n, _ := second.CountSandFSByTemplate("app:v1"); n != 1 {
+		t.Fatalf("detached pins = %d", n)
+	}
+	until := time.Now().Add(time.Minute)
+	if err := first.ReserveOverlayAttach(rec.ID, "a", until); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.ReserveOverlayAttach(rec.ID, "b", until); !errors.Is(err, ErrAttachBusy) {
+		t.Fatalf("accepted concurrent attach: %v", err)
+	}
+	if err := second.FinishOverlayAttach(rec.ID, "b", "app:v3", 1, 256); !errors.Is(err, ErrAttachBusy) {
+		t.Fatalf("accepted stale writer: %v", err)
+	}
+	if err := first.FinishOverlayAttach(rec.ID, "a", "app:v2", 2, 512); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		got, err := second.GetSandFS(rec.ID)
+		if err == nil && got.Template == "app:v2" && got.Status == "" && got.MinVCPUs == 2 && got.MinMemoryMB == 512 && got.AttachLock == nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("new template, resources and active status did not propagate together")
+}

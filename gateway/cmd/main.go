@@ -96,6 +96,7 @@ func main() {
 		streamAddr = flag.String("stream-addr", gwconfig.DefaultStreamAddr, "gRPC stream listen address for sandlot connections")
 		// Storage plane: local (transitional in-process) vs rpc (provision
 		// instances over the stream — the gateway host mounts no storage).
+		enableOverlayRW      = flag.Bool("enable-overlay-rw", false, "Allow creating overlay-rw SandFS volumes on shared storage (restart required)")
 		storageOpDeadlineSec = flag.Int("storage-op-deadline-sec", gwconfig.DefaultStorageOpDeadlineSec, "Bounds one storage-plane op in rpc mode, seconds (template pulls can move GBs). Restart-required.")
 		streamTLSCert        = flag.String("stream-tls-cert", "", "Stream TLS server certificate (enables TLS)")
 		streamTLSKey         = flag.String("stream-tls-key", "", "Stream TLS server private key (required if -stream-tls-cert set)")
@@ -286,6 +287,7 @@ func main() {
 		StreamTLSCert:             *streamTLSCert,
 		StreamTLSKey:              *streamTLSKey,
 		StreamTLSCA:               *streamTLSCA,
+		EnableOverlayRW:           *enableOverlayRW,
 		StorageOpDeadlineSec:      *storageOpDeadlineSec,
 		StreamSendBuffer:          *streamSendBuffer,
 		StreamWriteTimeout:        *streamWriteTimeout,

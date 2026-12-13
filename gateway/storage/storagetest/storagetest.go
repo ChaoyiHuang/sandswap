@@ -151,8 +151,12 @@ func (o *Ops) EnsureVolume(_ context.Context, sandfsID, mode, templateRef string
 	if err := os.MkdirAll(vol, 0o770); err != nil {
 		return nil, err
 	}
-	if mode == "overlay" {
-		for _, d := range []string{"workspace", "home", "rootfs"} {
+	if mode == "overlay" || mode == "overlay-rw" {
+		dirs := []string{"workspace", "home", "rootfs"}
+		if mode == "overlay-rw" {
+			dirs = append(dirs, "rootfs-upper")
+		}
+		for _, d := range dirs {
 			if err := os.MkdirAll(filepath.Join(vol, d), 0o770); err != nil {
 				return nil, err
 			}
@@ -253,6 +257,18 @@ func (o *Ops) SwapTemplate(_ context.Context, sandfsID, templateRef, homePolicy 
 	}
 	if string(cur) == templateRef {
 		return o.minResultLocked(&storage.EnsureResult{RootfsPath: vol}), nil // idempotent
+	}
+	upper := filepath.Join(vol, "rootfs-upper")
+	if _, err := os.Stat(upper); err == nil {
+		if homePolicy != storage.HomeReset {
+			return nil, fmt.Errorf("overlay-rw requires home reset")
+		}
+		if err := os.RemoveAll(upper); err != nil {
+			return nil, err
+		}
+		if err := os.Mkdir(upper, 0770); err != nil {
+			return nil, err
+		}
 	}
 	switch homePolicy {
 	case "", storage.HomeKeep:

@@ -32,17 +32,18 @@ import (
 const (
 	rawProtoVersion = 1
 
-	rawOpPing   = 0
-	rawOpSetFs  = 1
-	rawHdrLen   = 8
-	rawRespHdr  = 8
-	rawMaxBody  = 51_200 // == micro_http MAX_PAYLOAD_SIZE
-	rawMaxResp  = 1024
-	rawMaxPath  = 4095 // PATH_MAX-1: a longer path cannot exist on the host
-	rawMaxPaths = 8
-	rawMaxTag   = 32
-	rawMaxID    = 64
-	rawMaxAlias = 64
+	rawOpPing         = 0
+	rawOpSetFs        = 1
+	rawOpSetFsOverlay = 2
+	rawHdrLen         = 8
+	rawRespHdr        = 8
+	rawMaxBody        = 51_200 // == micro_http MAX_PAYLOAD_SIZE
+	rawMaxResp        = 1024
+	rawMaxPath        = 4095 // PATH_MAX-1: a longer path cannot exist on the host
+	rawMaxPaths       = 8
+	rawMaxTag         = 32
+	rawMaxID          = 64
+	rawMaxAlias       = 64
 
 	rawStatusOK            = 0
 	rawStatusErr           = 1
@@ -233,6 +234,19 @@ func encodeSetFsBody(id, tag string, allowedDirs []string, alias string) ([]byte
 		return nil, fmt.Errorf("set-fs frame body %d over cap %d", len(body), rawMaxBody)
 	}
 	return body, nil
+}
+
+// SetFsOverlay is raw-only. Falling back to SET_FS would expose the
+// private upper and control files instead of the merged root.
+func (c *Client) SetFsOverlay(ctx context.Context, id, tag, volume, alias string) error {
+	if volume == "" || alias == "" {
+		return fmt.Errorf("overlay-rw requires volume and alias")
+	}
+	body, err := encodeSetFsBody(id, tag, []string{volume}, alias)
+	if err != nil {
+		return err
+	}
+	return c.rawRoundTrip(ctx, rawOpSetFsOverlay, body)
 }
 
 // rawSetFs issues the SET_FS op over the raw frame protocol.

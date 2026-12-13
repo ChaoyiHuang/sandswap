@@ -25,6 +25,8 @@ func TestValidateVolumeMode(t *testing.T) {
 		wantErr     bool
 	}{
 		{"flat without template", "flat", "", false},
+		{"writable overlay with template", "overlay-rw", "python:v3", false},
+		{"writable overlay without template", "overlay-rw", "", true},
 		{"overlay with template", "overlay", "python:v3", false},
 		{"flat with template (inconsistent)", "flat", "python:v3", true},
 		{"overlay without template", "overlay", "", true},

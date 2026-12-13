@@ -1546,7 +1546,8 @@ func (s *Server) handleMountOverlay(ctx context.Context, req map[string]any) map
 			trackedRefPrev = ""
 		}
 	}
-	mountedRef, err := core.MountOverlay(volumePath, cfgSnap.TemplatesDir, expectedRef, trackedRefPrev)
+	rw, _ := req["overlay_rw"].(bool)
+	mountedRef, err := core.MountOverlay(volumePath, cfgSnap.TemplatesDir, expectedRef, trackedRefPrev, rw)
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}

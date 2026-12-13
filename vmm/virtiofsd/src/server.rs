@@ -11,8 +11,8 @@ use super::fs_cache_req_handler::FsCacheReqHandler;
 use crate::descriptor_utils::{Reader, Writer};
 use crate::filesystem::{
     Context, DirEntry, DirEntry2, DirectoryIterator, Entry, Extensions, FileSystem, FilterEntry,
-    GetxattrReply, ListxattrReply, Name, SecContext, SerializableFileSystem, ZeroCopyReader,
-    ZeroCopyWriter,
+    GetxattrReply, ListxattrReply, Name, OverlayActivation, SecContext, SerializableFileSystem,
+    ZeroCopyReader, ZeroCopyWriter,
 };
 use crate::fuse::*;
 use crate::passthrough::util::einval;
@@ -597,7 +597,52 @@ impl<F: FileSystem + Sync> Server<F> {
         alias: Option<&str>,
         cancel: Option<&AtomicBool>,
     ) -> Result<()> {
-        // Hold the filter lock across the tripwire, the swap AND the revoke.
+        self.update_filter_with_overlay_cancellable(whitelist, alias, None, cancel)
+    }
+
+    /// Swap the allow-list and optionally activate a native Rust CoW overlay backend
+    /// (`overlay-rw` mode) atomically under `root_filter`.
+    pub fn update_filter_with_overlay_cancellable(
+        &self,
+        whitelist: &[String],
+        alias: Option<&str>,
+        overlay: Option<&OverlayActivation>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        if overlay.is_some_and(|spec| {
+            whitelist != [spec.volume_dir.as_str()] || alias.map_or(true, str::is_empty)
+        }) {
+            return Err(Error::InvalidFilter(anyhow!(
+                "invalid overlay volume or alias"
+            )));
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(Error::InvalidFilter(anyhow!("filter update cancelled")));
+        }
+        // Do not repair a WAL or staging area while the previous export
+        // still has live users. Recheck under the publication lock below.
+        if overlay.is_some() {
+            let filter = self.root_filter.as_ref().lock().unwrap();
+            if filter.entry_count() > 0 {
+                let (handles, inode_refs) = self.fs.agent_reference_count();
+                if handles > 0 || inode_refs > 0 {
+                    return Err(Error::PreviousTenantRefs {
+                        handles,
+                        inode_refs,
+                    });
+                }
+            }
+        }
+        // Validate and open the CoW overlay directories BEFORE mutating the live
+        // filter so any missing/inaccessible layer leaves the previous filter intact.
+        let prepared_overlay = match overlay {
+            Some(spec) => Some(self.fs.prepare_overlay(spec).map_err(|e| {
+                Error::InvalidFilter(anyhow!("overlay-rw backend init failed: {e}"))
+            })?),
+            None => None,
+        };
+
+        // Hold the filter lock across the tripwire, swap AND revoke.
         //
         // Root lookups hold this same lock across their allow-list snapshot
         // AND the inode insertion that snapshot drives (see `lookup`). Without
@@ -645,6 +690,7 @@ impl<F: FileSystem + Sync> Server<F> {
         // root reference lives for the whole /mnt/volumes mount, and there is
         // no per-switch FUSE_INIT to rebuild it (see revoke_agent_state).
         self.fs.revoke_agent_state();
+        self.fs.install_overlay(prepared_overlay);
 
         Ok(())
     }

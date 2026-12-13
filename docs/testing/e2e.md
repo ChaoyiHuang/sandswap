@@ -453,6 +453,32 @@ tmpfs with the tenant's data intact; and a restart against a tree no
 configured generation derives is refused by the startup guard, with
 `-allow-seed-generation-mismatch` as the deliberate re-key path.
 
+### 5.11 `overlay-rw.sh` — private installs on a shared template
+
+Run on a dedicated KVM test host with the standard build outputs. The
+harness stops existing Sandswap processes and resets its deployment
+directory. Supply a local Ubuntu 24.04 OCI archive.
+
+```bash
+sudo env OCI_ARCHIVE=/path/to/ubuntu-24.04-oci.tar bash e2e/overlay-rw.sh
+```
+
+The test imports an overlay template and uses one VM. It exercises the
+exec and file entry points, installs `jq` through apt and dpkg, checks
+visibility after switching volumes, changes templates, and alternates
+all three volume modes. Use `APT_MIRROR` for a reachable Ubuntu mirror
+or `APT_REPO` for a trusted local directory containing preverified
+packages, dependencies and a `Packages` index. The latter uses a guest
+`file:` source with signature checks disabled for that source.
+
+Set `RW_BENCH=1` to run the HTTP latency client against the same Ubuntu
+template in three states. The baseline uses read-only overlay. Writable
+runs use fresh uppers, then 1,000 new files per upper and the installed
+package on the first volume. Use `WARM_N`, `COLD_N` (rounds per pair)
+and `SWITCH_GAP_MS` to adjust sampling. This option uses a 100 ms lease
+and raises the test process's soft open-file limit to at least 65,536,
+matching the sandlot service. Its hard limit must permit this.
+
 ## 6. Isolation
 
 ### 6.1 `overlayfs-isolation.sh` — overlay-mode security isolation

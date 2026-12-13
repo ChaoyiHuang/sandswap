@@ -76,7 +76,7 @@ type VMLifecycleManager interface {
 	// In embedded mode: calls h.ensureReadonlyOverlayMounted directly.
 	// In boxout mode: sends mount_overlay request to boxout (which has
 	// CAP_SYS_ADMIN for syscall.Mount).
-	MountOverlay(ctx context.Context, volumePath, expectedRef string) (string, error)
+	MountOverlay(ctx context.Context, volumePath, expectedRef string, rw bool) (string, error)
 
 	// UnmountOverlay unmounts the OverlayFS at volumePath/rootfs.
 	// In embedded mode: calls h.cleanupHostOverlay directly.

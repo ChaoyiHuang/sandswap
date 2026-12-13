@@ -14,6 +14,7 @@ pub mod idmap;
 pub mod limits;
 pub mod macros;
 pub mod oslib;
+pub mod overlay;
 pub mod passthrough;
 pub mod read_dir;
 pub mod sandbox;

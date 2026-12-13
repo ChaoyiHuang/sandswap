@@ -13,6 +13,7 @@ package identity
 
 import (
 	"testing"
+	"time"
 )
 
 // newLifecycleStore builds a MemoryStore with one agent, one overlay sandfs
@@ -183,5 +184,55 @@ func TestCountSandFSByTemplateOverlayOnly(t *testing.T) {
 	}
 	if count, _ := s.CountSandFSByTemplate("app:v1"); count != 0 {
 		t.Fatalf("count after swap-away = %d, want 0", count)
+	}
+}
+
+func TestOverlayAttachReservation(t *testing.T) {
+	s := newLifecycleStore(t)
+	agents, _ := s.ListAgents()
+	r, err := s.CreateSandFS(agents[0].ID, CreateSandFSRequest{Name: "rw", Mode: "overlay-rw", Template: "app:v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.AllowsPackageInstall() {
+		t.Fatal("missing Install profile")
+	}
+	if err := s.SetSandfsStatus(r.ID, SandfsStatusDetached); err != nil {
+		t.Fatal(err)
+	}
+	until := time.Now().Add(time.Minute)
+	if err := s.ReserveOverlayAttach(r.ID, "a", until); err != nil {
+		t.Fatal(err)
+	}
+	reserved, err := s.GetSandFS(r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := encodeSandfsRecord(reserved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded := decodeSandfsRecord(payload)
+	if reloaded == nil || reloaded.AttachLock == nil || checkReservation(reloaded) != ErrAttachBusy || checkCompletion(reloaded, "a", "app:v2") != nil {
+		t.Fatal("etcd round trip lost the attach reservation")
+	}
+	if err := s.ReserveOverlayAttach(r.ID, "b", until); err != ErrAttachBusy {
+		t.Fatalf("second writer: %v", err)
+	}
+	if err := s.FinishOverlayAttach(r.ID, "b", "app:v3", 0, 0); err != ErrAttachBusy {
+		t.Fatalf("stale writer: %v", err)
+	}
+	if err := s.FinishOverlayAttach(r.ID, "a", "", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReserveOverlayAttach(r.ID, "b", until); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishOverlayAttach(r.ID, "b", "app:v2", 2, 512); err != nil {
+		t.Fatal(err)
+	}
+	updated, _ := s.GetSandFS(r.ID)
+	if updated.Template != "app:v2" || updated.Status != "" || updated.MinVCPUs != 2 || updated.MinMemoryMB != 512 || updated.AttachLock != nil {
+		t.Fatal("attach fields not committed together")
 	}
 }

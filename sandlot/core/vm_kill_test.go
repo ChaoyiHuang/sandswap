@@ -54,7 +54,7 @@ func (r *recordingLifecycleManager) ReleaseNetwork(context.Context, string) erro
 func (r *recordingLifecycleManager) ReclaimNetwork(context.Context, string, vmm.VMNetSpec) error {
 	return nil
 }
-func (r *recordingLifecycleManager) MountOverlay(context.Context, string, string) (string, error) {
+func (r *recordingLifecycleManager) MountOverlay(context.Context, string, string, bool) (string, error) {
 	return "", nil
 }
 func (r *recordingLifecycleManager) UnmountOverlay(context.Context, string) error { return nil }

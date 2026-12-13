@@ -402,8 +402,8 @@ func (p *Provisioner) EnsureVolume(ctx context.Context, sandfsID, mode, template
 	if err := ValidateSandfsID(sandfsID); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
-	if mode != "flat" && mode != "overlay" {
-		return nil, fmt.Errorf("%w: mode must be \"flat\" or \"overlay\" (got %q)", ErrInvalidArgument, mode)
+	if mode != "flat" && mode != "overlay" && mode != "overlay-rw" {
+		return nil, fmt.Errorf("%w: mode must be flat, overlay or overlay-rw (got %q)", ErrInvalidArgument, mode)
 	}
 	if err := ValidateTemplateRef(templateRef); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
@@ -545,8 +545,11 @@ func (p *Provisioner) EnsureVolume(ctx context.Context, sandfsID, mode, template
 	switch mode {
 	case "flat":
 		rootfsPath, pulled, err = p.createFromFlatTemplate(ctx, volPath, templateRef)
-	case "overlay":
+	case "overlay", "overlay-rw":
 		rootfsPath, pulled, err = p.createFromOverlayTemplate(ctx, volPath, templateRef)
+		if err == nil && mode == "overlay-rw" {
+			err = newUpper(volPath, templateRef)
+		}
 	}
 	if err != nil {
 		// Leave the partial tree (marker present) so a retry self-heals; the
@@ -801,6 +804,11 @@ func removeAllContext(ctx context.Context, dir string) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
+		// Match os.RemoveAll when an interrupted reset has already moved
+		// this tree away. Still report errors in descendants.
+		if path == dir && errors.Is(walkErr, fs.ErrNotExist) {
+			return nil
+		}
 		if walkErr != nil {
 			return walkErr
 		}
@@ -899,6 +907,57 @@ func (p *Provisioner) DeleteVolume(ctx context.Context, sandfsID string) error {
 	return nil
 }
 
+// newUpper creates only fixed, fresh children. A guest never sees the
+// staging directory, metadata, or the volume-level commit marker.
+func newUpper(vol, ref string) error {
+	upper := filepath.Join(vol, "rootfs-upper")
+	meta := filepath.Join(upper, ".sandswap-meta")
+	for _, dir := range []string{upper, filepath.Join(upper, ".work"), meta} {
+		if err := os.Mkdir(dir, 0770); err != nil {
+			return err
+		}
+		if err := os.Chmod(dir, os.ModeSetgid|0770); err != nil {
+			return err
+		}
+	}
+	return writeTemplateMarker(meta, "v1\n"+ref)
+}
+
+func realDir(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir()
+}
+
+// Only missing components and a different stamp indicate an interrupted
+// reset. An I/O error is not evidence that an intact upper can be discarded.
+func upperMatches(vol, ref string) (bool, error) {
+	upper := filepath.Join(vol, "rootfs-upper")
+	meta := filepath.Join(upper, ".sandswap-meta")
+	for _, dir := range []string{upper, meta, filepath.Join(upper, ".work"), filepath.Join(vol, "home")} {
+		info, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !info.IsDir() {
+			return false, fmt.Errorf("%w: invalid overlay-rw directory %s", ErrVolumeIdentityMismatch, dir)
+		}
+	}
+	b, ok, err := sandfs.ReadMarkerFile(filepath.Join(meta, ".template"))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !ok || !strings.HasPrefix(string(b), "v1\n") || ValidateTemplateRef(string(b)[3:]) != nil {
+		return false, fmt.Errorf("%w: invalid overlay-rw stamp", ErrVolumeIdentityMismatch)
+	}
+	return string(b) == "v1\n"+ref, nil
+}
+
 // SwapTemplate re-points a DETACHED overlay sandfs's volume at a new
 // read-only template: validates/auto-pulls the ref, applies the /home
 // policy, and atomically rewrites the .template marker. workspace/ is never
@@ -929,8 +988,33 @@ func (p *Provisioner) SwapTemplate(ctx context.Context, sandfsID, templateRef, h
 	}
 	// Content-rewriting op: the same ownership proof as deletion (a swap on a
 	// mis-renamed directory would move another tenant's /home aside).
-	if err := p.requireStampOwnership(volPath, sandfsID, "swap template", "overlay"); err != nil {
+	mode := "overlay"
+	if st, ok, err := readVolumeStamp(volPath); err == nil && ok && st.Mode == "overlay-rw" {
+		mode = st.Mode
+	}
+	if err := p.requireStampOwnership(volPath, sandfsID, "swap template", mode); err != nil {
 		return nil, err
+	}
+
+	rw := mode == "overlay-rw"
+	if rw {
+		if homePolicy != "" && homePolicy != HomeReset {
+			return nil, fmt.Errorf("%w: overlay-rw requires home=reset", ErrInvalidArgument)
+		}
+		homePolicy = HomeReset
+		// Serialize detached writers even across provisioners. The identity
+		// inode survives marker replacement. Use a write fd for NFS locks.
+		fd, err := unix.Open(filepath.Join(volPath, VolumeIdentityFile), unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer unix.Close(fd)
+		if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			return nil, fmt.Errorf("lock detached volume: %w", err)
+		}
+		if !realDir(filepath.Join(volPath, "workspace")) {
+			return nil, fmt.Errorf("%w: missing overlay-rw workspace", ErrVolumeIdentityMismatch)
+		}
 	}
 
 	// Overlay volumes only: the .template marker is the swap target (a flat
@@ -944,17 +1028,6 @@ func (p *Provisioner) SwapTemplate(ctx context.Context, sandfsID, templateRef, h
 	if !ok {
 		return nil, fmt.Errorf("%w: %s has a non-regular .template marker — refusing to treat it as an overlay volume", ErrInvalidArgument, sandfsID)
 	}
-	if strings.TrimSpace(string(cur)) == templateRef {
-		// Idempotent re-issue of the same ref: nothing to move.
-		reply, rerr := p.replyRootfsPath(volPath)
-		if rerr != nil {
-			return nil, rerr
-		}
-		res := &EnsureResult{RootfsPath: reply}
-		res.MinVCPUs, res.MinMemoryMB, res.MinOK = p.StatTemplate(templateRef)
-		return res, nil
-	}
-
 	// Resolve the new ref with the same auto-pull + durable-record fail-fast
 	// as createFromOverlayTemplate: a ref whose layers were hand-removed
 	// must fail HERE, not at every dependent volume's next cold mount.
@@ -978,15 +1051,50 @@ func (p *Provisioner) SwapTemplate(ctx context.Context, sandfsID, templateRef, h
 		return nil, fmt.Errorf("%w: overlay %s source missing (template deleted?)", ErrTemplateNotFound, templateRef)
 	}
 
+	sameRef := strings.TrimSpace(string(cur)) == templateRef
+	if sameRef && rw {
+		sameRef, err = upperMatches(volPath, templateRef)
+		if err != nil {
+			return nil, fmt.Errorf("inspect current upper: %w", err)
+		}
+	}
+	if sameRef {
+		// Idempotent re-issue of the same ref: nothing to move.
+		reply, rerr := p.replyRootfsPath(volPath)
+		if rerr != nil {
+			return nil, rerr
+		}
+		res := &EnsureResult{RootfsPath: reply}
+		res.MinVCPUs, res.MinMemoryMB, res.MinOK = p.StatTemplate(templateRef)
+		return res, nil
+	}
+
+	if rw {
+		// A crash after this rename leaves no activatable old upper. A
+		// retry can finish the reset even if home was already removed.
+		upper := filepath.Join(volPath, "rootfs-upper")
+		retired := filepath.Join(volPath, ".retired-upper")
+		if _, err := removeAllOrRename(ctx, retired); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(upper, retired); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		defer func() { _, _ = removeAllOrRename(ctx, retired) }()
+	}
+
 	// /home policy: keep (nothing), archive (rename + fresh home, keep only
 	// the newest archive), reset (wipe + fresh home).
 	if err := p.applyHomePolicy(ctx, volPath, homePolicy); err != nil {
 		return nil, err
 	}
 
-	// Marker rewrite LAST and atomic: everything before this point is
-	// side-effect-only on home/ (recoverable by re-issue); from this point
-	// the volume serves the new template.
+	if rw {
+		if err := newUpper(volPath, templateRef); err != nil {
+			return nil, err
+		}
+	}
+	// Commit last. Until this rename, a changed upper cannot be mounted.
 	if err := writeTemplateMarker(volPath, templateRef); err != nil {
 		return nil, err
 	}
@@ -1242,7 +1350,7 @@ func (p *Provisioner) scanTemplateInUse(ctx context.Context, templateRef string)
 			// let one planted stamp (and, after a guest-kernel rewrite, even an
 			// authentic flat volume) block the template's deletion forever.
 			volPath := filepath.Join(p.VolRoot, id)
-			if st, ok, serr := readVolumeStamp(volPath); serr == nil && ok && st.Mode != "" && st.Mode != "overlay" {
+			if st, ok, serr := readVolumeStamp(volPath); serr == nil && ok && st.Mode != "" && st.Mode != "overlay" && st.Mode != "overlay-rw" {
 				return
 			}
 			mu.Lock()

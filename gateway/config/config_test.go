@@ -618,3 +618,18 @@ func TestValidateShed(t *testing.T) {
 		})
 	}
 }
+
+func TestOverlayRWGate(t *testing.T) {
+	baseline, cfg := Defaults(), Defaults()
+	if cfg.EnableOverlayRW {
+		t.Fatal("gate must be off by default")
+	}
+	cfg.ApplyFlagOverrides(&GatewayFlags{EnableOverlayRW: true}, map[string]bool{"enable-overlay-rw": true})
+	if !cfg.EnableOverlayRW || len(baseline.Diff(cfg).RestartReq) != 1 {
+		t.Fatal("enable-overlay-rw must require restart")
+	}
+	cfg.ApplyFlagOverrides(&GatewayFlags{}, map[string]bool{"enable-overlay-rw": true})
+	if cfg.EnableOverlayRW {
+		t.Fatal("explicit false ignored")
+	}
+}

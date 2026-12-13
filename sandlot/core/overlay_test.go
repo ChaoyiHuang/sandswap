@@ -793,3 +793,40 @@ func TestLoadOverlayRefsRefusesSymlink(t *testing.T) {
 		t.Fatalf("regular state file did not load: %v", got)
 	}
 }
+
+func TestOverlayRWRejectsMissingOrDivergentLowerEvenIfTracked(t *testing.T) {
+	h := newTestHandler()
+	vol, store := t.TempDir(), t.TempDir()
+	h.vmmCfg.TemplatesDir = store
+	const ref = "app:v1"
+	h.trackOverlay(vol, ref)
+	if err := os.WriteFile(filepath.Join(vol, ".template"), []byte(ref), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ensureLower(vol, "other:v1", true); err == nil {
+		t.Fatal("accepted a divergent marker")
+	}
+	refs := filepath.Join(store, "refs")
+	if err := os.Mkdir(refs, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(refs, sandfs.RefToFilename(ref)+".overlay.json")
+	if err := os.WriteFile(path, []byte(`{"name":"app","version":"v1","mode":"overlay","layers":["base"]}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ensureLower(vol, ref, true); err == nil {
+		t.Fatal("accepted a missing layer")
+	}
+	if err := os.MkdirAll(filepath.Join(store, "layers", "base"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := h.ensureLower(vol, ref, true); err != nil || got != ref {
+		t.Fatalf("valid tracked lower: %s %v", got, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ensureLower(vol, ref, true); err == nil {
+		t.Fatal("used a cached ref after forced removal")
+	}
+}

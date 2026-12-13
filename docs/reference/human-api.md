@@ -240,7 +240,7 @@ curl -sS -X DELETE "$GW/human/agent/$AGENT" "${AUTH[@]}"
 | `name` | string | no | Defaults to `unnamed-sandfs`. |
 | `description` | string | no | Free-form description surfaced by `GET /agent/sandfs`. The codebase convention is ≤200 characters; the gateway does not reject longer values. |
 | `template` | string | yes | Template ref (e.g. `mysql:v1`). Must be a single reference token — no `/`, `\`, NUL or `..`, ≤ 256 chars; the same charset rule the storage plane applies is enforced at the gateway, so an impossible ref is a named `400` before any storage round trip. |
-| `mode` | string | yes | `flat` \| `overlay`. Required — not auto-detected. |
+| `mode` | string | yes | `flat` \| `overlay` \| `overlay-rw`. The last mode requires the deployment opt-in. |
 | `vcpus` | uint32 | no | Minimum vCPUs the sandbox's VM must provide. `0` = no requirement (inherit the template's default, else any). Overrides the template default. |
 | `memory_mb` | uint64 | no | Minimum memory (MB) the sandbox's VM must provide. `0` = no requirement (inherit the template's default, else any). Overrides the template default. |
 
@@ -252,10 +252,12 @@ external API never uses spec names. A template-declared minimum above the
 largest advertised spec is clamped to it (with a warning) before it is stored,
 so a record can never be pinned into permanent `NO_AVAILABLE_SANDBOX`.
 
-`mode` determines the sandbox's package-installation policy, derived rather than
-per-request: **flat** mode retains ambient capabilities so OS package managers
-(apt/dpkg) work; **overlay** mode drops all capabilities (least privilege, no
-OS package installation). A flat SandFS is the template-BUILD environment:
+The record determines the package installation profile. **Flat** and
+**overlay-rw** retain the guest Install capabilities for apt and dpkg.
+**Overlay** drops them. To create an **overlay-rw** volume, set
+`enable_overlay_rw: true` on the gateway and pass an existing overlay
+template. Disabling the flag blocks new creations and leaves existing
+volumes usable. A flat SandFS is the template-BUILD environment:
 creating flat sandboxes and saving templates is an ops/admin workflow, and a
 flat sandbox handed to a tenant carries the 10-capability install profile
 inside that tenant's guest (see
@@ -314,7 +316,7 @@ default 100 / max 1000, `cursor` continues after the previous page's last ID).
 | `description` | string | Operator-set description. |
 | `rootfs_path` | string | Host volume directory. |
 | `template` | string | Template ref (empty for a template-less legacy record). |
-| `mode` | string | `flat` \| `overlay` (omitted when empty). |
+| `mode` | string | `flat` \| `overlay` \| `overlay-rw` (omitted when empty). |
 | `min_vcpus` | uint32 | Minimum vCPUs (omitted when 0). |
 | `min_memory_mb` | uint64 | Minimum memory MB (omitted when 0). |
 | `created_at` | string | RFC 3339 timestamp. |
@@ -415,6 +417,12 @@ A frozen sandfs refuses detach/attach/swap with `409 SANDFS_FROZEN`: the
 volume is the source of an in-progress (or pending) capture, so a template
 swap must wait for the operator to unfreeze it.
 
+An **overlay-rw** SandFS keeps only `/workspace` across a template change.
+Detach drains requests and leaves stored files intact. On attach or swap,
+omit `home` or send `"home":"reset"`. The gateway refuses `keep` and `archive`
+before draining. A successful change discards the writable system layer
+and `/home/agent`. Retrying the same committed ref preserves the new data.
+
 An **overlay** SandFS can change its read-only template while keeping every
 byte of agent work: `workspace/` and `home/` live in the volume, independent
 of the template layers — a swap only re-points the `rootfs/` overlay at a new
@@ -510,8 +518,9 @@ curl -sS -X POST "$GW/human/sandfs/$SF/swap-template" "${AUTH[@]}" \
 
 ### `POST /human/sandfs/{sandfs_id}/save-template` — save as local template
 
-Flat-mode SandFS only (the storage plane rejects an overlay volume because its
-rootfs is a read-only overlay). **Request** (`SaveAsTemplateRequest`, body limit
+Only flat SandFS supports capture. For `overlay-rw`, an authorized save
+returns `400` with `SANDFS_SAVE_UNSUPPORTED_MODE` before any freeze check.
+Freeze returns `SANDFS_FREEZE_FLAT_ONLY`. **Request** (`SaveAsTemplateRequest`, body limit
 1 MB):
 
 | Field | Type | Required | Description |

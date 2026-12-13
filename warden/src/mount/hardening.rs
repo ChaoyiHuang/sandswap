@@ -14,7 +14,7 @@
 //! per-attachment resolv.conf, and the defensive umount helper everything
 //! else tears down through.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use nix::errno::Errno;
 use nix::mount::MsFlags;
 use nix::sys::stat;
@@ -288,7 +288,7 @@ pub(crate) fn overlay_hot_busybox(root: &RootAnchor, logger: &Logger) -> Result<
 /// into the agent volume, whose /etc/resolv.conf is otherwise absent — the
 /// warden's own /etc/resolv.conf (set at boot) is not visible inside the
 /// chroot. Best-effort: any failure is logged and swallowed.
-pub(crate) async fn inject_guest_resolv_conf(root: &RootAnchor, logger: &Logger) {
+pub(crate) async fn inject_guest_resolv_conf(root: &RootAnchor, logger: &Logger, bind_only: bool) {
     let dns = crate::AGENT_CONFIG.net_dns.clone();
     if dns.is_empty() {
         // No warden.net_dns configured (offline VM) — leave the agent rootfs as
@@ -316,96 +316,92 @@ pub(crate) async fn inject_guest_resolv_conf(root: &RootAnchor, logger: &Logger)
     umount_verified(&path, Some(logger), &mut mounts);
     // O_NOFOLLOW write: a planted `etc/resolv.conf -> /…` symlink must never
     // turn into an arbitrary-path truncating write in the warden's namespace.
-    match etc_dir.write_file("resolv.conf", content.as_bytes(), logger) {
-        Ok(_f) => {
+    // Do not persist a VM's DNS configuration in a private upper.
+    if !bind_only {
+        if let Ok(_file) = etc_dir.write_file("resolv.conf", content.as_bytes(), logger) {
             debug!(
                 logger,
                 "inject_guest_resolv_conf: wrote {} (dns={:?})", path, dns
             );
-        }
-        Err(e) => {
-            // Write failed — most likely the read-only overlay rootfs (EROFS):
-            // overlay mode mounts /mnt/rootfs read-only, so a direct write to
-            // /etc/resolv.conf is rejected. Fall back to a bind mount from a
-            // warden-side tmpfs file. A bind mount is a namespace operation,
-            // not a filesystem write, so it can shadow a file that exists on a
-            // read-only mount (the template rootfs ships /etc/resolv.conf).
-            // Without this, the chrooted agent in overlay mode has no DNS.
-            let tmp_resolv = "/tmp/sandswap-resolv.conf";
-            // O_NOFOLLOW + regular-file check: the fallback path is in the
-            // agent's tmpfs, where a planted symlink (the agent runs as the
-            // same uid family) must not turn this into an arbitrary truncate.
-            let write_tmp = || -> std::io::Result<()> {
-                use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(tmp_resolv)?;
-                if !f.metadata()?.file_type().is_file() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "not a regular file",
-                    ));
-                }
-                f.write_all(content.as_bytes())?;
-                f.flush()
-            };
-            if let Err(e2) = write_tmp() {
-                warn!(
-                    logger,
-                    "inject_guest_resolv_conf: write {} failed ({}), and tmp fallback write {} failed ({}) — skipping",
-                    path, e, tmp_resolv, e2
-                );
-                return;
-            }
-            // Bind onto an O_NOFOLLOW fd anchor as well, so this target is as
-            // race-free as the write above.
-            let anchor = match etc_dir.open_file("resolv.conf", false, logger) {
-                Some(f) => f,
-                None => {
-                    warn!(
-                        logger,
-                        "inject_guest_resolv_conf: write {} failed ({}), and {} could not be anchored — skipping",
-                        path, e, path
-                    );
-                    return;
-                }
-            };
-            // Same class: /tmp/sandswap-resolv.conf is the WARDEN's tmpfs
-            // file — bind it read-only, or the agent's writes reach warden
-            // memory (and the file it would own anyway is the agent's own
-            // /etc/resolv.conf, not this one). In overlay mode the template
-            // rootfs is read-only, so no agent write to /etc/resolv.conf was
-            // going to reach its own storage either way. Bind THROUGH the
-            // O_PATH anchor and make it RO via mount_setattr(2): the
-            // path-based MS_REMOUNT through /proc/self/fd answers EINVAL (the
-            // exact defect fixed for the busybox bind; this second
-            // call site was missed, which silently disabled overlay DNS).
-            let bound = bind_ro_fd(tmp_resolv, &anchor, &path, logger);
-            drop(anchor);
-            if let Err(e2) = bound {
-                warn!(
-                    logger,
-                    "inject_guest_resolv_conf: write {} failed ({}), and bind mount {} -> {} failed ({}) — dropping the writable alias and skipping",
-                    path, e, tmp_resolv, path, e2
-                );
-                // Fresh snapshot: this cleanup runs right after a bind attempt
-                // on the same path and must see whatever that attempt left.
-                let mut mounts = MountSet::defensive(Some(logger));
-                umount_verified(&path, Some(logger), &mut mounts);
-                return;
-            }
-            debug!(
-                logger,
-                "inject_guest_resolv_conf: bind-mounted {} -> {} (dns={:?}, read-only rootfs fallback)",
-                tmp_resolv, path, dns
-            );
+            return;
         }
     }
+    // Overlay volumes use a node-local, read-only bind.
+    let tmp_resolv = "/tmp/sandswap-resolv.conf";
+    // O_NOFOLLOW + regular-file check: the fallback path is in the
+    // agent's tmpfs, where a planted symlink (the agent runs as the
+    // same uid family) must not turn this into an arbitrary truncate.
+    let write_tmp = || -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(tmp_resolv)?;
+        if !f.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        f.write_all(content.as_bytes())?;
+        f.flush()
+    };
+    if let Err(e2) = write_tmp() {
+        warn!(
+            logger,
+            "inject_guest_resolv_conf: temporary resolver write {} failed ({}) — skipping",
+            tmp_resolv,
+            e2
+        );
+        return;
+    }
+    // Bind onto an O_NOFOLLOW fd anchor as well, so this target is as
+    // race-free as the write above.
+    let anchor = match etc_dir.open_file("resolv.conf", false, logger) {
+        Some(f) => f,
+        None => {
+            warn!(
+                logger,
+                "inject_guest_resolv_conf: {} could not be anchored — skipping", path
+            );
+            return;
+        }
+    };
+    // Same class: /tmp/sandswap-resolv.conf is the WARDEN's tmpfs
+    // file — bind it read-only, or the agent's writes reach warden
+    // memory (and the file it would own anyway is the agent's own
+    // /etc/resolv.conf, not this one). In overlay mode the template
+    // rootfs is read-only, so no agent write to /etc/resolv.conf was
+    // going to reach its own storage either way. Bind THROUGH the
+    // O_PATH anchor and make it RO via mount_setattr(2): the
+    // path-based MS_REMOUNT through /proc/self/fd answers EINVAL (the
+    // exact defect fixed for the busybox bind; this second
+    // call site was missed, which silently disabled overlay DNS).
+    let bound = bind_ro_fd(tmp_resolv, &anchor, &path, logger);
+    drop(anchor);
+    if let Err(e2) = bound {
+        warn!(
+                    logger,
+                    "inject_guest_resolv_conf: bind mount {} -> {} failed ({}) — dropping the writable alias and skipping",
+                    tmp_resolv, path, e2
+                );
+        // Fresh snapshot: this cleanup runs right after a bind attempt
+        // on the same path and must see whatever that attempt left.
+        let mut mounts = MountSet::defensive(Some(logger));
+        umount_verified(&path, Some(logger), &mut mounts);
+        return;
+    }
+    debug!(
+        logger,
+        "inject_guest_resolv_conf: bind-mounted {} -> {} (dns={:?}, read-only rootfs fallback)",
+        tmp_resolv,
+        path,
+        dns
+    );
 }
 
 // Idempotent: real rootfs-templates vary and may already ship /proc, /dev,
@@ -886,12 +882,23 @@ pub(crate) fn setup_minimal_dev(
     ];
     for &(name, maj, min, mode) in nodes {
         let p = format!("{}/{}", dev, name);
-        let _ = stat::mknod(
+        stat::mknod(
             Path::new(&p),
             stat::SFlag::S_IFCHR,
             stat::Mode::from_bits_truncate(mode),
             nix::sys::stat::makedev(maj as u64, min as u64),
-        );
+        )
+        .context("create minimal device")?;
+        // mknod(2) masks mode with the process umask (e.g. 022 -> 0644), which
+        // breaks non-root guest users (such as `_apt` redirecting `> /dev/null`
+        // inside `apt-key`). Explicitly apply the intended device mode.
+        stat::fchmodat(
+            None,
+            Path::new(&p),
+            stat::Mode::from_bits_truncate(mode),
+            stat::FchmodatFlags::FollowSymlink,
+        )
+        .context("restore minimal device permissions")?;
     }
 
     // /dev/pts for ptys (needed by pty-based tools / shells).

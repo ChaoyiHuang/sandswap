@@ -1473,7 +1473,7 @@ fn parse_exec_spec(
 /// overlay semantics for the next mount. Empty/unknown is refused (the field
 /// ships with the protocol; there is no legacy window to keep).
 fn validate_volume_mode(mode: &str) -> bool {
-    mode == "flat" || mode == "overlay"
+    matches!(mode, "flat" | "overlay" | "overlay-rw")
 }
 
 /// Standard rejection for an invalid/absent volume_mode. TRANSPORT_ERROR:
@@ -1481,7 +1481,7 @@ fn validate_volume_mode(mode: &str) -> bool {
 fn volume_mode_rejected() -> Response {
     Response::err(
         "volume_mode",
-        anyhow::anyhow!("volume_mode must be exactly \"flat\" or \"overlay\" (record-driven mount)"),
+        anyhow::anyhow!("volume_mode must be flat, overlay or overlay-rw (record-driven mount)"),
     )
 }
 
@@ -4160,6 +4160,7 @@ mod tests {
     fn volume_mode_record_values_accepted() {
         assert!(validate_volume_mode("flat"));
         assert!(validate_volume_mode("overlay"));
+        assert!(validate_volume_mode("overlay-rw"));
     }
 
     #[test]

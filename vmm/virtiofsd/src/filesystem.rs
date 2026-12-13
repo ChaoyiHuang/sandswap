@@ -28,6 +28,13 @@ pub use fuse::{FsOptions, OpenOptions, RemovemappingOne, SetattrValid, SetxattrF
 /// generation.
 pub type FilterEntry = (String, Arc<OwnedFd>, StatExt);
 
+/// Overlay activation descriptor passed on `vm.set-fs` when mounting an `overlay-rw` volume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayActivation {
+    /// The only authorized volume. Children are derived and opened by descriptor.
+    pub volume_dir: String,
+}
+
 /// A guest-supplied NAME (one path component) that has passed component
 /// validation — the only form in which a name reaches a `FileSystem`
 /// implementation.
@@ -522,6 +529,18 @@ pub trait FileSystem {
     fn agent_reference_count(&self) -> (u64, u64) {
         (0, 0)
     }
+
+    /// Build and validate a native CoW overlay backend before swapping the active filter.
+    /// Default implementation returns `EOPNOTSUPP` for filesystems without overlay support.
+    fn prepare_overlay(
+        &self,
+        _spec: &OverlayActivation,
+    ) -> io::Result<Arc<crate::overlay::OverlayFsBackend>> {
+        Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
+
+    /// Install (or clear with `None`) a previously prepared CoW overlay backend.
+    fn install_overlay(&self, _overlay: Option<Arc<crate::overlay::OverlayFsBackend>>) {}
     /// Represents a location in the filesystem tree and can be used to perform operations that act
     /// on the metadata of a file/directory (e.g., `getattr` and `setattr`). Can also be used as the
     /// starting point for looking up paths in the filesystem tree. An `Inode` may support operating

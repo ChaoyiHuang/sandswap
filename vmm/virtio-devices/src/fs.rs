@@ -33,13 +33,13 @@ use thiserror::Error;
 use virtio_queue::{DescriptorChain, Queue, QueueOwnedT, QueueT};
 use virtiofsd::{
     descriptor_utils::{Error as VufDescriptorError, Reader, Writer},
-    filesystem::SerializableFileSystem,
+    filesystem::{OverlayActivation, SerializableFileSystem},
     fs_cache_req_handler::FsCacheReqHandler,
     fuse::{InHeader, OutHeader, RemovemappingOne},
     limits,
+    overlay::router::SandswapFs,
     passthrough::{
         self, read_only::PassthroughFsRo, xattrmap::XattrMap, CachePolicy, MigrationOnError,
-        PassthroughFs,
     },
     server::Server,
     Error as VhostUserFsError,
@@ -738,9 +738,27 @@ impl EpollHelperHandler for FsEpollHandler {
                         continue;
                     }
                     let alias = event.backendfs_config.alias.as_deref();
+                    let overlay_activation = if event.backendfs_config.overlay_rw {
+                        if allowed_dirs.len() != 1 || alias.map_or(true, str::is_empty) {
+                            let _ = event
+                                .tx
+                                .send(Err("overlay-rw requires one volume and an alias".into()));
+                            continue;
+                        }
+                        Some(OverlayActivation {
+                            volume_dir: allowed_dirs[0].clone(),
+                        })
+                    } else {
+                        None
+                    };
                     let ret = self
                         .server
-                        .update_filter_cancellable(&allowed_dirs, alias, Some(&event.cancel))
+                        .update_filter_with_overlay_cancellable(
+                            &allowed_dirs,
+                            alias,
+                            overlay_activation.as_ref(),
+                            Some(&event.cancel),
+                        )
                         .map_err(|e| {
                             // A failed whitelist swap means the previous
                             // filter stays in place — the caller gets an
@@ -811,6 +829,9 @@ pub struct BackendFsConfig {
     /// absent/empty means the deny-all (cleared) state.
     #[serde(default)]
     pub alias: Option<String>,
+    /// Enabled only by the raw overlay op, never by a plain JSON update.
+    #[serde(skip)]
+    pub overlay_rw: bool,
 }
 
 impl Default for BackendFsConfig {
@@ -832,6 +853,7 @@ impl Default for BackendFsConfig {
             security_label: false,
             allowed_dirs: default_fsconfig_allowed_dirs(),
             alias: None,
+            overlay_rw: false,
         }
     }
 }
@@ -840,7 +862,7 @@ impl Default for BackendFsConfig {
 unsafe impl ByteValued for VirtioFsConfig {}
 
 enum ServerType {
-    PassthroughFs(Server<PassthroughFs>),
+    SandswapFs(Server<SandswapFs>),
     PassthroughFsRo(Server<PassthroughFsRo>),
 }
 
@@ -867,7 +889,7 @@ macro_rules! forward_to_server {
     // Pattern: forward method with explicit arguments
     ($self:expr, $method:ident $(, $args:expr)*) => {
         match $self {
-            ServerType::PassthroughFs(server) => server.$method($($args),*),
+            ServerType::SandswapFs(server) => server.$method($($args),*),
             ServerType::PassthroughFsRo(server) => server.$method($($args),*),
         }
     };
@@ -920,10 +942,11 @@ impl ServerType {
     }
 
     impl_forward_method! {
-        fn update_filter_cancellable(
+        fn update_filter_with_overlay_cancellable(
             &self,
             whitelist: &[String],
             alias: Option<&str>,
+            overlay: Option<&OverlayActivation>,
             cancel: Option<&AtomicBool>
         ) -> virtiofsd::Result<()>
     }
@@ -1175,7 +1198,7 @@ impl Fs {
             }
             Ok(Arc::new(ServerType::PassthroughFsRo(server)))
         } else {
-            let fs = PassthroughFs::new(fs_cfg).map_err(|e| {
+            let fs = SandswapFs::new(fs_cfg).map_err(|e| {
                 ActivateError::ActivateVirtioFs(io::Error::other(format!(
                     "Failed to create internal filesystem representation: {e:?}",
                 )))
@@ -1185,7 +1208,7 @@ impl Fs {
             if let Some(hook) = destroy_hook {
                 server.set_destroy_hook(hook);
             }
-            Ok(Arc::new(ServerType::PassthroughFs(server)))
+            Ok(Arc::new(ServerType::SandswapFs(server)))
         }
     }
 
@@ -1610,14 +1633,14 @@ mod tests {
         )
         .unwrap();
 
-        let passthrough = PassthroughFs::new(passthrough::Config {
+        let sandswap = SandswapFs::new(passthrough::Config {
             root_dir: root.to_string_lossy().into_owned(),
             ..Default::default()
         })
         .unwrap();
-        passthrough.open_root_node().unwrap();
-        fs.server = Some(Arc::new(ServerType::PassthroughFs(
-            Server::new(passthrough, &[], None).unwrap(),
+        sandswap.open_root_node().unwrap();
+        fs.server = Some(Arc::new(ServerType::SandswapFs(
+            Server::new(sandswap, &[], None).unwrap(),
         )));
         fs
     }

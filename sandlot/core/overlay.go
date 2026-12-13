@@ -67,10 +67,20 @@ func (h *Handler) getCachedRefEntry(templatesDir, ref string) (*overlayRefEntry,
 	}
 	h.overlayMu.RUnlock()
 
-	// Cache miss: search for mode-suffixed ref files on disk.
+	entry, err := readOverlayEntry(templatesDir, ref, "overlay", "flat")
+	if err != nil {
+		return nil, err
+	}
+	h.overlayMu.Lock()
+	h.overlayCache[ref] = entry
+	h.overlayMu.Unlock()
+	return entry, nil
+}
+
+func readOverlayEntry(templatesDir, ref string, modes ...string) (*overlayRefEntry, error) {
 	refBase := sandfs.RefToFilename(ref)
 	var refData []byte
-	for _, mode := range []string{"overlay", "flat"} {
+	for _, mode := range modes {
 		refFile := filepath.Join(templatesDir, "refs", refBase+"."+mode+".json")
 		data, err := os.ReadFile(refFile)
 		if err == nil {
@@ -119,10 +129,6 @@ func (h *Handler) getCachedRefEntry(templatesDir, ref string) (*overlayRefEntry,
 		}
 	}
 
-	// Store in cache.
-	h.overlayMu.Lock()
-	h.overlayCache[ref] = &entry
-	h.overlayMu.Unlock()
 	return &entry, nil
 }
 
@@ -204,6 +210,41 @@ func pathWithin(p, dir string) bool {
 // Returns the ref actually backing the mount ("" for flat volumes — no
 // overlay).
 func (h *Handler) ensureReadonlyOverlayMounted(volumePath, expectedRef string) (string, error) {
+	return h.ensureLower(volumePath, expectedRef, false)
+}
+
+// A tracked local mount can outlive a forced template deletion. Validate
+// the writable view against storage even when the kernel mount is cached.
+func (h *Handler) ensureLower(volumePath, expectedRef string, rw bool) (string, error) {
+	if rw {
+		ref, flat, err := readTemplateMarker(volumePath)
+		if err != nil || flat || ref != expectedRef || expectedRef == "" {
+			return "", fmt.Errorf("overlay-rw template marker disagrees with record")
+		}
+		cfg := h.CurrentVMMConfig()
+		dir := cfg.TemplatesDir
+		if dir == "" {
+			dir = filepath.Join(filepath.Dir(cfg.VolumesDir), "templates")
+		}
+		entry, err := readOverlayEntry(dir, ref, "overlay")
+		if err != nil {
+			return "", err
+		}
+		if entry.Mode != "" && entry.Mode != "overlay" {
+			return "", fmt.Errorf("expected overlay template")
+		}
+		for _, id := range entry.Layers {
+			if info, err := os.Stat(resolveLayerPath(dir, id)); err != nil || !info.IsDir() {
+				return "", fmt.Errorf("overlay-rw lower unavailable")
+			}
+		}
+		h.overlayMu.Lock()
+		if h.overlayCache == nil {
+			h.overlayCache = make(map[string]*overlayRefEntry)
+		}
+		h.overlayCache[ref] = entry
+		h.overlayMu.Unlock()
+	}
 	sandfsDir := volumePath // volumePath is now $volRoot/sandfs-xxx
 	mountDir := filepath.Join(sandfsDir, "rootfs")
 
@@ -244,7 +285,13 @@ func (h *Handler) ensureReadonlyOverlayMounted(volumePath, expectedRef string) (
 	}
 
 	// Check if already mounted by reading /proc/self/mountinfo.
-	if isMountPoint(mountDir) {
+	if rw && isMountPoint(mountDir) {
+		// An untracked mount may still be serving the previous template.
+		// The current marker alone cannot identify its kernel lower.
+		if err := h.cleanupHostOverlay(sandfsDir); err != nil {
+			return "", fmt.Errorf("unmount untracked lower: %w", err)
+		}
+	} else if !rw && isMountPoint(mountDir) {
 		// Already mounted (e.g. restored from mountinfo at startup without a
 		// persisted ref): mount stays; read the marker to learn WHICH ref it
 		// should serve. A marker/expectation disagreement remounts from the
@@ -271,6 +318,9 @@ func (h *Handler) ensureReadonlyOverlayMounted(volumePath, expectedRef string) (
 	ref, flat, err := readTemplateMarker(sandfsDir)
 	if err != nil {
 		return "", err
+	}
+	if rw && (flat || ref != expectedRef) {
+		return "", fmt.Errorf("overlay-rw template changed during mount")
 	}
 	if flat {
 		// No template marker → bind-mount mode, no overlay needed
@@ -1046,7 +1096,7 @@ const OverlayReaperInterval = reaperInterval
 // caller's tracking-set value for this volume ("" = unknown/untracked). A
 // tracked/expected mismatch — or an untracked mount whose marker disagrees
 // with the expectation — remounts from the marker (storage truth).
-func MountOverlay(volumePath, templatesDir, expectedRef, trackedRef string) (string, error) {
+func MountOverlay(volumePath, templatesDir, expectedRef, trackedRef string, rw bool) (string, error) {
 	h := &Handler{
 		vmmCfg: vmm.Config{
 			TemplatesDir: templatesDir,
@@ -1060,7 +1110,7 @@ func MountOverlay(volumePath, templatesDir, expectedRef, trackedRef string) (str
 		// caller's set already knows this mount exists and what it serves.
 		h.mountedOverlays[volumePath] = trackedRef
 	}
-	return h.ensureReadonlyOverlayMounted(volumePath, expectedRef)
+	return h.ensureLower(volumePath, expectedRef, rw)
 }
 
 // UnmountOverlay unmounts the overlay at <volumePath>/rootfs. Exported for

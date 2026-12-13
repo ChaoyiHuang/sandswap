@@ -1412,6 +1412,10 @@ const virtioFsTag = "sandswap"
 // or cleanup step past its budget — a normal VMM answers set-fs in
 // microseconds, so the bound never bites on the healthy path.
 func setFsAllowedDirs(ctx context.Context, client *vmm.Client, allowedDirs []string, alias string) error {
+	return setFsExport(ctx, client, allowedDirs, alias, false)
+}
+
+func setFsExport(ctx context.Context, client *vmm.Client, allowedDirs []string, alias string, rw bool) error {
 	if client == nil {
 		return nil
 	}
@@ -1421,7 +1425,12 @@ func setFsAllowedDirs(ctx context.Context, client *vmm.Client, allowedDirs []str
 		defer cancel()
 	}
 	return setFsTripwireRetry(
-		func() error { return client.SetFs(ctx, virtioFsDeviceID, virtioFsTag, allowedDirs, alias) },
+		func() error {
+			if rw {
+				return client.SetFsOverlay(ctx, virtioFsDeviceID, virtioFsTag, allowedDirs[0], alias)
+			}
+			return client.SetFs(ctx, virtioFsDeviceID, virtioFsTag, allowedDirs, alias)
+		},
 		prevRefsRetryDelay,
 	)
 }

@@ -127,7 +127,7 @@ func apiSandFS(g Global, args []string) {
 		fs.StringVar(&name, "name", "", "sandfs name (required)")
 		fs.StringVar(&desc, "description", "", "sandfs description")
 		fs.StringVar(&template, "template", "", "template ref (e.g. ubuntu:24.04)")
-		fs.StringVar(&mode, "mode", "flat", "flat | overlay")
+		fs.StringVar(&mode, "mode", "flat", "flat | overlay | overlay-rw")
 		fs.Uint64Var(&vcpus, "vcpus", 0, "minimum vCPUs (0 = inherit template/no requirement)")
 		fs.Uint64Var(&memMB, "memory-mb", 0, "minimum memory MB (0 = inherit/no requirement)")
 		fs.Parse(args[1:])
@@ -193,7 +193,7 @@ func apiSandFS(g Global, args []string) {
 			fail("api sandfs swap-template <sandfs-id> <template-ref> [--home keep|archive|reset] [--wait-sec N]")
 		}
 		fs := newFlagSet("api sandfs swap-template")
-		home := fs.String("home", "", "what happens to /home/agent on attach: keep (default) | archive | reset")
+		home := fs.String("home", "", "what happens to /home/agent on attach: keep (overlay default) | archive | reset (required for overlay-rw)")
 		waitSec := fs.Int("wait-sec", 0, "drain wait budget in seconds (0 = server default 15)")
 		fs.Parse(args[3:])
 		switch *home {
@@ -285,7 +285,7 @@ func apiSandFS(g Global, args []string) {
 // homePolicyFlag registers the shared --home keep|archive|reset flag on fs and
 // parses args, returning the validated policy ("" = server default keep).
 func homePolicyFlag(fs *flag.FlagSet, args []string) string {
-	home := fs.String("home", "", "what happens to /home/agent on attach: keep (default) | archive | reset")
+	home := fs.String("home", "", "what happens to /home/agent on attach: keep (overlay default) | archive | reset (required for overlay-rw)")
 	_ = fs.Parse(args)
 	switch *home {
 	case "", "keep", "archive", "reset":

@@ -323,6 +323,7 @@ func wireStorageBackend(reg *registry.Registry, streamSrv *stream.Server, cfg *g
 	if deadline <= 0 {
 		deadline = 5 * time.Minute
 	}
+	reg.EnableOverlayRW = cfg.EnableOverlayRW
 	reg.SetStorageOps(storage.NewRPC(streamSrv, deadline))
 	logger.Info("storage plane: provision instances over the node stream (ops are a named 503 until one connects)", "opDeadline", deadline)
 }

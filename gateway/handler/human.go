@@ -856,7 +856,7 @@ type HumanCreateSandFSRequest struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"` // ≤200 chars, for agent discovery
 	Template    string `json:"template,omitempty"`    // Template reference (e.g., "mysql:v1")
-	Mode        string `json:"mode"`                  // "flat" | "overlay" (required)
+	Mode        string `json:"mode"`                  // "flat" | "overlay" | "overlay-rw" (required)
 	VCPUs       uint32 `json:"vcpus,omitempty"`       // minimum vCPUs; overrides the template default
 	MemoryMB    uint64 `json:"memory_mb,omitempty"`   // minimum memory MB; overrides the template default
 }
@@ -927,6 +927,10 @@ func (h *HumanHandler) createSandFS(w http.ResponseWriter, r *http.Request) {
 		VCPUs:       req.VCPUs,
 		MemoryMB:    req.MemoryMB,
 	})
+	if errors.Is(err, registry.ErrOverlayRWDisabled) {
+		writeJSONError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if err != nil {
 		// Named storage-plane refusals (503 no-provisioner / 422 unknown
 		// template) — never an anonymous 500.
@@ -1477,8 +1481,8 @@ func (h *HumanHandler) detachTemplate(w http.ResponseWriter, r *http.Request, sa
 	if frozenLifecycleRefusal(w, rec) {
 		return
 	}
-	if rec.Mode != "overlay" {
-		writeJSONError(w, "detach-template requires an overlay-mode sandfs (flat volumes have no separate template layer)", http.StatusBadRequest)
+	if !rec.IsOverlayVolume() {
+		writeJSONError(w, "detach-template requires an overlay or overlay-rw sandfs (flat volumes have no separate template layer)", http.StatusBadRequest)
 		return
 	}
 	// A deletion in flight OWNS the lifecycle: detaching here would flip the
@@ -1569,8 +1573,8 @@ func (h *HumanHandler) attachFlow(w http.ResponseWriter, r *http.Request, sandfs
 	if frozenLifecycleRefusal(w, rec) {
 		return nil, false
 	}
-	if rec.Mode != "overlay" {
-		writeJSONError(w, "attach-template requires an overlay-mode sandfs", http.StatusBadRequest)
+	if !rec.IsOverlayVolume() {
+		writeJSONError(w, "attach-template requires an overlay or overlay-rw sandfs", http.StatusBadRequest)
 		return nil, false
 	}
 	if rec.Status != identity.SandfsStatusDetached {
@@ -1604,6 +1608,40 @@ func (h *HumanHandler) attachFlow(w http.ResponseWriter, r *http.Request, sandfs
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute) // auto-pull can move GBs
 	defer cancel()
+	if !checkSwapHome(w, rec, &req.Home) {
+		return nil, false
+	}
+	commit := h.identityStore.UpdateSandfsTemplate
+	if rec.Mode == "overlay-rw" {
+		store, supported := h.identityStore.(identity.OverlayAttachStore)
+		token, err := newSaveLockToken()
+		if !supported || err != nil {
+			writeJSONError(w, "attach reservation unavailable", http.StatusServiceUnavailable)
+			return nil, false
+		}
+		// The storage RPC is bounded at ten minutes above. Keep the
+		// reservation through the record update, with a crash backstop.
+		if err := store.ReserveOverlayAttach(sandfsID, token, time.Now().Add(12*time.Minute)); err != nil {
+			if errors.Is(err, identity.ErrAttachBusy) || errors.Is(err, identity.ErrSandfsNotDetached) {
+				writeJSONError(w, "another attach or lifecycle transition is in progress", http.StatusConflict)
+			} else {
+				writeJSONError(w, "cannot reserve attach", http.StatusServiceUnavailable)
+			}
+			return nil, false
+		}
+		defer func() {
+			if token != "" {
+				_ = store.FinishOverlayAttach(sandfsID, token, "", 0, 0)
+			}
+		}()
+		commit = func(id, ref string, cpus uint32, mem uint64) error {
+			err := store.FinishOverlayAttach(id, token, ref, cpus, mem)
+			if err == nil {
+				token = ""
+			}
+			return err
+		}
+	}
 	swap, err := ops.SwapTemplate(ctx, sandfsID, req.TemplateRef, req.Home)
 	if err != nil {
 		h.writeStorageErr(w, err, "swap template")
@@ -1630,7 +1668,7 @@ func (h *HumanHandler) attachFlow(w http.ResponseWriter, r *http.Request, sandfs
 	if swap.MinOK {
 		vcpus, memMB = swap.MinVCPUs, swap.MinMemoryMB
 	}
-	if err := h.identityStore.UpdateSandfsTemplate(sandfsID, req.TemplateRef, vcpus, memMB); err != nil {
+	if err := commit(sandfsID, req.TemplateRef, vcpus, memMB); err != nil {
 		if errors.Is(err, identity.ErrSandfsNotDetached) {
 			// A concurrent delete (or a newer detach) took the record after this
 			// attach's detached check while the storage swap was running. The
@@ -1701,8 +1739,11 @@ func (h *HumanHandler) swapTemplate(w http.ResponseWriter, r *http.Request, sand
 	if frozenLifecycleRefusal(w, rec) {
 		return
 	}
-	if rec.Mode != "overlay" {
-		writeJSONError(w, "swap-template requires an overlay-mode sandfs (flat volumes have no separate template layer)", http.StatusBadRequest)
+	if !rec.IsOverlayVolume() {
+		writeJSONError(w, "swap-template requires an overlay or overlay-rw sandfs (flat volumes have no separate template layer)", http.StatusBadRequest)
+		return
+	}
+	if !checkSwapHome(w, rec, &req.Home) {
 		return
 	}
 	// Same ownership rule as detach: a deletion in flight wins the lifecycle.
@@ -1975,6 +2016,19 @@ func (h *HumanHandler) pushTemplate(w http.ResponseWriter, r *http.Request, temp
 	})
 }
 
+// Validate before the one-shot drain as well as on a standalone attach.
+func checkSwapHome(w http.ResponseWriter, rec *identity.Record, home *string) bool {
+	if rec.Mode != "overlay-rw" {
+		return true
+	}
+	if *home != "" && *home != storage.HomeReset {
+		writeJSONError(w, "overlay-rw retains only workspace, home must be reset", http.StatusBadRequest)
+		return false
+	}
+	*home = storage.HomeReset
+	return true
+}
+
 // SaveAsTemplateRequest is the body for POST /human/sandfs/:id/save-template.
 type SaveAsTemplateRequest struct {
 	TemplateRef string `json:"template_ref"` // e.g., "sqlite:v2"
@@ -2022,6 +2076,12 @@ func (h *HumanHandler) saveAsTemplate(w http.ResponseWriter, r *http.Request, sa
 		// Defense in depth: flat sandfs never enter the lifecycle states.
 		if !rec.IsActive() {
 			writeSandfsNotActive(w, rec.Status)
+			return
+		}
+		if rec.Mode == "overlay-rw" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"error": "overlay-rw volumes cannot be captured", "error_code": "SANDFS_SAVE_UNSUPPORTED_MODE"})
 			return
 		}
 		if !rec.Frozen {

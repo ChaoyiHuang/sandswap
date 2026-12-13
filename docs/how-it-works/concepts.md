@@ -73,11 +73,11 @@ One line each; the linked page is where each is actually explained.
   during which the same agent's next call reuses the still-mounted VM — what
   makes consecutive calls warm. See [VM Lifecycle](vm-lifecycle.md).
 - **Template** — a rootfs image stored as an OCI artifact that a SandFS is
-  seeded from (flat) or layered under (overlay). See [Templates](templates.md)
-  and [SandFS](sandfs.md).
-- **Flat / Overlay** — the two SandFS volume modes: a fully writable copy
-  versus a read-only shared base with a writable `workspace/`. See
-  [SandFS](sandfs.md).
+  seeded from (flat) or layered under (overlay and overlay-rw). See
+  [Templates](templates.md) and [SandFS](sandfs.md).
+- **Volume mode** — flat copies a writable root. Overlay shares a read-only
+  root. The opt-in overlay-rw mode adds private system changes to that
+  shared root. See [SandFS](sandfs.md).
 - **etcd** — the distributed key-value store that Gateways and sandns share in
   multi-gateway deployments. Ownership, health, and routing records
   live here. See [Ownership & DNS](ownership-and-dns.md).
