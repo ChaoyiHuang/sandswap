@@ -444,11 +444,12 @@ pub(crate) const CODE_APP_ERROR: u8 = 1; // business failure (FileOp ENOENT, Mem
 pub(crate) const CODE_TRANSPORT_ERROR: u8 = 2; // handler/transport/protocol error; sandlot invalidates the connection
 
 // Response header flag bits (header byte 7, formerly reserved). Set on a sync
-// exec response when the per-stream output cap (max_output_bytes) discarded
-// bytes, so the corresponding response segment is a prefix of the command's
-// output. Informational and deliberately outside the header tag, exactly as
-// the reserved byte was: it annotates already-authenticated bytes and cannot
-// change the output, the exit code, or the mounted identity.
+// exec response when the per-stream output cap (max_output_bytes) discarded at
+// least one byte; the corresponding response segment is capped at the limit
+// and may carry the truncation marker in place of its tail. Informational and
+// deliberately outside the header tag, exactly as the reserved byte was: it
+// annotates already-authenticated bytes and cannot change the output, the exit
+// code, or the mounted identity.
 pub(crate) const RESP_FLAG_STDOUT_TRUNCATED: u8 = 1 << 0;
 pub(crate) const RESP_FLAG_STDERR_TRUNCATED: u8 = 1 << 1;
 pub(crate) const CODE_BG_RUNNING: u8 = 3; // status_exec: background exec still running
@@ -458,6 +459,7 @@ pub(crate) const CODE_TIMED_OUT: u8 = 6; // sync exec exceeded its timeout
 pub(crate) const CODE_MOUNT_TARGET_NOT_EXPORTED: u8 = 7; // mount alias not in the current filter generation (VM healthy)
 pub(crate) const CODE_UNMOUNT_NOT_MOUNTED: u8 = 8; // unmount idempotent no-op (nothing was mounted)
 pub(crate) const CODE_UNMOUNT_MISMATCH: u8 = 9; // unmount identity differs from the live mount; nothing torn down
+pub(crate) const CODE_EXEC_SETUP_FAILED: u8 = 10; // exec child could not be set up/exec'd (bad cwd/argv, pre-exec failure); NO agent code ran, VM healthy
 
 // Maximum request body size is configurable via AgentConfig.max_body_len
 // (kernel cmdline warden.max_body_len / env MAX_BODY_LEN, default 16 MiB).
@@ -902,6 +904,23 @@ impl Response {
         Response {
             version: PROTOCOL_VERSION,
             code: CODE_TRANSPORT_ERROR,
+            exit_code: 0,
+            flags: 0,
+            stdout: Vec::new(),
+            stderr: format!("{}: {}", what, e).into_bytes(),
+            mounted: Vec::new(),
+            exec_duration_ns: 0,
+        }
+    }
+    /// The exec child could not be set up or exec'd (missing cwd, unresolvable
+    /// argv[0], pre-exec fence failure). No agent code ran and the VM state is
+    /// unchanged, so this is a command-level failure: the sandlot must keep the
+    /// VM and the mounted volume, and the gateway can answer 4xx. The message
+    /// goes into stderr for the exec callers.
+    fn exec_setup_failed(what: &str, e: impl std::fmt::Display) -> Self {
+        Response {
+            version: PROTOCOL_VERSION,
+            code: CODE_EXEC_SETUP_FAILED,
             exit_code: 0,
             flags: 0,
             stdout: Vec::new(),
@@ -2388,7 +2407,13 @@ async fn exec(
                 }
             }
         }
-        Err(e) => Response::err("exec", e),
+        Err(e) => {
+            if e.downcast_ref::<crate::exec::ExecSetupFailed>().is_some() {
+                Response::exec_setup_failed("exec", e)
+            } else {
+                Response::err("exec", e)
+            }
+        }
     }
 }
 
@@ -2953,7 +2978,13 @@ async fn async_exec(
             mounted: Vec::new(),
             exec_duration_ns: 0,
         },
-        Err(e) => Response::err("async_exec", e),
+        Err(e) => {
+            if e.downcast_ref::<crate::exec::ExecSetupFailed>().is_some() {
+                Response::exec_setup_failed("async_exec", e)
+            } else {
+                Response::err("async_exec", e)
+            }
+        }
     }
 }
 
@@ -3422,7 +3453,7 @@ mod tests {
     #[test]
     fn encode_response_header_layout() {
         // Verify the exact byte layout of the 60-byte response header:
-        // [magic(4)][version(1)][code(1)][exit_code(1)][reserved(1)][stdout_len(4)][stderr_len(4)][exec_duration_ns(8)][mounted_len(4)][tag(32)]
+        // [magic(4)][version(1)][code(1)][exit_code(1)][flags(1)][stdout_len(4)][stderr_len(4)][exec_duration_ns(8)][mounted_len(4)][tag(32)]
         let resp = Response {
             version: PROTOCOL_VERSION,
             code: CODE_OK,
@@ -3438,7 +3469,7 @@ mod tests {
         assert_eq!(hdr[4], PROTOCOL_VERSION);
         assert_eq!(hdr[5], CODE_OK);
         assert_eq!(hdr[6], 42);
-        assert_eq!(hdr[7], 0); // reserved
+        assert_eq!(hdr[7], 0); // no RESP_FLAG_* bits on this response
         assert_eq!(u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]), 10);
         assert_eq!(u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]), 5);
         assert_eq!(
@@ -3453,6 +3484,53 @@ mod tests {
         // when AGENT_CONFIG is initialized; a zero tag is still a valid
         // 32-byte field, so assert only the length here).
         assert_eq!(hdr.len(), RESP_HEADER_LEN);
+    }
+
+    /// A failed exec setup is an app-level outcome: the VM is healthy (no
+    /// agent code ran), so the response must not use CODE_TRANSPORT_ERROR
+    /// (which makes the sandlot destroy the VM) and the message must ride
+    /// stderr for the exec callers.
+    #[test]
+    fn exec_setup_failed_is_app_level_and_carries_stderr() {
+        let resp = Response::exec_setup_failed("exec", "spawn failed: ENOENT");
+        assert_eq!(resp.code, CODE_EXEC_SETUP_FAILED);
+        assert_ne!(resp.code, CODE_TRANSPORT_ERROR);
+        assert_eq!(resp.exec_duration_ns, 0);
+        assert!(resp.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&resp.stderr),
+            "exec: spawn failed: ENOENT"
+        );
+    }
+
+    /// The truncation flags are one byte (formerly reserved), packed from the
+    /// two per-stream booleans and carried on the sync-exec response. The
+    /// sandlot decodes this byte (client_test.go), so both halves of the ABI
+    /// are pinned: a swapped/shifted bit here would silently mislabel the
+    /// output as complete or truncated.
+    #[test]
+    fn encode_response_header_flags_byte_carries_truncation_bits() {
+        assert_eq!(truncation_flags(false, false), 0);
+        assert_eq!(truncation_flags(true, false), RESP_FLAG_STDOUT_TRUNCATED);
+        assert_eq!(truncation_flags(false, true), RESP_FLAG_STDERR_TRUNCATED);
+        assert_eq!(
+            truncation_flags(true, true),
+            RESP_FLAG_STDOUT_TRUNCATED | RESP_FLAG_STDERR_TRUNCATED
+        );
+
+        let resp = Response::ok_exec(
+            3,
+            b"out".to_vec(),
+            b"err".to_vec(),
+            truncation_flags(true, true),
+            0,
+        );
+        let hdr = encode_response_header(&resp, &[0u8; NONCE_LEN]);
+        assert_eq!(hdr[6], 3, "the flag byte must not shift the exit code");
+        assert_eq!(
+            hdr[7],
+            RESP_FLAG_STDOUT_TRUNCATED | RESP_FLAG_STDERR_TRUNCATED
+        );
     }
 
     #[test]
@@ -4216,6 +4294,85 @@ mod tests {
         let r = parse_exec_spec(&req, String::new(), IDX_EXEC_ENV, IDX_EXEC_CWD, IDX_EXEC_ARGV);
         assert!(r.is_err());
         assert!(String::from_utf8_lossy(&r.err().unwrap().stderr).contains("empty element"));
+    }
+
+    /// The warden re-validates every bound the gateway enforces: the byte caps
+    /// are checked before decoding (a hostile peer must not make PID 1 walk an
+    /// arbitrarily large field), and the entry caps stop a many-tiny-entries
+    /// blob that stays under the byte cap.
+    #[test]
+    fn parse_exec_spec_enforces_size_and_entry_limits() {
+        let mut env = Vec::with_capacity(MAX_EXEC_ENV_BYTES + 1);
+        env.extend_from_slice(b"A=");
+        env.resize(MAX_EXEC_ENV_BYTES + 1, b'x');
+        let req = request(OP_EXEC, &[b"true", b"0", b"0", b"alias", env.as_slice()]);
+        let err = parse_exec_spec(
+            &req,
+            "true".to_string(),
+            IDX_EXEC_ENV,
+            IDX_EXEC_CWD,
+            IDX_EXEC_ARGV,
+        )
+        .err()
+        .expect("oversize env bytes must be refused");
+        assert!(String::from_utf8_lossy(&err.stderr).contains("exceeds"));
+
+        let mut env = Vec::new();
+        for i in 0..=MAX_EXEC_ENV_ENTRIES {
+            if i > 0 {
+                env.push(0);
+            }
+            env.extend_from_slice(format!("K{}=", i).as_bytes());
+        }
+        let req = request(OP_EXEC, &[b"true", b"0", b"0", b"alias", env.as_slice()]);
+        let err = parse_exec_spec(
+            &req,
+            "true".to_string(),
+            IDX_EXEC_ENV,
+            IDX_EXEC_CWD,
+            IDX_EXEC_ARGV,
+        )
+        .err()
+        .expect("too many env entries must be refused");
+        assert!(String::from_utf8_lossy(&err.stderr).contains("more than"));
+
+        let mut argv = Vec::new();
+        for i in 0..=MAX_EXEC_ARGV_ENTRIES {
+            if i > 0 {
+                argv.push(0);
+            }
+            argv.push(b'a');
+        }
+        let req = request(
+            OP_EXEC,
+            &[b"", b"0", b"0", b"alias", b"", b"", argv.as_slice()],
+        );
+        let err = parse_exec_spec(
+            &req,
+            String::new(),
+            IDX_EXEC_ENV,
+            IDX_EXEC_CWD,
+            IDX_EXEC_ARGV,
+        )
+        .err()
+        .expect("too many argv entries must be refused");
+        assert!(String::from_utf8_lossy(&err.stderr).contains("more than"));
+
+        let argv = vec![b'x'; MAX_EXEC_ARGV_BYTES + 1];
+        let req = request(
+            OP_EXEC,
+            &[b"", b"0", b"0", b"alias", b"", b"", argv.as_slice()],
+        );
+        let err = parse_exec_spec(
+            &req,
+            String::new(),
+            IDX_EXEC_ENV,
+            IDX_EXEC_CWD,
+            IDX_EXEC_ARGV,
+        )
+        .err()
+        .expect("oversize argv bytes must be refused");
+        assert!(String::from_utf8_lossy(&err.stderr).contains("exceeds"));
     }
 
     // ── parse_fields: field-count cap ───────────────────────────────

@@ -188,7 +188,7 @@ see [SandFS §Template swap](../how-it-works/sandfs.md#5-template-swap-detachatt
 
 | Subcommand | Flags |
 |------------|-------|
-| `api execute` | `--agent` / `--api-key`, `--sandfs` (required), `--code` (required), `--language` (default `shell`), `--timeout` (sync, seconds), `--background`, `--lease` (background run-time cap, seconds) |
+| `api execute` | `--agent` / `--api-key`, `--sandfs` (required), one of `--code`/`--argv` (`--argv` is a JSON array, direct exec with no shell), `--language` (default `shell`; ignored with `--argv`), `--env KEY=VALUE` (repeatable), `--cwd` (absolute, inside the sandbox), `--timeout` (sync, seconds), `--background`, `--lease` (background run-time cap, seconds) |
 | `api exec-status <exec_id>` | `--agent` / `--api-key`, `--sandfs` (required) |
 | `api exec-kill <exec_id>` | `--agent` / `--api-key`, `--sandfs` (required) |
 

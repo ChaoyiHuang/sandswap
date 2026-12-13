@@ -194,11 +194,18 @@ const (
 	codeMountTargetNotExported uint8 = 7
 	codeUnmountNotMounted      uint8 = 8
 	codeUnmountMismatch        uint8 = 9
+	// codeExecSetupFailed: the exec child could not be set up or exec'd
+	// (missing cwd, unresolvable argv[0], pre-exec fence failure). NO agent
+	// code ran; the VM is healthy and the mount (for mount-family ops) stays
+	// live. The message is in stderr; callers must NOT classify this as a
+	// TransportError.
+	codeExecSetupFailed uint8 = 10
 
 	// Response header flag bits (header byte 7; mirror warden/src/raw_server.rs
-	// RESP_FLAG_*). Set by the warden when the per-stream output cap truncated
-	// the corresponding segment. Informational: the flag byte is outside the
-	// header tag, exactly as the reserved byte it replaces was.
+	// RESP_FLAG_*). Set by the warden when the per-stream output cap discarded
+	// at least one byte (output ending exactly at the cap is not truncated).
+	// Informational: the flag byte is outside the header tag, exactly as the
+	// reserved byte it replaces was.
 	respFlagStdoutTruncated uint8 = 1 << 0
 	respFlagStderrTruncated uint8 = 1 << 1
 )
@@ -275,6 +282,19 @@ type TransportError struct {
 
 func (e *TransportError) Error() string { return fmt.Sprintf("warden transport %s: %v", e.Op, e.Err) }
 func (e *TransportError) Unwrap() error { return e.Err }
+
+// ExecSetupError reports a command-level exec failure: the child could not be
+// set up/exec'd (missing cwd, unresolvable argv[0], pre-exec fence failure).
+// NO agent code ran, so callers must NOT treat it as a broken connection or a
+// damaged VM. Mounted is the warden's mounted-volume identity on mount-family
+// ops (empty on warm ops, which do not carry it): the sandlot uses it to keep
+// the proven mount tracked before returning a 4xx-class failure.
+type ExecSetupError struct {
+	Message string
+	Mounted string
+}
+
+func (e *ExecSetupError) Error() string { return "exec setup failed: " + e.Message }
 
 // ProtocolVersionError reports a warden protocol-version mismatch: the peer's
 // frames carry a version this client cannot interpret (or the peer rejected
@@ -863,8 +883,9 @@ func (c *Client) UnmountRootfsForced() (uint64, error) {
 // status is "done" (exitCode = real process exit code, 0–255, 128+signum for
 // signal death) or "timed_out" (exitCode = 0). execDurationNs is the
 // warden-monotonic command elapsed time in nanoseconds. stdoutTruncated /
-// stderrTruncated report that the warden's per-stream output cap discarded
-// bytes (the returned segment is then a prefix).
+// stderrTruncated report that the warden's per-stream output cap discarded at
+// least one byte (the returned segment is capped and may carry the truncation
+// marker in place of its tail; output ending exactly at the cap is false).
 //
 // mountedVolume is the mounted-volume identity asserted on this WARM op (the
 // basename of the volume the caller's mount bookkeeping says is attached — see
@@ -892,6 +913,9 @@ func (c *Client) ExecWorkspace(command string, spec ExecSpec, timeout time.Durat
 	if err != nil {
 		return "", "", 0, "", 0, false, false, err
 	}
+	if code == codeExecSetupFailed {
+		return "", "", 0, "", 0, false, false, &ExecSetupError{Message: stderrB}
+	}
 	return stdoutB, stderrB, int(exitCodeB), execStatusCode(code), durNs, outTrunc, errTrunc, nil
 }
 
@@ -904,7 +928,9 @@ func (c *Client) ExecWorkspace(command string, spec ExecSpec, timeout time.Durat
 // ExecWorkspace, plus mounted: the warden's exclusive-ownership assertion —
 // the basename of the volume ACTUALLY left at /mnt/rootfs. The caller must
 // cross-check it against filepath.Base(devicePath) (mismatch ⇒ twisted warden
-// mount state ⇒ dirty-destroy the VM, never trust the exec output).
+// mount state ⇒ dirty-destroy the VM, never trust the exec output). An
+// ExecSetupError carries Mounted for the same cross-check when the mount
+// succeeded but the command could not start.
 //
 // The OP_MOUNT_AND_EXEC field order is pinned on both sides:
 // 0 device_path, 1 mount_point, 2 fs_type ("none"), 3 command, 4 timeout_ms,
@@ -926,6 +952,15 @@ func (c *Client) MountAndExec(devicePath, mountPoint, command string, spec ExecS
 	}
 	if code == codeMountTargetNotExported {
 		return "", "", 0, "", 0, "", false, false, ErrMountTargetNotExported
+	}
+	if code == codeExecSetupFailed {
+		// The mount succeeded and the warden stamped its identity; the command
+		// itself did not start. Carry the identity so the sandlot can keep the
+		// proven mount tracked before returning a 4xx-class failure.
+		return "", "", 0, "", 0, mountedB, false, false, &ExecSetupError{
+			Message: stderrB,
+			Mounted: mountedB,
+		}
 	}
 	return string(stdoutB), stderrB, int(exitCodeB), execStatusCode(code), execDurationNs, mountedB, stdoutTruncated, stderrTruncated, nil
 }
@@ -975,9 +1010,12 @@ func (c *Client) AsyncExec(command string, spec ExecSpec, installPackages bool, 
 		strField(command), strField(installPkgs(installPackages)), strField(mountedVolume),
 		envB, strField(spec.Cwd), argvB,
 	}
-	_, _, stdout, _, _, e := c.roundTrip(opAsyncExec, asyncExecReadTimeout, fields...)
+	code, _, stdout, stderr, _, e := c.roundTrip(opAsyncExec, asyncExecReadTimeout, fields...)
 	if e != nil {
 		return "", e
+	}
+	if code == codeExecSetupFailed {
+		return "", &ExecSetupError{Message: stderr}
 	}
 	return stdout, nil
 }
@@ -987,7 +1025,8 @@ func (c *Client) AsyncExec(command string, spec ExecSpec, installPackages bool, 
 // round-trip. volumeMode is the identity record's mode ("flat"/"overlay").
 // Used on the cold/cross-agent async path to save one RTT.
 // Returns exec_id and the warden's actually-mounted volume basename (see
-// MountAndExec) on success.
+// MountAndExec) on success. An ExecSetupError also carries Mounted: the mount
+// succeeded even though the command did not start.
 //
 // The OP_MOUNT_AND_ASYNC_EXEC field order is pinned on both sides:
 // 0 device_path, 1 mount_point, 2 fs_type ("none"), 3 command,
@@ -1001,7 +1040,7 @@ func (c *Client) MountAndAsyncExec(devicePath, mountPoint, command string, spec 
 	if aerr != nil {
 		return "", "", aerr
 	}
-	code, _, stdoutB, _, mountedB, _, e := c.roundTripRaw(opMountAndAsyncExec, asyncExecReadTimeout,
+	code, _, stdoutB, stderrB, mountedB, _, e := c.roundTripRaw(opMountAndAsyncExec, asyncExecReadTimeout,
 		strField(devicePath), strField(mountPoint), strField("none"), strField(command), strField(installPkgs(installPackages)), strField(volumeMode),
 		envB, strField(spec.Cwd), argvB)
 	if e != nil {
@@ -1009,6 +1048,9 @@ func (c *Client) MountAndAsyncExec(devicePath, mountPoint, command string, spec 
 	}
 	if code == codeMountTargetNotExported {
 		return "", "", ErrMountTargetNotExported
+	}
+	if code == codeExecSetupFailed {
+		return "", mountedB, &ExecSetupError{Message: stderrB, Mounted: mountedB}
 	}
 	return string(stdoutB), mountedB, nil
 }

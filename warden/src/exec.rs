@@ -252,6 +252,22 @@ impl ExecSpec {
     }
 }
 
+/// The exec child could not be set up or exec'd (a missing `cwd`, an
+/// unresolvable `argv[0]`, or a pre-exec fence failure). NO agent code ran:
+/// the failure is confined to the forked child, so the VM/warden state is
+/// unchanged. The raw server maps this to a command-level response instead of
+/// CODE_TRANSPORT_ERROR, which would make the sandlot destroy a healthy VM.
+#[derive(Debug)]
+pub(crate) struct ExecSetupFailed(pub String);
+
+impl std::fmt::Display for ExecSetupFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ExecSetupFailed {}
+
 /// Result of a chrooted exec: raw stdout/stderr bytes + exit code.
 ///
 /// stdout/stderr are `Vec<u8>` (not `String`) so the raw vsock server writes
@@ -263,8 +279,10 @@ pub(crate) struct ExecResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub exit_code: u8,
-    /// The per-stream output cap (max_output_bytes) discarded bytes: the
-    /// corresponding buffer is a prefix of the command's output.
+    /// The per-stream output cap (max_output_bytes) discarded at least one
+    /// byte. The corresponding buffer is capped at max_output_bytes and may
+    /// carry the truncation marker in place of its tail. FALSE for output
+    /// that ends exactly at the cap (nothing was discarded).
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
 }
@@ -444,32 +462,80 @@ unsafe fn set_process_caps(bits0: u32, bits1: u32) -> bool {
     ) >= 0
 }
 
-/// Allocate the parent-visible flag that records a default-cwd fallback, but
-/// only when debug records actually reach the drain (`debug_trace_enabled`,
-/// the process-wide gate the warden uses before building debug payloads). The
-/// child sets it in pre_exec with one relaxed atomic store
-/// (async-signal-safe, no allocation); the parent reads it after a successful
-/// spawn (the child has exec'd by then) and emits one debug line. At the
-/// default Info level the gate is one atomic load and nothing is allocated.
-fn cwd_fallback_flag(debug_enabled: bool) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
-    if debug_enabled {
-        Some(std::sync::Arc::new(
-            std::sync::atomic::AtomicBool::new(false),
-        ))
-    } else {
-        None
+/// Parent-owned pipe that reports a default-cwd fallback from the exec child.
+///
+/// A plain `Arc<AtomicBool>` cannot work here: `Command::spawn` with a
+/// `pre_exec` closure forks, so the child's store lands in its copy-on-write
+/// memory and the parent never observes it. The child writes one marker byte
+/// (async-signal-safe) before execve; the parent closes its own write end and
+/// reads after a successful spawn. The pipe is created only when debug tracing
+/// is on (`debug_trace_enabled`), so the measured Info-level path pays nothing
+/// and is not touched.
+struct CwdFallbackPipe {
+    read_fd: RawFd,
+    write_fd: RawFd,
+}
+
+impl CwdFallbackPipe {
+    fn new(debug_enabled: bool) -> Option<Self> {
+        if !debug_enabled {
+            return None;
+        }
+        let mut fds = [0 as RawFd; 2];
+        // O_CLOEXEC: the child's write end closes at execve, so after spawn
+        // the read side sees the marker (if written) and then EOF.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return None;
+        }
+        Some(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn write_fd(&self) -> RawFd {
+        self.write_fd
+    }
+
+    /// Close the parent's write end and report whether the child wrote the
+    /// fallback marker. Called only after `spawn()` returned Ok (execve
+    /// succeeded, so the child's O_CLOEXEC write end is gone).
+    fn reported_fallback(&mut self) -> bool {
+        if self.write_fd >= 0 {
+            unsafe { libc::close(self.write_fd) };
+            self.write_fd = -1;
+        }
+        let mut byte = 0u8;
+        let n = unsafe {
+            libc::read(
+                self.read_fd,
+                &mut byte as *mut u8 as *mut libc::c_void,
+                1,
+            )
+        };
+        n == 1 && byte == 1
     }
 }
 
-/// Emit the default-cwd fallback diagnostic after spawn. The flag is only
-/// present when debug logging is enabled, so the common path pays one
-/// `Option` check; the message has no format arguments.
-fn log_cwd_fallback(
-    logger: &slog::Logger,
-    flag: Option<&std::sync::atomic::AtomicBool>,
-) {
-    if let Some(f) = flag {
-        if f.load(std::sync::atomic::Ordering::Relaxed) {
+impl Drop for CwdFallbackPipe {
+    fn drop(&mut self) {
+        unsafe {
+            if self.read_fd >= 0 {
+                libc::close(self.read_fd);
+            }
+            if self.write_fd >= 0 {
+                libc::close(self.write_fd);
+            }
+        }
+    }
+}
+
+/// Emit the default-cwd fallback diagnostic after spawn. The pipe is only
+/// present at debug level, so the common path pays one `Option` check; the
+/// message has no format arguments.
+fn log_cwd_fallback(logger: &slog::Logger, pipe: Option<&mut CwdFallbackPipe>) {
+    if let Some(p) = pipe {
+        if p.reported_fallback() {
             debug!(
                 logger,
                 "default exec cwd /workspace unavailable; command runs in /"
@@ -516,7 +582,7 @@ unsafe fn apply_exec_profile(
     seccomp_filter: &[libc::sock_filter],
     profile: ExecProfile,
     cg_procs_cstr: Option<&std::ffi::CStr>,
-    cwd_fallback: Option<&std::sync::atomic::AtomicBool>,
+    cwd_fallback_fd: Option<RawFd>,
 ) -> std::io::Result<()> {
     // Close every inherited descriptor at exec time. CLOSE_RANGE_CLOEXEC
     // (NOT CLOSE_RANGE_UNSHARE, and not an immediate close) marks the CURRENT
@@ -700,11 +766,18 @@ unsafe fn apply_exec_profile(
             // /workspace may not exist (old rootfs templates) or may not be
             // traversable by the now-capless child (an owner-x-less directory);
             // the cwd stays at the normalized "/". Record it for the parent's
-            // debug diagnostic — one atomic store in pre_exec, no logging here
-            // (slog allocates and is not async-signal-safe).
+            // debug diagnostic — one marker-byte write in pre_exec, no logging
+            // here (slog allocates and is not async-signal-safe).
             if libc::chdir(workdir_cstr.as_ptr()) != 0 {
-                if let Some(f) = cwd_fallback {
-                    f.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(fd) = cwd_fallback_fd {
+                    // One marker byte; write is async-signal-safe. A failed
+                    // write only loses the debug diagnostic, never the exec.
+                    let byte = 1u8;
+                    let _ = libc::write(
+                        fd,
+                        &byte as *const u8 as *const libc::c_void,
+                        1,
+                    );
                 }
             }
         }
@@ -804,9 +877,10 @@ impl AgentService {
             .map_err(|_| anyhow!("exec cwd contains a NUL byte"))?;
         let mut cmd = build_exec_command(spec, std::process::Stdio::piped(), std::process::Stdio::piped())?;
         // Fallback diagnostic state, allocated only at debug level. The child
-        // sets it in pre_exec; this thread reads it after a successful spawn.
-        let cwd_fallback = cwd_fallback_flag(crate::logging::debug_trace_enabled());
-        let cwd_fallback_for_child = cwd_fallback.clone();
+        // writes one marker byte in pre_exec; this thread reads it after a
+        // successful spawn.
+        let mut cwd_fallback = CwdFallbackPipe::new(crate::logging::debug_trace_enabled());
+        let cwd_fallback_fd = cwd_fallback.as_ref().map(|p| p.write_fd());
         // seccomp filter built OUTSIDE the closure (no allocation after fork).
         let seccomp_filter = crate::seccomp::deny_filter();
         let root_cstr = root.to_owned();
@@ -838,7 +912,7 @@ impl AgentService {
                     &seccomp_filter,
                     profile,
                     None,
-                    cwd_fallback_for_child.as_deref(),
+                    cwd_fallback_fd,
                 )
             });
         }
@@ -862,7 +936,10 @@ impl AgentService {
                 Ok(c) => c,
                 Err(e) => {
                     error!(logger, "exec_workspace spawn failed: {:?}", e);
-                    return Err(anyhow!("exec_workspace spawn failed: {}", e));
+                    return Err(anyhow::Error::new(ExecSetupFailed(format!(
+                        "exec_workspace spawn failed: {}",
+                        e
+                    ))));
                 }
             };
             let spawn_ms = spawn_start.elapsed().as_millis();
@@ -873,8 +950,8 @@ impl AgentService {
             (child, pgid, spawn_ms)
         };
         // spawn() returned Ok: the child has exec'd, so its pre_exec (and the
-        // fallback store) completed. One atomic load unless debug is enabled.
-        log_cwd_fallback(logger, cwd_fallback.as_deref());
+        // fallback write) completed and the pipe's write end is closed.
+        log_cwd_fallback(logger, cwd_fallback.as_mut());
 
         // warden is PID 1 / a subreaper: the SIGCHLD handler reaps ANY child
         // via the central waitpid(-1) (signal.rs reap_one) and forwards
@@ -1268,8 +1345,8 @@ fn spawn_chrooted_with(
         .transpose()
         .map_err(|_| anyhow!("exec cwd contains a NUL byte"))?;
     let mut cmd = build_exec_command(spec, stdout, stderr)?;
-    let cwd_fallback = cwd_fallback_flag(crate::logging::debug_trace_enabled());
-    let cwd_fallback_for_child = cwd_fallback.clone();
+    let mut cwd_fallback = CwdFallbackPipe::new(crate::logging::debug_trace_enabled());
+    let cwd_fallback_fd = cwd_fallback.as_ref().map(|p| p.write_fd());
     let seccomp_filter = crate::seccomp::deny_filter();
     unsafe {
         cmd.pre_exec(move || {
@@ -1280,14 +1357,14 @@ fn spawn_chrooted_with(
                 &seccomp_filter,
                 profile,
                 cg_procs_cstr.as_deref(),
-                cwd_fallback_for_child.as_deref(),
+                cwd_fallback_fd,
             )
         });
     }
-    let child = cmd
-        .spawn()
-        .map_err(|e| anyhow!("spawn chrooted: {}", e))?;
-    log_cwd_fallback(logger, cwd_fallback.as_deref());
+    let child = cmd.spawn().map_err(|e| {
+        anyhow::Error::new(ExecSetupFailed(format!("spawn chrooted: {}", e)))
+    })?;
+    log_cwd_fallback(logger, cwd_fallback.as_mut());
     Ok(child)
 }
 
@@ -1955,21 +2032,35 @@ fn drain_read_step<R: std::io::Read>(
         }
     }
     if buf.len() >= max_bytes {
-        // Trim to exactly the cap and append a marker (if room).
-        buf.truncate(max_bytes);
-        let marker = b"\n...[output truncated: per-exec cap reached]\n";
-        // Reserve space for the marker WITHIN the cap budget by dropping the
-        // last marker.len() bytes of payload. When the cap is smaller than
-        // the marker itself there is no room at all: keep the payload only
-        // and report truncation via the flag — the output must never EXCEED
-        // max_bytes (callers and tests rely on that invariant).
-        if marker.len() <= buf.len() {
-            buf.truncate(buf.len() - marker.len());
-            buf.extend_from_slice(marker);
+        // Probe ONE byte past the cap before declaring truncation: an output
+        // that ends exactly at the cap is COMPLETE, and must neither set the
+        // response flag nor have its tail replaced by the marker. Only a
+        // successful read (a discarded byte) proves the cap truncated
+        // something. The probe is a blocking read like any other drain read;
+        // EOF means the child closed the pipe at exactly the cap.
+        match r.read(&mut chunk[..1]) {
+            Ok(0) => return true, // EOF: exactly at the cap, not truncated.
+            Ok(_) => {
+                // Trim to exactly the cap and append a marker (if room).
+                buf.truncate(max_bytes);
+                let marker = b"\n...[output truncated: per-exec cap reached]\n";
+                // Reserve space for the marker WITHIN the cap budget by dropping
+                // the last marker.len() bytes of payload. When the cap is
+                // smaller than the marker itself there is no room at all: keep
+                // the payload only and report truncation via the flag — the
+                // output must never EXCEED max_bytes (callers and tests rely on
+                // that invariant).
+                if marker.len() <= buf.len() {
+                    buf.truncate(buf.len() - marker.len());
+                    buf.extend_from_slice(marker);
+                }
+                *truncated = true;
+                *capped = true;
+                return false;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => return false,
+            Err(_) => return true,
         }
-        *truncated = true;
-        *capped = true;
-        return false;
     }
     // Never read more than would fit under the cap.
     let want = std::cmp::min(chunk.len(), max_bytes - buf.len());
@@ -2309,15 +2400,27 @@ mod tests {
 
     #[test]
     fn drain_pipe_exact_cap() {
-        // Output exactly equals max_bytes → the truncation logic fires
-        // (buf.len() >= max_bytes) and appends the truncation marker,
-        // replacing the last bytes. This is by design: the marker signals
-        // that output was capped, even at the exact boundary.
+        // Output exactly equals max_bytes → COMPLETE, not truncated: the
+        // one-byte probe hits EOF, so neither the flag nor the marker fires.
         let input = Cursor::new(vec![0x42; 64]);
         let (data, trunc) = drain_pipe(Some(input), 64);
+        assert!(!trunc, "an exact-cap output is complete");
+        assert_eq!(data, vec![0x42; 64]);
+    }
+
+    #[test]
+    fn drain_pipe_one_byte_past_cap_is_truncated() {
+        // The probe reads one discarded byte, which is exactly what proves
+        // truncation and sets the response flag.
+        let input = Cursor::new(vec![0x42; 65]);
+        let (data, trunc) = drain_pipe(Some(input), 64);
         assert!(trunc);
-        // Data should be <= 64 bytes (truncation marker replaces some payload).
         assert!(data.len() <= 64);
+        let marker = b"...[output truncated: per-exec cap reached]";
+        assert!(
+            data.windows(marker.len()).any(|w| w == marker),
+            "truncated output must carry the marker"
+        );
     }
 
     #[test]
@@ -3267,18 +3370,44 @@ mod tests {
             env: Vec::new(),
             cwd: Some("/definitely/not/a/dir".to_string()),
         };
+        let err = AgentService::do_exec_rooted(
+            &root,
+            &logger,
+            &spec,
+            Instant::now(),
+            std::time::Duration::from_secs(10),
+            false,
+        )
+        .await
+        .err()
+        .expect("a missing explicit cwd must fail the spawn");
         assert!(
-            AgentService::do_exec_rooted(
-                &root,
-                &logger,
-                &spec,
-                Instant::now(),
-                std::time::Duration::from_secs(10),
-                false,
-            )
-            .await
-            .is_err(),
-            "a missing explicit cwd must fail the spawn"
+            err.downcast_ref::<ExecSetupFailed>().is_some(),
+            "a missing cwd is a command-level setup failure, not a transport failure: {err:#}"
+        );
+
+        // An unresolvable argv[0] is the direct-exec twin: no agent code ran,
+        // so the VM is healthy and the raw server must not invalidate it.
+        let spec = ExecSpec {
+            command: String::new(),
+            argv: Some(vec!["/definitely/not/a/binary".to_string()]),
+            env: Vec::new(),
+            cwd: None,
+        };
+        let err = AgentService::do_exec_rooted(
+            &root,
+            &logger,
+            &spec,
+            Instant::now(),
+            std::time::Duration::from_secs(10),
+            false,
+        )
+        .await
+        .err()
+        .expect("an unresolvable argv[0] must fail the spawn");
+        assert!(
+            err.downcast_ref::<ExecSetupFailed>().is_some(),
+            "an unresolvable argv[0] is a command-level setup failure: {err:#}"
         );
 
         // Procfs magic links are NOT reachable cwds. /proc/self/cwd is the
@@ -3293,32 +3422,98 @@ mod tests {
                 env: Vec::new(),
                 cwd: Some(bad.to_string()),
             };
+            let err = AgentService::do_exec_rooted(
+                &root,
+                &logger,
+                &spec,
+                Instant::now(),
+                std::time::Duration::from_secs(10),
+                false,
+            )
+            .await
+            .err()
+            .expect("a magic-link cwd must fail the spawn");
             assert!(
-                AgentService::do_exec_rooted(
-                    &root,
-                    &logger,
-                    &spec,
-                    Instant::now(),
-                    std::time::Duration::from_secs(10),
-                    false,
-                )
-                .await
-                .is_err(),
-                "cwd {bad} must be refused (magic link)"
+                err.downcast_ref::<ExecSetupFailed>().is_some(),
+                "cwd {bad} is a command-level setup failure: {err:#}"
             );
         }
     }
 
-    /// The default-cwd fallback diagnostic exists only at debug level: the
-    /// flag must not be allocated (and the child must not store into it) on
-    /// the measured Info-level path.
+    /// The default-cwd fallback diagnostic exists only at debug level, and it
+    /// must travel through a pipe: an Arc/atomic store in the forked child is
+    /// invisible to the parent (copy-on-write), which made the old diagnostic
+    /// a silent no-op. The marker byte must be reported; an empty pipe must
+    /// not.
     #[test]
-    fn cwd_fallback_flag_only_when_debug_logging() {
-        assert!(cwd_fallback_flag(false).is_none());
-        let flag = cwd_fallback_flag(true).expect("debug builds the flag");
-        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+    fn cwd_fallback_pipe_only_when_debug_logging() {
+        assert!(CwdFallbackPipe::new(false).is_none());
+
+        let mut empty = CwdFallbackPipe::new(true).expect("debug builds the pipe");
+        assert!(!empty.reported_fallback(), "no child write must report no fallback");
+
+        let mut marked = CwdFallbackPipe::new(true).expect("debug builds the pipe");
+        let fd = marked.write_fd();
+        let byte = 1u8;
+        let n = unsafe {
+            libc::write(fd, &byte as *const u8 as *const libc::c_void, 1)
+        };
+        assert_eq!(n, 1, "writing the marker must succeed");
+        assert!(marked.reported_fallback(), "the marker byte must be reported");
+    }
+
+    /// The background spawn path returns the same sentinel as the sync path:
+    /// an unresolvable program/pre-exec failure must be a command-level
+    /// ExecSetupFailed, not a generic error the raw server would classify as a
+    /// transport failure (which would destroy the VM).
+    #[test]
+    fn spawn_chrooted_with_maps_spawn_failure_to_exec_setup_failed() {
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let spec = ExecSpec {
+            command: String::new(),
+            argv: Some(vec!["/no/such/binary-sandswap-test".to_string()]),
+            env: Vec::new(),
+            cwd: None,
+        };
+        let err = spawn_chrooted_with(
+            &spec,
+            ExecProfile::Strict,
+            std::process::Stdio::null(),
+            std::process::Stdio::null(),
+            None,
+            &logger,
+        )
+        .err()
+        .expect("an unresolvable program must fail the spawn");
+        assert!(
+            err.downcast_ref::<ExecSetupFailed>().is_some(),
+            "spawn_chrooted_with must wrap the failure as ExecSetupFailed: {err:#}"
+        );
+    }
+
+    /// End-to-end fork check: the child's pre_exec write must reach the parent
+    /// through the pipe (the exact thing the old Arc<AtomicBool> could not do).
+    #[test]
+    fn cwd_fallback_pipe_crosses_fork() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let mut pipe = CwdFallbackPipe::new(true).expect("debug builds the pipe");
+        let fd = pipe.write_fd();
+        let mut cmd = Command::new("/bin/true");
+        unsafe {
+            cmd.pre_exec(move || {
+                let byte = 1u8;
+                let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().expect("spawn /bin/true");
+        let _ = child.wait_with_output();
+        assert!(
+            pipe.reported_fallback(),
+            "the child's marker must be visible in the parent after fork"
+        );
     }
 
     /// openat2 RESOLVE_IN_ROOT|RESOLVE_NO_MAGICLINKS semantics, unprivileged:

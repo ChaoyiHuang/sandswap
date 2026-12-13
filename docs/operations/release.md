@@ -211,6 +211,11 @@ remove Sandswap from the machine.
   protocol version is unchanged, so a mixed deployment is not rejected at
   connect and exec can fail or misparse. Re-run the deployer on each node;
   the pool recreates the VMs from the new initramfs.
+- **An unresolvable `cwd`/`argv[0]` now returns `400 EXEC_SETUP_FAILED`**
+  instead of a transport error. No agent code ran; the sandbox, its mount
+  and the warm lease stay alive (a retry is a warm lease hit). Clients that
+  treated the old 502/503 as a retryable infrastructure failure should treat
+  this as a request error (fix the path; no `retry_after_ms`).
 - The sandlot YAML config section `microvm:` is now `tinyvm:` — section name
   only, every key inside it is unchanged. Configs parse strictly, so an old
   deployed config fails at startup (`field microvm not found`, sandlot and

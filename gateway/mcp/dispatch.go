@@ -93,51 +93,73 @@ func getBoolArg(args map[string]interface{}, key string) bool {
 }
 
 // getStringMapArg extracts a string-valued object argument (the execute tool's
-// env). Non-string values are dropped; the gateway's per-key validation and
-// the warden's re-validation are the authority.
-func getStringMapArg(args map[string]interface{}, key string) map[string]string {
+// env). A non-string value is a malformed tool call, NOT something to drop
+// silently: dropping it would run the command with a different environment
+// than the caller asked for. The gateway's per-key validation and the warden's
+// re-validation remain the authority for the values themselves.
+func getStringMapArg(args map[string]interface{}, key string) (map[string]string, error) {
 	raw, ok := args[key]
-	if !ok {
-		return nil
+	if !ok || raw == nil {
+		return nil, nil
 	}
 	switch m := raw.(type) {
 	case map[string]interface{}:
 		out := make(map[string]string, len(m))
 		for k, v := range m {
-			if s, ok := v.(string); ok {
-				out[k] = s
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("argument %q: env[%q] must be a string", key, k)
 			}
+			out[k] = s
 		}
-		return out
+		return out, nil
 	case map[string]string:
 		out := make(map[string]string, len(m))
 		for k, v := range m {
 			out[k] = v
 		}
-		return out
+		return out, nil
 	}
-	return nil
+	return nil, fmt.Errorf("argument %q must be an object of strings", key)
 }
 
-// getStringSliceArg extracts a string-array argument (the execute tool's argv).
-func getStringSliceArg(args map[string]interface{}, key string) []string {
+// getStringSliceArg extracts a string-array argument (the execute tool's
+// argv). Dropping a non-string element would silently change the execution
+// vector (e.g. ["/bin/echo", 1] -> ["/bin/echo"]), so it is refused.
+func getStringSliceArg(args map[string]interface{}, key string) ([]string, error) {
 	raw, ok := args[key]
-	if !ok {
-		return nil
+	if !ok || raw == nil {
+		return nil, nil
 	}
 	switch arr := raw.(type) {
 	case []interface{}:
 		out := make([]string, 0, len(arr))
-		for _, v := range arr {
-			if s, ok := v.(string); ok {
-				out = append(out, s)
+		for i, v := range arr {
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("argument %q: argv[%d] must be a string", key, i)
 			}
+			out = append(out, s)
 		}
-		return out
+		return out, nil
 	case []string:
-		return arr
+		return arr, nil
 	}
-	return nil
+	return nil, fmt.Errorf("argument %q must be an array of strings", key)
+}
+
+// getOptionalStringArg extracts an optional string argument and rejects a
+// present non-string value (an ignored cwd would run in the default directory).
+func getOptionalStringArg(args map[string]interface{}, key string) (string, error) {
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return "", nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("argument %q must be a string", key)
+	}
+	return s, nil
 }
 
 // ── Execute ────────────────────────────────────────────────────
@@ -159,13 +181,25 @@ func (s *MCPServer) handleExecute(ctx context.Context, conn *mcpConnection, args
 		return nil, err
 	}
 
+	env, err := getStringMapArg(args, "env")
+	if err != nil {
+		return nil, err
+	}
+	argv, err := getStringSliceArg(args, "argv")
+	if err != nil {
+		return nil, err
+	}
+	cwd, err := getOptionalStringArg(args, "cwd")
+	if err != nil {
+		return nil, err
+	}
 	req := handler.ExecuteRequest{
 		SandfsID:      sandfsID,
 		Code:          getStringArg(args, "code"),
 		Language:      getStringArg(args, "language"),
-		Env:           getStringMapArg(args, "env"),
-		Cwd:           getStringArg(args, "cwd"),
-		Argv:          getStringSliceArg(args, "argv"),
+		Env:           env,
+		Cwd:           cwd,
+		Argv:          argv,
 		Timeout:       getIntArg(args, "timeout"),
 		Background:    getBoolArg(args, "background"),
 		LeaseDuration: getIntArg(args, "lease_duration"),

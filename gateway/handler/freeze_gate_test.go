@@ -13,6 +13,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"gateway/identity"
+	"gateway/lease"
 )
 
 // TestGateActiveFrozenSnapshotDoesNotReadStore pins the freeze half of the
@@ -95,6 +97,132 @@ func TestFreezeLocalGateRefusesWithoutStoreRead(t *testing.T) {
 	}
 	if st.freshCalls != 0 {
 		t.Fatalf("local gate performed %d store reads, want 0", st.freshCalls)
+	}
+}
+
+// TestFreezeAdmissionCoversPreGateRequests pins the race the admission
+// counter closes: a request that passed gateActive just before freezeGateBegin
+// is not yet in the lease/mount registries. The freeze must still see it and
+// wait for its release; a request admitted while the gate is active is refused.
+func TestFreezeAdmissionCoversPreGateRequests(t *testing.T) {
+	const id = "sf-freeze-admit"
+	admission, ok := freezeAdmit(id)
+	if !ok {
+		t.Fatal("admission refused before any freeze started")
+	}
+	freezeGateBegin(id)
+	defer freezeGateEnd(id)
+
+	if got := freezeAdmissionCount(id); got != 1 {
+		t.Fatalf("admission count = %d, want 1", got)
+	}
+	if _, ok := freezeAdmit(id); ok {
+		t.Fatal("a request admitted AFTER the gate closed must be refused")
+	}
+
+	h := &ExecuteHandler{leaseMgr: lease.New(30*time.Millisecond, 5*time.Second)}
+	defer h.leaseMgr.Close()
+	done := make(chan error, 1)
+	go func() { done <- h.waitFreezeAdmission(context.Background(), id, time.Second) }()
+
+	select {
+	case err := <-done:
+		t.Fatalf("waitFreezeAdmission returned %v with an admitted request in flight", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	admission.release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("waitFreezeAdmission: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waitFreezeAdmission did not observe the admission release")
+	}
+	if got := freezeAdmissionCount(id); got != 0 {
+		t.Fatalf("admission count after release = %d, want 0", got)
+	}
+}
+
+// TestFreezePrepRequestUsesDedicatedTimeout pins the large-rootfs fix: the
+// preparation sweep must not inherit the 30s agent-command default.
+func TestFreezePrepRequestUsesDedicatedTimeout(t *testing.T) {
+	req := freezePrepRequest("sf-prep")
+	if req.Timeout != freezePrepTimeoutSec {
+		t.Fatalf("prep timeout = %d, want %d", req.Timeout, freezePrepTimeoutSec)
+	}
+	if freezePrepTimeoutSec <= 30 {
+		t.Fatalf("prep timeout %ds must exceed the 30s agent default", freezePrepTimeoutSec)
+	}
+	if req.SandfsID != "sf-prep" || req.Language != "shell" {
+		t.Fatalf("prep request shape = %+v", req)
+	}
+	if !strings.Contains(req.Code, "find /") || !strings.Contains(req.Code, "chmod") {
+		t.Fatalf("prep request does not carry the sweep command: %q", req.Code)
+	}
+}
+
+type fakeFreezeOwnership struct {
+	claimErr error
+	ownerURL string
+}
+
+func (f *fakeFreezeOwnership) Claim(string, string) (string, error) { return "", f.claimErr }
+func (f *fakeFreezeOwnership) OwnerGatewayURL(context.Context, string) string {
+	return f.ownerURL
+}
+
+// TestClaimFreezeOwnership pins the unfreeze routing: a non-owner redirects to
+// the owner, an unrouteable owner is a retryable 503, and single-node (nil
+// ownership) is a no-op.
+func TestClaimFreezeOwnership(t *testing.T) {
+	ctx := context.Background()
+	if err := claimFreezeOwnership(ctx, nil, "sf"); err != nil {
+		t.Fatalf("nil ownership must be a no-op: %v", err)
+	}
+	if err := claimFreezeOwnership(ctx, &fakeFreezeOwnership{}, "sf"); err != nil {
+		t.Fatalf("successful claim: %v", err)
+	}
+
+	err := claimFreezeOwnership(ctx, &fakeFreezeOwnership{
+		claimErr: lease.ErrOwnershipConflict,
+		ownerURL: "https://owner:3000",
+	}, "sf")
+	url, ok := IsOwnerRedirect(err)
+	if !ok || url != "https://owner:3000" {
+		t.Fatalf("conflict with a routable owner: got (%q,%v) err=%v", url, ok, err)
+	}
+
+	err = claimFreezeOwnership(ctx, &fakeFreezeOwnership{
+		claimErr: lease.ErrOwnershipConflict,
+	}, "sf")
+	re, ok := err.(*resilienceError)
+	if !ok || re.errorCode != "OWNERSHIP_CONFLICT" || re.code != http.StatusServiceUnavailable {
+		t.Fatalf("unroutable conflict = %#v, want a 503 OWNERSHIP_CONFLICT", err)
+	}
+
+	err = claimFreezeOwnership(ctx, &fakeFreezeOwnership{claimErr: lease.ErrOwnerNodeDown}, "sf")
+	re, ok = err.(*resilienceError)
+	if !ok || re.errorCode != "OWNER_NODE_DOWN" {
+		t.Fatalf("owner-node-down = %#v, want OWNER_NODE_DOWN", err)
+	}
+}
+
+// BenchmarkFreezeAdmitRelease measures the only hot-path addition of the
+// freeze-admission fix: one sync.Map lookup, the counter add/sub, and the
+// gate recheck per admitted request (no syscall, no allocation after the
+// per-sandfs counter exists).
+func BenchmarkFreezeAdmitRelease(b *testing.B) {
+	const id = "sf-freeze-bench"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		admission, ok := freezeAdmit(id)
+		if !ok {
+			b.Fatal("admission refused with no freeze active")
+		}
+		admission.release()
 	}
 }
 

@@ -21,32 +21,73 @@ import (
 
 // ── api execute ─────────────────────────────────────────────────
 
+// stringList is a repeatable string flag (e.g. --env KEY=VALUE --env B=2).
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
 func apiExecute(g Global, args []string) {
 	fs := newFlagSet("api execute")
-	var agentID, apiKey, sandfsID, code, language string
+	var agentID, apiKey, sandfsID, code, language, cwd, argvJSON string
+	var envFlags stringList
 	var timeout int
 	var background bool
 	var lease int
 	fs.StringVar(&agentID, "agent", "", "agent id (resolves api key from run/agents.json)")
 	fs.StringVar(&apiKey, "api-key", "", "explicit api key (overrides --agent)")
 	fs.StringVar(&sandfsID, "sandfs", "", "sandfs id (required)")
-	fs.StringVar(&code, "code", "", "code/command to execute (required)")
+	fs.StringVar(&code, "code", "", "code/command to execute (one of --code/--argv)")
 	fs.StringVar(&language, "language", "shell", "language: shell|python|node|...")
+	fs.StringVar(&argvJSON, "argv", "", `direct-exec argv as a JSON array, e.g. '["/bin/echo","hi"]' (one of --code/--argv)`)
+	fs.Var(&envFlags, "env", "environment entry KEY=VALUE merged over the sandbox env (repeatable)")
+	fs.StringVar(&cwd, "cwd", "", "absolute working directory inside the sandbox (default /workspace)")
 	fs.IntVar(&timeout, "timeout", 0, "sync timeout seconds (0 = gateway default)")
 	fs.BoolVar(&background, "background", false, "start as background exec, return exec_id")
 	fs.IntVar(&lease, "lease", 0, "background exec absolute run-time cap in seconds")
 	fs.Parse(args)
 
-	if code == "" {
-		fail("--code is required")
-	}
 	if sandfsID == "" {
 		fail("--sandfs is required")
 	}
-	body := map[string]any{
-		"sandfs_id": sandfsID,
-		"code":      code,
-		"language":  language,
+	if code == "" && argvJSON == "" {
+		fail("--code or --argv is required")
+	}
+	if code != "" && argvJSON != "" {
+		fail("--code and --argv are mutually exclusive")
+	}
+	body := map[string]any{"sandfs_id": sandfsID}
+	if code != "" {
+		body["code"] = code
+		body["language"] = language
+	}
+	if argvJSON != "" {
+		var argv []string
+		if err := json.Unmarshal([]byte(argvJSON), &argv); err != nil {
+			fail("--argv is not a JSON array of strings: %v", err)
+		}
+		if len(argv) == 0 {
+			fail("--argv must not be empty")
+		}
+		body["argv"] = argv
+	}
+	if len(envFlags) > 0 {
+		env := make(map[string]string, len(envFlags))
+		for _, entry := range envFlags {
+			k, v, ok := strings.Cut(entry, "=")
+			if !ok || k == "" {
+				fail("--env %q is not KEY=VALUE", entry)
+			}
+			env[k] = v
+		}
+		body["env"] = env
+	}
+	if cwd != "" {
+		body["cwd"] = cwd
 	}
 	if timeout != 0 {
 		body["timeout"] = timeout

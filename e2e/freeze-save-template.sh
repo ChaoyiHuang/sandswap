@@ -12,7 +12,8 @@
 # copy:
 #   1. freeze on gates agent exec/file operations with a retryable 409
 #      SANDFS_FROZEN, runs the in-guest preparation sweep (guest-created
-#      0700/0600 modes become group-readable) and drains the volume;
+#      0700/0600 modes become group-readable) and drains the volume; a sync
+#      exec already admitted just before the freeze is waited out, not killed;
 #   2. save-template WITHOUT a freeze is refused (409 FREEZE_REQUIRED);
 #   3. save-template while frozen succeeds, never copies home/ or workspace/
 #      contents, and leaves the live sandbox's private modes untouched — and
@@ -155,7 +156,48 @@ log_pass "3.2: guest-created 0700/0600 content in the volume"
 
 # ── Phase 4: freeze on ──────────────────────────────────────────────
 log_section "Phase 4: freeze on"
+
+# 4.0: a sync exec admitted just before the freeze is WAITED OUT, not refused
+# or killed. Start it in the background, wait for the guest to prove it is
+# running (marker in /workspace), then freeze. The freeze must block on the
+# admission/active-exec wait until the command exits, then prepare+drain.
+INFLIGHT_BODY=$(mktemp)
+INFLIGHT_CODE_FILE=$(mktemp)
+(
+    curl -s -m 180 -o "$INFLIGHT_BODY" -w '%{http_code}' -X POST "$GATEWAY_URL/agent/execute" \
+        -H "Authorization: Bearer $A_KEY" -H 'Content-Type: application/json' \
+        -d "{\"sandfs_id\":\"$A_ID\",\"code\":\"touch /workspace/inflight-freeze && sleep 4 && echo inflight-done\",\"timeout\":30}" \
+        > "$INFLIGHT_CODE_FILE" 2>/dev/null
+) &
+INFLIGHT_PID=$!
+for _ in $(seq 1 50); do
+    [[ -e "$A_ROOTFS/workspace/inflight-freeze" ]] && break
+    sleep 0.1
+done
+if [[ ! -e "$A_ROOTFS/workspace/inflight-freeze" ]]; then
+    kill "$INFLIGHT_PID" 2>/dev/null || true
+    wait "$INFLIGHT_PID" 2>/dev/null || true
+    rm -f "$INFLIGHT_BODY" "$INFLIGHT_CODE_FILE"
+    log_error "4.0: in-flight sync exec did not start (marker missing)"
+    exit 1
+fi
+FREEZE_START_MS=$(date +%s%3N)
 ops_post "/ops/sandfs/$A_ID/freeze" '{"on":true,"reason":"e2e capture"}'
+FREEZE_WALL_MS=$(( $(date +%s%3N) - FREEZE_START_MS ))
+wait "$INFLIGHT_PID"; INFLIGHT_RC=$?
+INFLIGHT_HTTP=$(cat "$INFLIGHT_CODE_FILE" 2>/dev/null || true)
+INFLIGHT_RESP=$(cat "$INFLIGHT_BODY" 2>/dev/null || true)
+INFLIGHT_STATUS=$(json_field status <<<"$INFLIGHT_RESP")
+INFLIGHT_STDOUT=$(exec_stdout "$INFLIGHT_RESP")
+rm -f "$INFLIGHT_BODY" "$INFLIGHT_CODE_FILE"
+if [[ "$HTTP_CODE" == "200" && "$FREEZE_WALL_MS" -ge 2500 \
+    && "$INFLIGHT_RC" == "0" && "$INFLIGHT_HTTP" == "200" \
+    && "$INFLIGHT_STATUS" == "done" && "$INFLIGHT_STDOUT" == *inflight-done* ]]; then
+    log_pass "4.0: in-flight sync exec waited out (freeze ${FREEZE_WALL_MS}ms, exec done)"
+else
+    log_error "4.0: in-flight exec was not waited out (freeze HTTP $HTTP_CODE wall ${FREEZE_WALL_MS}ms; exec rc=$INFLIGHT_RC HTTP $INFLIGHT_HTTP status=$INFLIGHT_STATUS stdout=$(head -c 120 <<<"$INFLIGHT_STDOUT"))"
+    exit 1
+fi
 [[ "$HTTP_CODE" == "200" ]] || { log_error "4.1: freeze failed ($HTTP_CODE): $HTTP_BODY"; exit 1; }
 FROZEN=$(echo "$HTTP_BODY" | json_field frozen)
 DRAINED=$(echo "$HTTP_BODY" | json_field drained)

@@ -37,6 +37,12 @@ const (
 	freezeAdmissionWait = 60 * time.Second
 	freezeDrainBudget   = 30 * time.Second
 	freezePrepTailBytes = 2048
+	// freezePrepTimeoutSec is the preparation sweep's sync-exec timeout. The
+	// gateway's default sync timeout (30s) is sized for agent commands; the
+	// sweep walks and chmods the whole rootfs three times and a large
+	// (site-packages/toolchain-heavy) volume can legitimately exceed it. The
+	// value is clamped by the gateway's configured max sync timeout.
+	freezePrepTimeoutSec = 120
 )
 
 // freezeLocks serializes freeze operations PER SANDFS in this process: the
@@ -108,9 +114,48 @@ func (h *ExecuteHandler) FreezeDirect(ctx context.Context, sandfsID string, on, 
 		}
 	}
 	if !on {
-		return h.freezeOff(store, sandfsID, start)
+		return h.freezeOff(ctx, store, sandfsID, start)
 	}
 	return h.freezeOn(ctx, store, rec, force, reason, start)
+}
+
+// freezeOwnership is the ownership operations the unfreeze path needs. The
+// concrete *lease.OwnershipCache implements it; the interface keeps the
+// redirect/refusal mapping unit-testable.
+type freezeOwnership interface {
+	Claim(sandfsID, candidate string) (string, error)
+	OwnerGatewayURL(ctx context.Context, sandfsID string) string
+}
+
+// claimFreezeOwnership makes the unfreeze run on the sandfs's owner gateway,
+// the same routing freeze-on gets through executeAdmitted. Keeps a non-owner
+// from clearing state while the owner is mid-flight, and makes the documented
+// "non-owner answers 307" rule true for both directions.
+func claimFreezeOwnership(ctx context.Context, ow freezeOwnership, sandfsID string) error {
+	if ow == nil {
+		return nil
+	}
+	if _, err := ow.Claim(sandfsID, ""); err != nil {
+		if errors.Is(err, lease.ErrOwnershipConflict) {
+			if ownerURL := ow.OwnerGatewayURL(ctx, sandfsID); ownerURL != "" {
+				return &OwnerRedirectError{OwnerURL: ownerURL}
+			}
+		}
+		errorCode := "OWNERSHIP_CONFLICT"
+		if errors.Is(err, lease.ErrOwnerNodeDown) {
+			errorCode = "OWNER_NODE_DOWN"
+		}
+		if errors.Is(err, lease.ErrOwnerNoCompute) {
+			errorCode = "OWNER_NO_COMPUTE"
+		}
+		return &resilienceError{
+			code:         http.StatusServiceUnavailable,
+			msg:          err.Error(),
+			errorCode:    errorCode,
+			retryAfterMs: lease.JitteredRetryAfterMs(lease.RetryAfterMs),
+		}
+	}
+	return nil
 }
 
 // freezeLookupError maps a record read to the HTTP error class: a proven miss
@@ -129,7 +174,7 @@ func freezeLookupError(err error) error {
 // freezeOff clears the freeze state. The record is read LINEARIZABLY: the one
 // dangerous direction is a stale "no save lock" (unfreezing under a live
 // copy), and a fresh read is the only way to rule it out.
-func (h *ExecuteHandler) freezeOff(store identity.FreezeStore, sandfsID string, start time.Time) (*FreezeResult, error) {
+func (h *ExecuteHandler) freezeOff(ctx context.Context, store identity.FreezeStore, sandfsID string, start time.Time) (*FreezeResult, error) {
 	// Serialize with an in-progress freeze(on) in this process: an off that
 	// lands mid-drain must not report success and then watch the freeze commit.
 	mu := freezeOpLock(sandfsID)
@@ -139,6 +184,15 @@ func (h *ExecuteHandler) freezeOff(store identity.FreezeStore, sandfsID string, 
 	rec, err := freshRecord(h.identityStore, sandfsID)
 	if err != nil || rec == nil {
 		return nil, freezeLookupError(err)
+	}
+
+	// Route the unfreeze to the owner gateway, the same as freeze-on's exec
+	// pipeline. Ownership is nil in single-node/tests. The lookup above runs
+	// first so an unknown id never creates an ownership entry.
+	if h.ownership != nil {
+		if err := claimFreezeOwnership(ctx, h.ownership, sandfsID); err != nil {
+			return nil, err
+		}
 	}
 	if rec.SaveLock != nil && rec.SaveLock.Until.After(time.Now()) {
 		return nil, errSaveInProgress()
@@ -234,11 +288,7 @@ func (h *ExecuteHandler) freezeOn(ctx context.Context, store identity.FreezeStor
 	// The prep command runs through the admitted-exec core unchanged (ownership,
 	// mount lock, lease); executeAdmitted does not re-check the freeze gate, so
 	// the preparation itself is not refused by the gate it closed.
-	prepReq := ExecuteRequest{
-		SandfsID: rec.ID,
-		Code:     templatepolicy.PrepCommand(),
-		Language: "shell",
-	}
+	prepReq := freezePrepRequest(rec.ID)
 	command, err := prepareExecCommand(prepReq)
 	if err != nil {
 		return nil, err
@@ -310,14 +360,30 @@ func (h *ExecuteHandler) freezeOn(ctx context.Context, store identity.FreezeStor
 	}, nil
 }
 
-// waitFreezeAdmission blocks until no RPC or cold mount for the sandfs is in
-// flight, or the budget/ctx ends. New requests are already refused by the
-// process-local gate; this only waits out work admitted before it.
+// freezePrepRequest builds the fixed preparation command request. The
+// dedicated timeout keeps a large rootfs sweep from being killed by the
+// agent-command default; the gateway's resolveTimeoutMs still clamps it to the
+// configured max.
+func freezePrepRequest(sandfsID string) ExecuteRequest {
+	return ExecuteRequest{
+		SandfsID: sandfsID,
+		Code:     templatepolicy.PrepCommand(),
+		Language: "shell",
+		Timeout:  freezePrepTimeoutSec,
+	}
+}
+
+// waitFreezeAdmission blocks until no admitted request, RPC or cold mount for
+// the sandfs is in flight, or the budget/ctx ends. New requests are already
+// refused by the process-local gate; the admission counter covers requests
+// that passed gateActive just before the gate closed but had not reached the
+// lease/mount registration yet (they would otherwise be invisible here and
+// could start after the drain settles).
 func (h *ExecuteHandler) waitFreezeAdmission(ctx context.Context, sandfsID string, budget time.Duration) error {
 	deadline := time.Now().Add(budget)
 	for {
 		activeExecs, _ := h.leaseMgr.BusyState(sandfsID)
-		if activeExecs == 0 && !lease.DispatchInFlight(sandfsID) {
+		if activeExecs == 0 && !lease.DispatchInFlight(sandfsID) && freezeAdmissionCount(sandfsID) == 0 {
 			return nil
 		}
 		if time.Now().After(deadline) {

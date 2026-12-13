@@ -93,6 +93,10 @@ type fakeWarden struct {
 	// how tests drive the "guest mount state unknown" path without tearing
 	// down the pipe.
 	mountErrCode uint8
+	// setupFailure makes exec-family replies carry CODE_EXEC_SETUP_FAILED
+	// (10) with a message — the bad-cwd/argv path that must keep the VM and
+	// (on mount-family ops) the proven mount.
+	setupFailure bool
 	// mountHold, when non-nil, parks a mount-family reply until released —
 	// lets a test interleave an unmount/switch while the mount RPC is
 	// queued (the generation race).
@@ -163,6 +167,9 @@ func fieldAt(body []byte, idx int) string {
 func (f *fakeWarden) reply(op uint8, body []byte, appErrConn bool) (code uint8, exitCode uint8, stdout string, stderr string, durNs uint64) {
 	switch op {
 	case fakeOpExec:
+		if f.setupFailure {
+			return 10, 0, "", "exec: exec_workspace spawn failed: cwd missing", 0
+		}
 		if f.execErrCode != 0 {
 			// Drive the warden's named warm-op refusals (e.g.
 			// volume_identity_mismatch) as a transport-error class reply.
@@ -171,6 +178,9 @@ func (f *fakeWarden) reply(op uint8, body []byte, appErrConn bool) (code uint8, 
 		// execStatus is a real exit code (0–255). CODE_OK carries it.
 		return 0, uint8(f.execStatus), f.execStdout, "", 0
 	case fakeOpMountAndExec:
+		if f.setupFailure {
+			return 10, 0, "", "exec: exec_workspace spawn failed: cwd missing", 0
+		}
 		if f.mountErrCode != 0 {
 			return f.mountErrCode, 0, "", "mount transport", 0
 		}
@@ -182,6 +192,9 @@ func (f *fakeWarden) reply(op uint8, body []byte, appErrConn bool) (code uint8, 
 		// execStatus is a real exit code (0–255). CODE_OK carries it.
 		return 0, uint8(f.execStatus), f.execStdout, "", 0
 	case fakeOpAsyncExec, fakeOpMountAndAsyncExec:
+		if f.setupFailure {
+			return 10, 0, "", "async_exec: spawn failed: cwd missing", 0
+		}
 		if f.mountErrCode != 0 {
 			return f.mountErrCode, 0, "", "mount transport", 0
 		}
@@ -325,7 +338,7 @@ func (f *fakeWarden) serve(conn net.Conn) {
 		if op == fakeOpUnmount && f.unmountMounted != "" {
 			mounted = f.unmountMounted
 		}
-		if code == 0 && (op == fakeOpMountAndExec || op == fakeOpMountAndAsyncExec) {
+		if (code == 0 || code == 10) && (op == fakeOpMountAndExec || op == fakeOpMountAndAsyncExec) {
 			if f.mountedReply != "" {
 				mounted = f.mountedReply
 			} else if fl := int(binary.BigEndian.Uint32(body[0:4])); len(body) >= 4+fl && fl > 0 {
@@ -1523,6 +1536,89 @@ func TestUnmountIdentityMismatchLeavesLiveMount(t *testing.T) {
 // Volumes was never set and the binding is dropped, so the gateway's later
 // unmount would be a no-op; the VM must be destroyed instead of leaving an
 // untracked mount that could be double-placed.
+// TestExecSetupFailureKeepsTheVM covers the four exec paths: a warden
+// CODE_EXEC_SETUP_FAILED (bad cwd / unresolvable argv[0]) is a command-level
+// failure. No agent code ran, so the VM must NOT be dirty-destroyed, the
+// response is the gateway's 4xx signal (Status+ErrorCode), and a cold mount
+// that the warden stamped stays tracked.
+func TestExecSetupFailureKeepsTheVM(t *testing.T) {
+	t.Run("warm-sync", func(t *testing.T) {
+		h := newCoreTestHandler()
+		agt, _ := newFakeWardenClient(t, func(f *fakeWarden) { f.setupFailure = true })
+		st := mountVolume(h, "vm-a", "sfs-1", "/vol/a")
+		st.seedWardenClient(agt)
+
+		resp := h.handleMountRootfsAndExecute(context.Background(), &pb.VMCommand{CommandId: "c1", AgentId: "agent-t"},
+			&pb.MountRootfsAndExecute{VolumeMode: "flat", SandfsId: "sfs-1", VolumePath: "/vol/a", Command: "true"})
+		if !resp.Success || resp.Status != "exec_setup_failed" || resp.ErrorCode != "EXEC_SETUP_FAILED" {
+			t.Fatalf("response = %+v, want a command-level exec_setup_failed", resp)
+		}
+		if st.pendingDestroy.Load() {
+			t.Fatal("a setup failure must not destroy the VM")
+		}
+	})
+
+	t.Run("cold-sync-keeps-mount", func(t *testing.T) {
+		h := newCoreTestHandler()
+		agt, _ := newFakeWardenClient(t, func(f *fakeWarden) { f.setupFailure = true })
+		st := mountVolume(h, "vm-a", "sfs-1", "")
+		st.seedWardenClient(agt)
+
+		resp := h.handleMountRootfsAndExecute(context.Background(), &pb.VMCommand{CommandId: "c1", AgentId: "agent-t"},
+			&pb.MountRootfsAndExecute{VolumeMode: "flat", SandfsId: "sfs-1", VolumePath: "/vol/x", Command: "true", TimeoutMs: 1000})
+		if !resp.Success || resp.Status != "exec_setup_failed" || resp.ErrorCode != "EXEC_SETUP_FAILED" {
+			t.Fatalf("response = %+v, want a command-level exec_setup_failed", resp)
+		}
+		if st.pendingDestroy.Load() {
+			t.Fatal("a setup failure must not destroy the VM")
+		}
+		if _, ok := st.Volumes["/vol/x"]; !ok {
+			t.Fatal("the proven mount was not recorded after a setup failure")
+		}
+	})
+
+	t.Run("warm-async", func(t *testing.T) {
+		h := newCoreTestHandler()
+		agt, _ := newFakeWardenClient(t, func(f *fakeWarden) { f.setupFailure = true })
+		st := mountVolume(h, "vm-a", "sfs-1", "/vol/a")
+		st.seedWardenClient(agt)
+
+		resp := h.handleMountRootfsAndExecute(context.Background(), &pb.VMCommand{CommandId: "c1", AgentId: "agent-t"},
+			&pb.MountRootfsAndExecute{VolumeMode: "flat", SandfsId: "sfs-1", VolumePath: "/vol/a", Command: "true", Background: true})
+		if !resp.Success || resp.Status != "exec_setup_failed" || resp.ErrorCode != "EXEC_SETUP_FAILED" {
+			t.Fatalf("response = %+v, want a command-level exec_setup_failed", resp)
+		}
+		if st.pendingDestroy.Load() {
+			t.Fatal("a setup failure must not destroy the VM")
+		}
+		if n := st.activeBgExecs.Load(); n != 0 {
+			t.Fatalf("activeBgExecs = %d, want 0 (no exec started)", n)
+		}
+	})
+
+	t.Run("cold-async-keeps-mount", func(t *testing.T) {
+		h := newCoreTestHandler()
+		agt, _ := newFakeWardenClient(t, func(f *fakeWarden) { f.setupFailure = true })
+		st := mountVolume(h, "vm-a", "sfs-1", "")
+		st.seedWardenClient(agt)
+
+		resp := h.handleMountRootfsAndExecute(context.Background(), &pb.VMCommand{CommandId: "c1", AgentId: "agent-t"},
+			&pb.MountRootfsAndExecute{VolumeMode: "flat", SandfsId: "sfs-1", VolumePath: "/vol/x", Command: "true", Background: true})
+		if !resp.Success || resp.Status != "exec_setup_failed" || resp.ErrorCode != "EXEC_SETUP_FAILED" {
+			t.Fatalf("response = %+v, want a command-level exec_setup_failed", resp)
+		}
+		if st.pendingDestroy.Load() {
+			t.Fatal("a setup failure must not destroy the VM")
+		}
+		if _, ok := st.Volumes["/vol/x"]; !ok {
+			t.Fatal("the proven mount was not recorded after a setup failure")
+		}
+		if n := st.activeBgExecs.Load(); n != 0 {
+			t.Fatalf("activeBgExecs = %d, want 0 (no exec started)", n)
+		}
+	})
+}
+
 func TestColdMountTransportErrorDestroysVM(t *testing.T) {
 	h := newCoreTestHandler()
 	agt, _ := newFakeWardenClient(t, func(f *fakeWarden) { f.mountErrCode = 2 }) // CODE_TRANSPORT_ERROR

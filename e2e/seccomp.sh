@@ -23,6 +23,8 @@
 #               CAP_SYS_PTRACE (19) / CAP_SYS_RAWIO (17) / CAP_NET_RAW (13)
 #   BoundingSet the capability bounding set excludes the dangerous caps even
 #               in install mode (CapBnd from /proc/self/status)
+#   StrictCapEff overlay (strict) exec has CapEff=CapPrm=CapBnd=0: the
+#               inherited PID-1 live set is cleared before exec
 #   SUID neutrality: the FUSE passthrough stores guest-requested setuid bits
 #               verbatim on the host volume (present-as-root), so the share
 #               can carry hostile bits — asserted INERT via both layers:
@@ -78,12 +80,20 @@ tc_gen_certs
 tc_setup_host_network
 tc_attach_vsockguard
 
+# Overlay template for the strict-profile capability check: the same busybox
+# rootfs registered under the overlay scan root (the flat template cannot be
+# used as an overlay record).
+TEMPLATE_DIR="${TEMPLATE_DIR:-/tmp/sandswap-seccomp-templates}"
+rm -rf "$TEMPLATE_DIR"
+ss_prepare_shared_dir "$TEMPLATE_DIR"
+ss_seed_template "$OUTPUT/rootfs-template" "$TEMPLATE_DIR/ov/v1"
+
 tc_start_gateway
-tc_start_sandlot
+tc_start_sandlot -overlayfs-templates "$TEMPLATE_DIR"
 tc_wait_health
 tc_wait_pool_ready "$POOL_SIZE"
 
-cleanup() { tc_cleanup_default; }
+cleanup() { tc_cleanup_default; rm -rf "$TEMPLATE_DIR"; }
 trap cleanup EXIT INT TERM
 
 tc_create_agent_and_sandfs "seccomp-a" "rootfs:v1" "flat" >/dev/null
@@ -185,6 +195,29 @@ if errs:
 print('CAPOK')
 " && tc_pass "CapEff: flat-mode profile is exactly the 10-cap install set (no SETPCAP/MKNOD/SYS_ADMIN/PTRACE/RAWIO/NET_RAW in Eff or Bnd)" \
       || tc_fail "CapEff: profile wrong (see lines above)"
+fi
+
+# ── Strict profile (overlay): ZERO capabilities ─────────────────
+# The review fix clears the live effective/permitted sets explicitly (the
+# warden inherits PID 1's full set until execve). Overlay mode uses Strict:
+# no cap may remain in Eff, Prm or Bnd.
+tc_create_agent_and_sandfs "seccomp-ov" "ov:v1" "overlay" >/dev/null
+OV_KEY="$TC_API_KEY"; OV_SANDFS="$TC_SANDFS_ID"
+[[ -n "$OV_KEY" && -n "$OV_SANDFS" ]] || { tc_fail "StrictCapEff: overlay sandfs create failed"; }
+OV_CAPS=$(tc_gw_exec_raw "$OV_KEY" "$OV_SANDFS" "cat /proc/self/status | grep -E 'CapEff|CapBnd|CapPrm'" 15 1 | tc_json_stdout)
+if [[ -z "$OV_CAPS" ]]; then
+    tc_fail "StrictCapEff: no capability output from the overlay exec"
+else
+    python3 -c "
+import re, sys
+caps = dict(re.findall(r'(Cap\w+):\s+([0-9a-f]+)', '''$OV_CAPS'''))
+bad = {k: v for k, v in caps.items() if k in ('CapEff', 'CapPrm', 'CapBnd') and int(v, 16) != 0}
+if bad:
+    print('STRICT-CAPFAIL ' + ' '.join('%s=%s' % kv for kv in bad.items()))
+    sys.exit(1)
+print('STRICT-CAPOK')
+" && tc_pass "StrictCapEff: overlay exec has CapEff=CapPrm=CapBnd=0" \
+      || tc_fail "StrictCapEff: overlay exec retained capabilities: $OV_CAPS"
 fi
 
 # ── SUID neutrality on the share ────────────────────────────────

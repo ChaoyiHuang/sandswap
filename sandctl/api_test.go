@@ -67,6 +67,33 @@ func TestAPIExecute(t *testing.T) {
 	}
 }
 
+// TestAPIExecuteExtras pins the exec-interface surface on the CLI: the
+// repeated --env entries, --cwd and the argv JSON form all reach the request
+// body (and argv is exclusive with code).
+func TestAPIExecuteExtras(t *testing.T) {
+	srv, rec := newRecordingServer(t)
+	g := Global{GatewayURL: srv.URL}
+	captureStdout(t, func() {
+		apiExecute(g, []string{"-sandfs", "sf1", "-api-key", "k",
+			"-argv", `["/bin/echo","hi"]`, "-cwd", "/workspace/sub",
+			"-env", "A=1", "-env", "B=two=2"})
+	})
+	if _, hasCode := rec.body["code"]; hasCode {
+		t.Errorf("argv mode must not send code: %v", rec.body)
+	}
+	argv, ok := rec.body["argv"].([]any)
+	if !ok || len(argv) != 2 || argv[0] != "/bin/echo" || argv[1] != "hi" {
+		t.Errorf("argv body = %v", rec.body["argv"])
+	}
+	env, ok := rec.body["env"].(map[string]any)
+	if !ok || env["A"] != "1" || env["B"] != "two=2" {
+		t.Errorf("env body = %v", rec.body["env"])
+	}
+	if rec.body["cwd"] != "/workspace/sub" {
+		t.Errorf("cwd body = %v", rec.body["cwd"])
+	}
+}
+
 func TestAPIExecuteBackgroundFlags(t *testing.T) {
 	srv, rec := newRecordingServer(t)
 	g := Global{GatewayURL: srv.URL}

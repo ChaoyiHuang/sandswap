@@ -57,6 +57,46 @@ func (h *Handler) mountedVolumeMatches(state *VMState, volumePath, expected, mou
 	return fmt.Errorf("warden mounted a different volume than requested — VM destroyed to maintain exclusive-ownership")
 }
 
+// execSetupFailedResponse is the command-level failure for a warden exec setup
+// error (bad cwd / unresolvable argv[0] / pre-exec fence failure): NO agent
+// code ran and the VM is healthy. The response is Success=true at the RPC
+// layer (the warden answered and, on mount-family ops, the mount is proven
+// live) so the gateway still runs its lease/ownership bookkeeping; Status +
+// ErrorCode carry the failure, and the gateway maps it to a 4xx instead of
+// destroying the VM.
+func execSetupFailedResponse(cmd *pb.VMCommand, state *VMState, msg string) *pb.CommandResponse {
+	return &pb.CommandResponse{
+		CommandId: cmd.CommandId,
+		Success:   true,
+		VmId:      state.VM.ID,
+		Spec:      state.SpecID,
+		Stderr:    sanitizeExecOutput(msg),
+		Status:    "exec_setup_failed",
+		ErrorCode: "EXEC_SETUP_FAILED",
+	}
+}
+
+// trackProvenMount records a mount whose identity the warden stamped on a
+// failed exec-setup response. Without this, the mount would be live but
+// untracked (the generic error path dirty-destroys the VM because the mount
+// state is unproven). A nil return means the mount is now tracked.
+func (h *Handler) trackProvenMount(state *VMState, cmd *pb.VMCommand, req *pb.MountRootfsAndExecute, alias, mounted string, mountGen int64) *pb.CommandResponse {
+	if verr := h.mountedVolumeMatches(state, req.VolumePath, alias, mounted, mountGen); verr != nil {
+		h.unbindSandfs(req.SandfsId)
+		return &pb.CommandResponse{CommandId: cmd.CommandId, Success: false, Error: verr.Error()}
+	}
+	switch h.markVolumeMounted(state, req.SandfsId, req.VolumePath, alias, req.GetVolumeEpoch(), cmd.GetAgentId(), mountGen) {
+	case mountMarkUnrecorded:
+		// Nothing was recorded: tear THIS generation down explicitly; the VM
+		// may already serve another tenant.
+		h.discardUnrecordedMount(state, alias)
+		return &pb.CommandResponse{CommandId: cmd.CommandId, Success: false, Error: "sandfs released during cold exec"}
+	case mountMarkDirtyDestroy:
+		return &pb.CommandResponse{CommandId: cmd.CommandId, Success: false, Error: "sandfs released during cold exec"}
+	}
+	return nil
+}
+
 // mountSuperseded reports whether the generation this request acted on has
 // moved on (or the sandfs was rebound to another VM). The VM may now be
 // serving another tenant, so a failure from this request must fail itself:
@@ -1061,6 +1101,10 @@ func (h *Handler) handleMountRootfsAndExecute(ctx context.Context, cmd *pb.VMCom
 			execID, aerr := agt.AsyncExec(req.Command, execSpec(req), req.InstallPackages, mountedID)
 			done(isWardenTransportErr(aerr))
 			if aerr != nil {
+				var setupErr *warden.ExecSetupError
+				if errors.As(aerr, &setupErr) {
+					return execSetupFailedResponse(cmd, state, setupErr.Message)
+				}
 				return &pb.CommandResponse{CommandId: cmd.CommandId, Success: false, Error: fmt.Sprintf("warden async_exec: %v", aerr)}
 			}
 			state.activeBgExecs.Add(1) // track for sync/async destroy preference
@@ -1094,6 +1138,15 @@ func (h *Handler) handleMountRootfsAndExecute(ctx context.Context, cmd *pb.VMCom
 		execID, mountedB, aerr := agt.MountAndAsyncExec(alias, "/mnt/rootfs", req.Command, execSpec(req), req.InstallPackages, req.VolumeMode)
 		transport := isWardenTransportErr(aerr)
 		done(transport)
+		var setupErr *warden.ExecSetupError
+		if errors.As(aerr, &setupErr) {
+			// The mount succeeded and carries the warden's identity stamp; keep
+			// it tracked, then fail only this command (the VM is healthy).
+			if fail := h.trackProvenMount(state, cmd, req, alias, setupErr.Mounted, mountGen); fail != nil {
+				return fail
+			}
+			return execSetupFailedResponse(cmd, state, setupErr.Message)
+		}
 		if errors.Is(aerr, warden.ErrMountTargetNotExported) {
 			h.clearPendingMount(state, req.SandfsId, alias)
 			// Keep the superseded verdict from BEFORE the unbind: unbind
@@ -1196,6 +1249,10 @@ func (h *Handler) handleMountRootfsAndExecute(ctx context.Context, cmd *pb.VMCom
 		stdout, stderr, exitCode, status, execDurationNs, stdoutTrunc, stderrTrunc, xerr := agt.ExecWorkspace(req.Command, execSpec(req), timeout, req.InstallPackages, mountedID)
 		done(isWardenTransportErr(xerr))
 		if xerr != nil {
+			var setupErr *warden.ExecSetupError
+			if errors.As(xerr, &setupErr) {
+				return execSetupFailedResponse(cmd, state, setupErr.Message)
+			}
 			return &pb.CommandResponse{CommandId: cmd.CommandId, Success: false, Error: fmt.Sprintf("warden exec: %v", xerr)}
 		}
 		sandlotDurationNs := uint64(time.Since(start).Nanoseconds())
@@ -1222,6 +1279,15 @@ func (h *Handler) handleMountRootfsAndExecute(ctx context.Context, cmd *pb.VMCom
 	stdout, stderr, exitCode, status, execDurationNs, mountedB, stdoutTrunc, stderrTrunc, xerr := agt.MountAndExec(alias, "/mnt/rootfs", req.Command, execSpec(req), timeout, req.InstallPackages, req.VolumeMode)
 	transport := isWardenTransportErr(xerr)
 	done(transport)
+	var setupErr *warden.ExecSetupError
+	if errors.As(xerr, &setupErr) {
+		// The mount succeeded and carries the warden's identity stamp; record it
+		// before surfacing the command-level failure. The VM stays healthy.
+		if fail := h.trackProvenMount(state, cmd, req, alias, setupErr.Mounted, mountGen); fail != nil {
+			return fail
+		}
+		return execSetupFailedResponse(cmd, state, setupErr.Message)
+	}
 	if errors.Is(xerr, warden.ErrMountTargetNotExported) {
 		h.clearPendingMount(state, req.SandfsId, alias)
 		// Superseded verdict BEFORE the unbind — see the async twin above:

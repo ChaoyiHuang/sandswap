@@ -1597,7 +1597,9 @@ type CommandResponse struct {
 	ErrorCode string `protobuf:"bytes,16,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
 	// stdout_truncated / stderr_truncated report that the warden's per-stream
 	// output cap (warden.max_output_bytes, default 1 MiB per stream) discarded
-	// bytes, so the returned stdout/stderr is a prefix. Only meaningful on sync
+	// bytes: the field is capped and may carry the truncation marker in place
+	// of its tail. False for output that ended exactly at the cap. Only
+	// meaningful on sync
 	// exec responses; false everywhere else.
 	StdoutTruncated bool `protobuf:"varint,17,opt,name=stdout_truncated,json=stdoutTruncated,proto3" json:"stdout_truncated,omitempty"`
 	StderrTruncated bool `protobuf:"varint,18,opt,name=stderr_truncated,json=stderrTruncated,proto3" json:"stderr_truncated,omitempty"`
