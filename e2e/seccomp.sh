@@ -476,7 +476,9 @@ if [[ "$(id -u)" == "0" ]]; then
         install -m 660 -g "$SL_GID" /dev/null /run/sandswap/sandlot.role 2>/dev/null || : > /run/sandswap/sandlot.role
     fi
     chgrp "$SL_GID" /run/sandswap/sandlot.role 2>/dev/null || true
-    install -d -m 755 "$(dirname "$VOL_ROOT")/templates" 2>/dev/null || true
+    # The probe owns its store. Its zero-capability identity must be able to
+    # initialize layers and refs without writing the live provisioner's tree.
+    install -d -m 2750 -o "$PROV_UID" -g "$SL_GID" "$PROV_TMP/templates"
     mkdir -p "$PROV_TMP/certs" "$PROV_TMP/flat"
     # The stream binds node_id == certificate CN (per-node pairs), and the
     # generated config resolves its pair under this probe's CERT_DIR. Mint
@@ -515,6 +517,7 @@ if [[ "$(id -u)" == "0" ]]; then
         --groups="$PROV_GROUPS" \
         --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
         "$OUTPUT/sandlot" -config "$PROV_TMP/sandlot-prov.yaml" \
+        -overlayfs-templates "$PROV_TMP/templates" \
         -allow-colocated-instances \
         -allow-insecure-volumes -allow-missing-vsockguard \
         >"$PROV_TMP/prov.log" 2>&1 &

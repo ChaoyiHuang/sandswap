@@ -141,10 +141,9 @@ NC="$TC_NC"
 # Cleanup steps:
 #   1. Kill by exact name (killall)
 #   2. Kill by pattern (pgrep -f, catches full-path invocations)
-#   3. Kill processes holding gateway/sandlot ports (3001, 9998)
-#   4. Force-kill any survivors by PID
-#   5. Free vhost-vsock CIDs (rmmod + modprobe) so new VMs can grab CIDs
-#   6. Verify process table is clean
+#   3. Force-kill any survivors by PID
+#   4. Free vhost-vsock CIDs (rmmod + modprobe) so new VMs can grab CIDs
+#   5. Verify process table is clean
 tc_kill_sandswap_procs() {
     local ctx="${1:-cleanup}"
     local remaining
@@ -168,17 +167,10 @@ tc_kill_sandswap_procs() {
         /usr/local/bin/sandns; do
         pgrep -f "$pat" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
     done
-    # Pass 3: kill processes holding the gateway/sandlot ports.
-    # This catches cases where the process name doesn't match (e.g., a wrapper).
-    for port in 3001 9998; do
-        local pids
-        pids=$(ss -tlnp 2>/dev/null | grep ":$port " | grep -oE 'pid=[0-9]+' | grep -oE '[0-9]+' || true)
-        if [[ -n "$pids" ]]; then
-            echo "$pids" | xargs -r kill -9 2>/dev/null || true
-        fi
-    done
+    # A port alone does not establish ownership. Leave unrelated listeners
+    # alone and let preflight or the service report a bind conflict.
     sleep 1
-    # Pass 4: anything still alive, force-kill by PID. Pattern is path-anchored
+    # Pass 3: anything still alive, force-kill by PID. Pattern is path-anchored
     # so operator processes that merely mention the words (tail -f gateway.log,
     # journalctl -u sandswap-gateway, kubectl port-forward svc/gateway) are not
     # killed — only real binary invocations match.
@@ -188,7 +180,7 @@ tc_kill_sandswap_procs() {
         sleep 1
         remaining=$(ps aux 2>/dev/null | grep -E "(^|/)(sandvmm|sandlot|gateway|sandns) |(^|/)sandswap-(sandvmm|sandlot|gateway|sandns) " | grep -vE "grep|bash" || true)
     fi
-    # Pass 5: free vhost-vsock CIDs. After sandvmm exits, the kernel reclaims
+    # Pass 4: free vhost-vsock CIDs. After sandvmm exits, the kernel reclaims
     # CIDs asynchronously (can take seconds). Unloading and reloading the
     # vhost_vsock module releases all CIDs at once — the most reliable method.
     # Best-effort: if the module is in use (rare), skip and sleep instead.
