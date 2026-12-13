@@ -100,9 +100,16 @@ Semantics:
 
 - `on` requires an **active flat** sandfs (`409 SANDFS_FREEZE_FLAT_ONLY`
   otherwise) and no active background exec unless `force`
-  (`409 FREEZE_BUSY`). In-flight sync execs are waited out; the volume is then
+  (`409 FREEZE_BUSY`). Requests already admitted just before the gate closed
+  are tracked and waited out, as are in-flight sync execs; the volume is then
   unmounted on every connected node (the warden's unmount kills the agent's
-  processes) and only then is `frozen` persisted.
+  processes) and only then is `frozen` persisted. Both `on` and `off` are
+  routed to the sandfs's owner gateway (a non-owner answers the exec
+  pipeline's normal `307`).
+- The preparation sweep is a sync exec with a dedicated **120 s** timeout
+  (clamped by the gateway's configured max sync timeout), so a large rootfs
+  is not killed by the 30 s agent-command default. The HTTP request can
+  therefore stay open for that long on a pathological volume.
 - While frozen, `/agent/execute`, `/agent/file` and MCP operations are refused
   with a retryable `409 SANDFS_FROZEN`; sandfs `DELETE`, agent `DELETE` (the
   cascade) and the template-lifecycle routes (detach/attach/swap) are refused

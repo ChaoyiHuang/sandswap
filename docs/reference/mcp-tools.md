@@ -100,7 +100,7 @@ document (or the guide text for `sandswap_guide`):
 
 | Tool | `content[0].text` |
 |------|-------------------|
-| `execute` | `{"stdout","stderr","stdout_truncated","stderr_truncated","exit_code","exec_id","status","exec_duration_ns","sandlot_duration_ns","gateway_duration_ns"}`. `status` is `done`/`timed_out` for sync execs and `running` for background ones; the `*_truncated` booleans mean the corresponding stream is a prefix (warden output cap). |
+| `execute` | `{"stdout","stderr","stdout_truncated","stderr_truncated","exit_code","exec_id","status","exec_duration_ns","sandlot_duration_ns","gateway_duration_ns"}`. `status` is `done`/`timed_out` for sync execs and `running` for background ones; the `*_truncated` booleans mean the warden output cap discarded at least one byte of that stream (it is capped and may carry the truncation marker; output ending exactly at the cap is complete). |
 | `file_read` | UTF-8 content: `{"ok":true,"data":<text>,"is_text":true,"size":<bytes>}`; binary content: `{"ok":true,"data_base64":<base64>,"is_text":false,"size":<bytes>}`. |
 | `file_write` | `{"ok":true,"size":<bytes written>}` |
 | `file_stat` | The warden's metadata object: `{"name","path","file_type","size","mode","modified_time"}` (`file_type` is `file`/`dir`/`symlink`). |
@@ -134,8 +134,11 @@ shapes appear there:
    `http_status`, `retryable:false`. Currently the wire-size gates:
    `EXEC_TOO_LARGE` (wrapped command over the stream message limit) and
    `FILE_TOO_LARGE` (file data or read length over the single-op cap) and
-   `FILE_PATH_TOO_LONG` (a `path`/`new_path` above PATH_MAX−1).
-   These are refused before anything reaches the node stream.
+   `FILE_PATH_TOO_LONG` (a `path`/`new_path` above PATH_MAX−1), plus
+   `EXEC_SETUP_FAILED` (a `cwd`/`argv[0]` that does not resolve inside the
+   sandbox). The wire-size gates are refused before anything reaches the node
+   stream; `EXEC_SETUP_FAILED` is discovered by the warden, where no agent
+   code ran and the sandbox/mount stays healthy.
 3. **Plain text** — validation and application failures: an unknown tool
    (`unknown tool: <name>`), a missing required argument (`sandfs_id is
    required`, `exec_id is required`), invalid base64 in `data_base64`, or

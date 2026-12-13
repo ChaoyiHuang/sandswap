@@ -3132,6 +3132,53 @@ mod handle_cap_tests {
         assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP));
     }
 
+    /// The friendly-bit exception is EXACTLY ownership + timestamps. Every
+    /// other setattr bit on a symlink — mode, size, ctime, kill-suid — keeps
+    /// the refusal, including a mixed request that also carries a friendly
+    /// bit. Pins the bitmask boundary the dpkg exception depends on.
+    #[test]
+    fn setattr_refuses_every_non_friendly_bit_on_a_symlink() {
+        let fs = PassthroughFs::new(Config {
+            root_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("PassthroughFs::new");
+        let mut data = test_inode_data(43, 4343);
+        data.mode = libc::S_IFLNK | 0o777;
+        fs.inodes.new_inode(data).expect("insert symlink inode");
+
+        for valid in [
+            SetattrValid::MODE,
+            SetattrValid::SIZE,
+            SetattrValid::CTIME,
+            SetattrValid::KILL_SUIDGID,
+            SetattrValid::UID | SetattrValid::MODE,
+            SetattrValid::GID | SetattrValid::SIZE,
+        ] {
+            let mut st: libc::stat64 = unsafe { std::mem::zeroed() };
+            st.st_mode = 0o777;
+            let err = fs
+                .setattr(
+                    Context {
+                        uid: 0,
+                        gid: 0,
+                        pid: 1,
+                    },
+                    43,
+                    st,
+                    None,
+                    valid,
+                )
+                .expect_err("symlink setattr accepted a non-friendly bit");
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::EOPNOTSUPP),
+                "valid bits 0x{:x}",
+                valid.bits()
+            );
+        }
+    }
+
     /// dpkg restores the ownership of the symlinks it unpacks (lchown). That
     /// must be served through the link's own O_PATH FD and never reach the
     /// target — the property the broad symlink refusal exists to protect.

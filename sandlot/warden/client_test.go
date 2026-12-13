@@ -1810,6 +1810,145 @@ func TestExecWorkspace_SendsExtrasAndReadsTruncationFlags(t *testing.T) {
 	}
 }
 
+// TestMountFamilyOpsSendExecExtrasAtPinnedPositions pins the field layouts of
+// the three mount/async ops that carry exec extras. The warden parses by fixed
+// index (raw_server.rs IDX_*), so a shifted field here would run a different
+// command/cwd than the caller sent. Empty-spec layouts are pinned by the
+// existing per-op tests; this is the with-extras half.
+func TestMountFamilyOpsSendExecExtrasAtPinnedPositions(t *testing.T) {
+	spec := ExecSpec{
+		Env:  map[string]string{"B": "two=2", "A": "1"},
+		Cwd:  "/workspace/sub",
+		Argv: []string{"/bin/echo", "hi"},
+	}
+	const (
+		envWant  = "A=1\x00B=two=2"
+		argvWant = "/bin/echo\x00hi"
+	)
+	check := func(t *testing.T, fields [][]byte, want map[int]string, wantLen int) {
+		t.Helper()
+		if len(fields) != wantLen {
+			t.Fatalf("field count = %d, want %d", len(fields), wantLen)
+		}
+		for i, w := range want {
+			if got := string(fields[i]); got != w {
+				t.Errorf("field[%d] = %q, want %q", i, got, w)
+			}
+		}
+	}
+
+	t.Run("MountAndExec", func(t *testing.T) {
+		fc := &fakeConn{}
+		fc.respBuf.Write(buildResponse(codeOk, 0, "", ""))
+		c := newTestClient(fc)
+		if _, _, _, _, _, _, _, _, err := c.MountAndExec("/dev/vda", "/mnt/rootfs", "", spec, 0, false, "flat"); err != nil {
+			t.Fatalf("MountAndExec: %v", err)
+		}
+		check(t, parseRequestFields(t, fc.buf.Bytes()), map[int]string{
+			0: "/dev/vda", 1: "/mnt/rootfs", 2: "none", 3: "", 4: "0", 5: "",
+			6: "flat", 7: envWant, 8: "/workspace/sub", 9: argvWant,
+		}, 10)
+	})
+
+	t.Run("MountAndAsyncExec", func(t *testing.T) {
+		fc := &fakeConn{}
+		fc.respBuf.Write(buildResponse(codeOk, 0, "bg-1", ""))
+		c := newTestClient(fc)
+		if _, _, err := c.MountAndAsyncExec("/dev/vda", "/mnt/rootfs", "", spec, false, "flat"); err != nil {
+			t.Fatalf("MountAndAsyncExec: %v", err)
+		}
+		check(t, parseRequestFields(t, fc.buf.Bytes()), map[int]string{
+			0: "/dev/vda", 1: "/mnt/rootfs", 2: "none", 3: "", 4: "", 5: "flat",
+			6: envWant, 7: "/workspace/sub", 8: argvWant,
+		}, 9)
+	})
+
+	t.Run("AsyncExec", func(t *testing.T) {
+		fc := &fakeConn{}
+		fc.respBuf.Write(buildResponse(codeOk, 0, "bg-1", ""))
+		c := newTestClient(fc)
+		if _, err := c.AsyncExec("", spec, false, "sandfs-a"); err != nil {
+			t.Fatalf("AsyncExec: %v", err)
+		}
+		check(t, parseRequestFields(t, fc.buf.Bytes()), map[int]string{
+			0: "", 1: "", 2: "sandfs-a", 3: envWant, 4: "/workspace/sub", 5: argvWant,
+		}, 6)
+	})
+}
+
+// TestExecSetupFailureIsNotATransportError pins the command-level failure
+// class: a bad cwd/argv[0] means NO agent code ran and the VM is healthy, so
+// the client must surface ExecSetupError (not a TransportError, which would
+// make the sandlot invalidate the connection and destroy the VM). The
+// mount-family ops also carry the proven mount identity.
+func TestExecSetupFailureIsNotATransportError(t *testing.T) {
+	t.Run("ExecWorkspace", func(t *testing.T) {
+		fc := &fakeConn{}
+		fc.respBuf.Write(buildResponse(codeExecSetupFailed, 0, "", "exec: spawn failed: ENOENT"))
+		c := newTestClient(fc)
+		_, _, _, _, _, _, _, err := c.ExecWorkspace("true", ExecSpec{}, 0, false, "sandfs-a")
+		if err == nil {
+			t.Fatal("expected an ExecSetupError")
+		}
+		var setup *ExecSetupError
+		if !errors.As(err, &setup) {
+			t.Fatalf("error is not ExecSetupError: %v", err)
+		}
+		if setup.Mounted != "" || !strings.Contains(setup.Message, "spawn failed") {
+			t.Errorf("setup error = %+v", setup)
+		}
+		var te *TransportError
+		if errors.As(err, &te) {
+			t.Errorf("ExecSetupError must not classify as a TransportError: %v", err)
+		}
+		if fc.closed {
+			t.Errorf("setup failure must not invalidate the connection")
+		}
+	})
+
+	t.Run("MountAndExec", func(t *testing.T) {
+		fc := &fakeConn{}
+		fc.respBuf.Write(buildResponseMounted(codeExecSetupFailed, 0, "", "exec: spawn failed", "sandfs-xyz"))
+		c := newTestClient(fc)
+		_, _, _, _, _, mounted, _, _, err := c.MountAndExec("/vols/sandfs-xyz", "/mnt/rootfs", "true", ExecSpec{}, 0, false, "flat")
+		var setup *ExecSetupError
+		if !errors.As(err, &setup) {
+			t.Fatalf("error is not ExecSetupError: %v", err)
+		}
+		if setup.Mounted != "sandfs-xyz" || mounted != "sandfs-xyz" {
+			t.Errorf("mounted identity lost: error=%q return=%q", setup.Mounted, mounted)
+		}
+	})
+
+	t.Run("AsyncExec", func(t *testing.T) {
+		fc := &fakeConn{}
+		fc.respBuf.Write(buildResponse(codeExecSetupFailed, 0, "", "async_exec: spawn failed"))
+		c := newTestClient(fc)
+		if _, err := c.AsyncExec("true", ExecSpec{}, false, "sandfs-a"); err == nil {
+			t.Fatal("expected an ExecSetupError")
+		} else {
+			var setup *ExecSetupError
+			if !errors.As(err, &setup) {
+				t.Fatalf("error is not ExecSetupError: %v", err)
+			}
+		}
+	})
+
+	t.Run("MountAndAsyncExec", func(t *testing.T) {
+		fc := &fakeConn{}
+		fc.respBuf.Write(buildResponseMounted(codeExecSetupFailed, 0, "", "async_exec: spawn failed", "sandfs-xyz"))
+		c := newTestClient(fc)
+		_, mounted, err := c.MountAndAsyncExec("/vols/sandfs-xyz", "/mnt/rootfs", "true", ExecSpec{}, false, "flat")
+		var setup *ExecSetupError
+		if !errors.As(err, &setup) {
+			t.Fatalf("error is not ExecSetupError: %v", err)
+		}
+		if setup.Mounted != "sandfs-xyz" || mounted != "sandfs-xyz" {
+			t.Errorf("mounted identity lost: error=%q return=%q", setup.Mounted, mounted)
+		}
+	})
+}
+
 func TestEncodeExecEnv_RejectsAmbiguousEntries(t *testing.T) {
 	for name, env := range map[string]map[string]string{
 		"empty key": {"": "x"},

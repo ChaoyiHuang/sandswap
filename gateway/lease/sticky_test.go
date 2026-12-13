@@ -1307,3 +1307,49 @@ func TestBgHoldLifecycle(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	l1.Close()
 }
+
+// TestLeaseBusyStateReportsFreezeAdmissionInputs pins BusyState, the freeze
+// flow's snapshot of "is any agent work in flight on this sandfs?". The two
+// halves have different liveness rules: an RPC refcount counts while held,
+// while a background exec counts only until its poll marks it done or its
+// absolute deadline passes (a done/expired hold must not block a freeze).
+func TestLeaseBusyStateReportsFreezeAdmissionInputs(t *testing.T) {
+	l := New(30*time.Millisecond, 5*time.Second)
+	defer l.Close()
+
+	if a, b := l.BusyState("sf"); a != 0 || b != 0 {
+		t.Fatalf("no entry: BusyState = (%d,%d), want (0,0)", a, b)
+	}
+
+	l.TouchSync("sf", "node-1", "medium")
+	l.BeginExec("sf")
+	l.BeginExec("sf")
+	if a, b := l.BusyState("sf"); a != 2 || b != 0 {
+		t.Fatalf("two RPCs: BusyState = (%d,%d), want (2,0)", a, b)
+	}
+	l.EndExec("sf")
+	if a, _ := l.BusyState("sf"); a != 1 {
+		t.Fatalf("one RPC after EndExec: activeExecs = %d, want 1", a)
+	}
+
+	l.StartBgExec("sf", "node-1", "live", time.Minute)
+	l.StartBgExec("sf", "node-1", "expired", time.Minute)
+	// Move one hold's deadline into the past (StartBgExec's <=0 means
+	// far-future, the deliberately-unbounded form) to pin the expired half.
+	shard := l.shard("sf")
+	shard.mu.Lock()
+	shard.entries["sf"].bgExecs["expired"].deadline = time.Now().Add(-time.Second)
+	shard.mu.Unlock()
+	if _, b := l.BusyState("sf"); b != 1 {
+		t.Fatalf("live + expired bg holds: bgActive = %d, want 1", b)
+	}
+	l.MarkBgDone("sf", "live")
+	if _, b := l.BusyState("sf"); b != 0 {
+		t.Fatalf("done bg hold counted: bgActive = %d, want 0", b)
+	}
+
+	l.EndExec("sf")
+	if a, b := l.BusyState("sf"); a != 0 || b != 0 {
+		t.Fatalf("quiesced: BusyState = (%d,%d), want (0,0)", a, b)
+	}
+}

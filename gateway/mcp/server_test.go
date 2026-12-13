@@ -295,6 +295,48 @@ func TestHandleToolsCall_GenericError(t *testing.T) {
 	}
 }
 
+// TestHandleToolsCall_ExecSetupFailed pins the MCP projection of the
+// command-level setup failure: a structured IsError tool result carrying
+// error_code EXEC_SETUP_FAILED and retryable:false (not a generic text error).
+func TestHandleToolsCall_ExecSetupFailed(t *testing.T) {
+	env := newTestEnv(t)
+	env.fake.execResult = pool.ExecResult{
+		Status: "exec_setup_failed",
+		Stderr: "exec: exec_workspace spawn failed: cwd missing",
+		Spec:   "medium",
+	}
+	params, _ := json.Marshal(mcpToolCallParams{
+		Name:      "execute",
+		Arguments: map[string]interface{}{"sandfs_id": env.sandfsID, "code": "true"},
+	})
+	resp := env.server.handleToolsCall(context.Background(), env.resolvedConn(), &jsonRPCRequest{
+		JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "tools/call", Params: params,
+	})
+	if resp.Error != nil {
+		t.Fatalf("expected a result-level error, got JSON-RPC error: %+v", resp.Error)
+	}
+	result, ok := resp.Result.(mcpToolCallResult)
+	if !ok || !result.IsError {
+		t.Fatalf("result = %#v, want IsError=true", resp.Result)
+	}
+	var body map[string]interface{}
+	if err := json.Unmarshal([]byte(result.Content[0].Text), &body); err != nil {
+		t.Fatalf("tool error is not structured JSON: %v (%q)", err, result.Content[0].Text)
+	}
+	if body["error_code"] != "EXEC_SETUP_FAILED" {
+		t.Errorf("error_code = %v, want EXEC_SETUP_FAILED", body["error_code"])
+	}
+	if body["retryable"] != false {
+		t.Errorf("retryable = %v, want false", body["retryable"])
+	}
+	if body["http_status"] != float64(http.StatusBadRequest) {
+		t.Errorf("http_status = %v, want 400", body["http_status"])
+	}
+	if !strings.Contains(result.Content[0].Text, "command could not start") {
+		t.Errorf("tool error text missing the cause: %s", result.Content[0].Text)
+	}
+}
+
 // TestHandleToolsCall_ResilienceError verifies a resilience error (e.g.
 // SANDBOX_CLEANING) is mapped to a structured IsError result preserving
 // error_code, retryable, and retry_after_ms for AI-agent programmatic handling.

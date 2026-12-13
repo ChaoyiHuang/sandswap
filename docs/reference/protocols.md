@@ -242,13 +242,13 @@ re-signs it).
 | Field | Meaning |
 |-------|---------|
 | `success`, `error` | Outcome and human-readable failure text. |
-| `error_code` | Structured class. `NO_AVAILABLE_VM` = no fitting CLEAN VM (the gateway retries another node without marking the sandfs dirty). Empty for successes and for errors without a specific code. |
+| `error_code` | Structured class. `NO_AVAILABLE_VM` = no fitting CLEAN VM (the gateway retries another node without marking the sandfs dirty); `EXEC_SETUP_FAILED` = the command could not start (see `status=exec_setup_failed`). Empty for true successes and for errors without a specific code. |
 | `vm_id` | The serving VM. |
 | `stdout`, `stdout_raw` | Text output; `stdout_raw` carries binary-safe bytes (FileOp reads) and takes precedence. |
 | `stderr` | Standard error (sync exec). |
-| `stdout_truncated`, `stderr_truncated` | Sync exec only: the warden output cap truncated the stream (see the response flags below), so the corresponding field is a prefix. False everywhere else. |
+| `stdout_truncated`, `stderr_truncated` | Sync exec only: the warden output cap discarded at least one byte (see the response flags below), so the field is capped and may carry the truncation marker in place of its tail. False for complete output, including output ending exactly at the cap, and everywhere else. |
 | `exit_code` | Real process exit code for a completed sync exec (0–255; 128+signum for signal death); 0 for timed-out/background/FileOp results. |
-| `exec_id`, `status` | Background-exec handle and the sentinel set `done` / `running` / `killed` / `timed_out` / `expired` / `not_found`. |
+| `exec_id`, `status` | Background-exec handle and the sentinel set `done` / `running` / `killed` / `timed_out` / `expired` / `not_found` / `exec_setup_failed` (the command could not start; `error_code` is `EXEC_SETUP_FAILED`). |
 | `exec_duration_ns` | Warden-side elapsed time (monotonic clock) of the operation this response closes: spawn-to-wait for a warm sync exec; mount + exec for the cold combined op; the unmount for `UnmountRootfs`; for `FileOp`, the sub-op (0 when the sub-op itself fails) plus the mount-only time on a cold op. Zero for other ops and for sandlot-side failure responses. |
 | `sandlot_duration_ns` | Sandlot handler total (includes set-fs, vsock RTT, warden execution). Populated for `MountRootfsAndExecute`, `FileOp` and `UnmountRootfs`. |
 | `spec` | The actual VM spec that served a mount-bearing op (the gateway corrects its provisional reservation). |
@@ -427,7 +427,9 @@ response tag is HMAC-SHA256 over the response label, the REQUEST nonce, and
 the fixed response fields; the sandlot refuses a response whose tag does not
 verify (and destroys the VM). Header byte 7 is the **flags** byte (formerly
 reserved): bit 0 = `stdout` truncated, bit 1 = `stderr` truncated by the
-per-stream output cap. Like the reserved byte it replaces it sits outside the
+per-stream output cap (set only when at least one byte was actually discarded;
+an output that ends exactly at the cap is not flagged). Like the reserved byte
+it replaces it sits outside the
 header tag — it annotates already-authenticated bytes and cannot change them.
 The `mounted`
 segment carries the basename of the volume the op left at `/mnt/rootfs`
@@ -453,6 +455,7 @@ Response codes (`code` is the single field the client branches on):
 | 7 | Mount target not exported by the current filter generation (VM healthy; superseded request — nothing mounted, nothing torn down) |
 | 8 | Unmount: nothing was mounted (idempotent no-op) |
 | 9 | Unmount: the live mount carries a different identity (nothing torn down; `mounted` carries the live identity) |
+| 10 | Exec setup failed: the child could not be set up/exec'd (missing `cwd`, unresolvable `argv[0]`, pre-exec fence failure). NO agent code ran and the VM is healthy; message in `stderr`; mount-family ops carry the proven `mounted` identity. The sandlot keeps the mount/VM and returns `status=exec_setup_failed` + `error_code=EXEC_SETUP_FAILED`; the gateway answers 400. |
 
 Background execs do not report an exit code (the warden reaps them without
 capturing it); agents that need one should echo `$?` into the captured

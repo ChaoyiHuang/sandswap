@@ -274,6 +274,80 @@ func TestHandleExecute_EmptyCode(t *testing.T) {
 	}
 }
 
+// TestHandleExecute_RejectsMalformedExtras pins the no-silent-coercion rule:
+// a non-string env value, argv element or cwd is a malformed tool call. It
+// must fail before the exec RPC rather than silently running with a different
+// environment/argv/working directory.
+func TestHandleExecute_RejectsMalformedExtras(t *testing.T) {
+	cases := []struct {
+		name string
+		args map[string]interface{}
+		want string
+	}{
+		{
+			name: "env value",
+			args: map[string]interface{}{"code": "true", "env": map[string]interface{}{"A": 1}},
+			want: `env["A"] must be a string`,
+		},
+		{
+			name: "env shape",
+			args: map[string]interface{}{"code": "true", "env": []string{"A=1"}},
+			want: `must be an object of strings`,
+		},
+		{
+			name: "argv element",
+			args: map[string]interface{}{"argv": []interface{}{"/bin/echo", 1}},
+			want: `argv[1] must be a string`,
+		},
+		{
+			name: "argv shape",
+			args: map[string]interface{}{"argv": "echo hi"},
+			want: `must be an array of strings`,
+		},
+		{
+			name: "cwd",
+			args: map[string]interface{}{"code": "true", "cwd": 7},
+			want: `argument "cwd" must be a string`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			tc.args["sandfs_id"] = env.sandfsID
+			_, err := env.server.dispatchToolCall(context.Background(), env.resolvedConn(), "execute", tc.args)
+			if err == nil {
+				t.Fatal("malformed extras were accepted")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+			if env.fake.execCalls.Load() != 0 {
+				t.Fatalf("exec RPC issued for a malformed call: %d", env.fake.execCalls.Load())
+			}
+		})
+	}
+}
+
+// TestHandleExecute_NullExtrasAreAbsent pins JSON null tolerance: MCP clients
+// commonly serialize absent optional fields as null. It must mean "not set",
+// not a malformed value.
+func TestHandleExecute_NullExtrasAreAbsent(t *testing.T) {
+	env := newTestEnv(t)
+	_, err := env.server.dispatchToolCall(context.Background(), env.resolvedConn(), "execute", map[string]interface{}{
+		"sandfs_id": env.sandfsID,
+		"code":      "true",
+		"env":       nil,
+		"argv":      nil,
+		"cwd":       nil,
+	})
+	if err != nil {
+		t.Fatalf("null extras must be treated as absent: %v", err)
+	}
+	if env.fake.execCalls.Load() != 1 {
+		t.Fatalf("exec calls = %d, want 1", env.fake.execCalls.Load())
+	}
+}
+
 // ── handleFileOp ─────────────────────────────────────────────────
 
 // TestHandleFileOp_MissingSandfsIDRejected verifies sandfs_id is REQUIRED for

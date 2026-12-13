@@ -70,7 +70,9 @@ type ExecResult struct {
 	Stderr   string // command stderr (sync exec only)
 	ExitCode int
 	// StdoutTruncated / StderrTruncated report that the warden's per-stream
-	// output cap discarded bytes, so the corresponding field is a prefix.
+	// output cap discarded bytes: the field is capped at the limit and may
+	// carry the truncation marker in place of its tail. False for output that
+	// ended exactly at the cap.
 	// Only meaningful for sync exec; false for background ops and errors.
 	StdoutTruncated bool
 	StderrTruncated bool

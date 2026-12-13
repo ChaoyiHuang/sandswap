@@ -67,9 +67,7 @@ only because the registry is on localhost.
 | Publish a local template | `POST /human/templates/{ref}/push` (human gateway) | `sandctl api template push <ref>` |
 | Pull into the storage plane's local store | `POST /human/templates/{ref}` (human gateway) | `sandctl api template pull <ref>` |
 | List what's cached locally | `GET /human/templates` (human gateway) | `sandctl api template list` |
-| Freeze a running flat SandFS first | `POST /ops/sandfs/{id}/freeze {"on":true}` (exec gateway agent listener, ops bearer) | `sandctl api sandfs freeze <id> --on` |
-| Capture the frozen SandFS | `POST /human/sandfs/{id}/save-template` (human gateway) | `sandctl api sandfs save-template` |
-| Resume after the capture | `POST /ops/sandfs/{id}/freeze {"on":false}` (exec gateway) | `sandctl api sandfs freeze <id> --off` |
+| Capture a running flat SandFS | freeze → save-template → unfreeze ([Ops API](../reference/ops-api.md#3-freeze-endpoint-template-capture), [Human API](../reference/human-api.md#post-humansandfssandfs_idsave-template--save-as-local-template)) | `sandctl api sandfs freeze` + `sandctl api sandfs save-template` |
 
 - **Push** uploads the template's layers as an OCI image manifest with the
   Sandswap artifact type (`application/vnd.sandswap.template.v1+json`).

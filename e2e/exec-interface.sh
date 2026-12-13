@@ -23,15 +23,21 @@
 #      escape hatch, argv[0] PATH lookup, and combined env/cwd.
 #   5. background execs accept the same extras (argv + env + cwd).
 #   6. validation: code/argv exclusivity, code-or-argv required, reserved env
-#      key, relative cwd, invalid env key, empty argv element → 400.
-#   7. confinement: cwd=/proc/self/cwd (a procfs magic link that needs no
-#      capability) is REFUSED — the exec does not run with a cwd outside its
-#      chroot — and the sandbox recovers afterwards.
-#   8. output truncation: stdout_truncated/stderr_truncated are reported at
-#      the per-stream cap and stdout is bounded.
+#      key, relative cwd, invalid env key, empty argv element, and the env/argv
+#      entry caps → 400 before any node work.
+#   7. confinement: procfs magic-link cwds (/proc/self/cwd, /proc/1/root) are
+#      REFUSED with 400 EXEC_SETUP_FAILED — the exec does not run with a cwd
+#      outside its chroot. /proc/self/exe (the disarmed warden binary) and
+#      /proc/1/exe (dumpable gate) are likewise refused as argv[0]. The sandbox
+#      stays mounted (the next exec is a warm lease hit, proving no VM destroy).
+#   8. output truncation: stdout_truncated/stderr_truncated are reported
+#      independently when the per-stream cap actually discards bytes; each
+#      stream is bounded, and output ending exactly at the cap is COMPLETE.
 #   9. MCP: tools/list advertises argv/env/cwd (required sandfs_id only) and
 #      the exec-mode guidance in the execute description; tools/call executes
-#      both the legacy code form and the argv form.
+#      both the legacy code form and the argv form, and rejects malformed
+#      non-string env/argv/cwd instead of silently coercing them. sandctl
+#      api execute forwards the same extras end to end.
 #
 # Prerequisites: built artifacts in output/, /dev/kvm, root.
 # Usage: sudo bash e2e/exec-interface.sh
@@ -46,6 +52,13 @@ DEPLOY_DIR="${DEPLOY_DIR:-${SANDSWAP_E2E_ROOT:-/var/lib/sandswap}}"
 POOL_SIZE="${POOL_SIZE:-1}"
 # shellcheck disable=SC2034  # consumed by the sourced common.sh across the source boundary
 SANDLOT_POOL="small:${POOL_SIZE}"
+# Pin a sticky window long enough for Phase 6's post-refusal lease assertion.
+# The default is 3 ms, tuned for the latency lifeline; a curl round-trip after
+# the refused request can already exceed it, which would make "lease hit"
+# unobservable even when the VM/mount survived. This row tests correctness, not
+# the window, so it uses a test-only longer window. Must be set BEFORE the
+# source: common.sh initializes the variable.
+LEASE_MS="${LEASE_MS:-5000}"
 # shellcheck source=common.sh
 source "$ROOT/e2e/common.sh"
 
@@ -177,11 +190,26 @@ except Exception:
 ' <<<"$LAST_BODY" 2>/dev/null
 }
 
+# mcp_tool_error_has <needle> (reads $LAST_BODY): a JSON-RPC 200 whose result is
+# isError=true and whose text contains <needle>.
+mcp_tool_error_has() {
+    python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    r = d.get("result", {})
+    text = r.get("content", [{}])[0].get("text", "")
+    sys.exit(0 if r.get("isError") and sys.argv[1] in text else 1)
+except Exception:
+    sys.exit(1)
+' "$1" <<<"$LAST_BODY" 2>/dev/null
+}
+
 # ── Phase 0: pre-flight + real stack ───────────────────────────────
 log_section "Phase 0: Pre-flight"
 tc_check_root
 tc_preflight_standard python3
-tc_check_artifacts gateway sandlot sandvmm vmlinux.bin initramfs.cpio.gz
+tc_check_artifacts gateway sandlot sandctl sandvmm vmlinux.bin initramfs.cpio.gz
 tc_check_kvm
 tc_ensure_dev_nodes
 tc_setup_host_network
@@ -234,6 +262,9 @@ check_ok "argv[0] PATH lookup inside the sandbox" "path-ok"
 
 post_json "$GATEWAY_URL/agent/execute" "$(mk_argv '["/bin/sh","-c","pwd"]' '' '/workspace/sub')"
 check_ok "argv + cwd combined" "/workspace/sub"
+
+post_json "$GATEWAY_URL/agent/execute" "$(mk_argv '["/definitely/not/a/binary"]')"
+check_400 "unresolvable argv[0] rejected as EXEC_SETUP_FAILED" "EXEC_SETUP_FAILED"
 
 # ── Phase 4: background exec accepts argv/env/cwd ──────────────────
 log_section "Phase 4: background exec"
@@ -288,35 +319,81 @@ check_400 "invalid env key rejected" "invalid env key"
 post_json "$GATEWAY_URL/agent/execute" "$(mk_argv '["/bin/echo",""]')"
 check_400 "empty argv element rejected" "is empty"
 
+# Entry caps are enforced at the gateway (400 before any node work), so a
+# request that stays under the byte cap but exceeds the entry cap cannot reach
+# the warden.
+post_json "$GATEWAY_URL/agent/execute" "$(python3 - "$SID" <<'PY'
+import json, sys
+print(json.dumps({"sandfs_id": sys.argv[1], "code": "true",
+                  "env": {f"K{i}": "v" for i in range(1025)}}))
+PY
+)"
+check_400 "env entry cap rejected" "maximum"
+
+post_json "$GATEWAY_URL/agent/execute" "$(python3 - "$SID" <<'PY'
+import json, sys
+print(json.dumps({"sandfs_id": sys.argv[1], "argv": ["a"] * 8193}))
+PY
+)"
+check_400 "argv entry cap rejected" "maximum"
+
 # ── Phase 6: cwd confinement (procfs magic link) ───────────────────
 log_section "Phase 6: cwd magic-link refusal"
 # /proc/self/cwd needs no capability; if it were followed after chroot the
 # command would run with a cwd outside its root. The warden resolves cwd with
-# openat2 RESOLVE_IN_ROOT|RESOLVE_NO_MAGICLINKS and refuses it.
-post_json "$GATEWAY_URL/agent/execute" "$(mk_code_extras 'pwd' shell '' '/proc/self/cwd')"
-if [[ "$LAST_STATUS" != "200" ]]; then
-    pass "cwd=/proc/self/cwd refused (HTTP ${LAST_STATUS:-?})"
+# openat2 RESOLVE_IN_ROOT|RESOLVE_NO_MAGICLINKS and refuses it. The refusal is
+# a command-level 400 (EXEC_SETUP_FAILED): no agent code ran, so the VM and its
+# mount must stay alive — the immediately following exec must be a WARM lease
+# hit, not a cold remount after a destroy/clean.
+BAD_BODY=$(mktemp); BAD_HDRS=$(mktemp); GOOD_BODY=$(mktemp); GOOD_HDRS=$(mktemp)
+BAD_CODE=$(curl -sS -m 120 -D "$BAD_HDRS" -o "$BAD_BODY" -w '%{http_code}' \
+    -X POST "$GATEWAY_URL/agent/execute" \
+    -H "Authorization: Bearer $KEY" -H "X-Sandswap-Api-Key: $KEY" \
+    -H "Content-Type: application/json" \
+    --data-binary "$(mk_code_extras 'pwd' shell '' '/proc/self/cwd')" 2>/dev/null || true)
+if [[ "$BAD_CODE" == "400" ]] && grep -q 'EXEC_SETUP_FAILED' "$BAD_BODY"; then
+    pass "cwd=/proc/self/cwd refused with 400 EXEC_SETUP_FAILED"
 else
-    fail "cwd=/proc/self/cwd ESCAPED: stdout=$(jget stdout | head -c 200)"
+    fail "cwd=/proc/self/cwd wrong refusal (HTTP ${BAD_CODE:-?}): $(head -c 300 "$BAD_BODY")"
+fi
+# A SECOND refusal proves the sandfs did not enter SANDBOX_CLEANING (which
+# would answer 503 for the next ~12s, warm or cold). The first request may have
+# been cold; this one is a warm exec on the lease the gateway recorded.
+BAD2_CODE=$(curl -sS -m 120 -D "$BAD_HDRS" -o "$BAD_BODY" -w '%{http_code}' \
+    -X POST "$GATEWAY_URL/agent/execute" \
+    -H "Authorization: Bearer $KEY" -H "X-Sandswap-Api-Key: $KEY" \
+    -H "Content-Type: application/json" \
+    --data-binary "$(mk_code_extras 'pwd' shell '' '/proc/self/cwd')" 2>/dev/null || true)
+if [[ "$BAD2_CODE" == "400" ]] && grep -q 'EXEC_SETUP_FAILED' "$BAD_BODY"; then
+    pass "a second refused cwd is still 400 (no SANDBOX_CLEANING)"
+else
+    fail "second refused cwd wrong (HTTP ${BAD2_CODE:-?}): $(head -c 300 "$BAD_BODY")"
 fi
 
-# The refusal fails the spawn; the gateway may clean/unmount the sandfs. A
-# normal exec must recover (cold remount allowed) — the confinement failure
-# must not wedge the sandscape.
-RECOVERED=0
-for _ in $(seq 1 40); do
-    post_json "$GATEWAY_URL/agent/execute" "$(mk_code 'echo recovered' shell)"
-    if [[ "$LAST_STATUS" == "200" ]] && stdout_has "recovered"; then
-        RECOVERED=1
-        break
-    fi
-    sleep 1
-done
-if [[ "$RECOVERED" == "1" ]]; then
-    pass "sandbox recovered after the refused cwd"
+# The warden's own root (PID 1 /proc/1/root) must not be a reachable cwd.
+post_json "$GATEWAY_URL/agent/execute" "$(mk_code_extras 'pwd' shell '' '/proc/1/root')"
+check_400 "cwd=/proc/1/root refused (warden root unreachable)" "EXEC_SETUP_FAILED"
+
+# The warden binary is disarmed after boot; /proc/self/exe (resolved inside
+# the child before execve) must not be executable. /proc/1/exe is the same
+# class via the dumpable/ptrace gate. Both are setup failures, not escapes.
+post_json "$GATEWAY_URL/agent/execute" "$(mk_argv '["/proc/self/exe"]')"
+check_400 "argv=/proc/self/exe refused (warden self-exec disarmed)" "EXEC_SETUP_FAILED"
+post_json "$GATEWAY_URL/agent/execute" "$(mk_argv '["/proc/1/exe"]')"
+check_400 "argv=/proc/1/exe refused (dumpable gate)" "EXEC_SETUP_FAILED"
+
+GOOD_CODE=$(curl -sS -m 120 -D "$GOOD_HDRS" -o "$GOOD_BODY" -w '%{http_code}' \
+    -X POST "$GATEWAY_URL/agent/execute" \
+    -H "Authorization: Bearer $KEY" -H "X-Sandswap-Api-Key: $KEY" \
+    -H "Content-Type: application/json" \
+    --data-binary "$(mk_code 'echo recovered' shell)" 2>/dev/null || true)
+if [[ "$GOOD_CODE" == "200" ]] && grep -qF 'recovered' "$GOOD_BODY" \
+    && grep -qi '^X-Sandbox-Lease: hit' "$GOOD_HDRS"; then
+    pass "sandbox stayed mounted after the refused cwd (immediate warm lease hit)"
 else
-    fail "sandbox did not recover after the refused cwd"
+    fail "sandbox was torn down by the refused cwd (HTTP ${GOOD_CODE:-?}, lease: $(grep -i '^X-Sandbox-Lease:' "$GOOD_HDRS" | head -1))"
 fi
+rm -f "$BAD_BODY" "$BAD_HDRS" "$GOOD_BODY" "$GOOD_HDRS"
 
 # ── Phase 7: output truncation flags ───────────────────────────────
 log_section "Phase 7: output truncation"
@@ -332,6 +409,37 @@ if [[ "$LAST_STATUS" == "200" ]]; then
     fi
 else
     fail "truncation command HTTP ${LAST_STATUS:-?}: $(head -c 200 <<<"$LAST_BODY")"
+fi
+
+# ── Phase 7a: output ending exactly at the cap is complete ─────────
+log_section "Phase 7a: exact-cap output"
+post_json "$GATEWAY_URL/agent/execute" "$(mk_code "head -c 1048576 /dev/zero | tr '\\0' 'a'" shell)"
+if [[ "$LAST_STATUS" == "200" ]]; then
+    TRUNC_OUT="$(jget stdout_truncated)"
+    OUT_LEN="$(python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("stdout","")))' <<<"$LAST_BODY" 2>/dev/null)"
+    if [[ "$TRUNC_OUT" == "false" && "$OUT_LEN" == "1048576" ]]; then
+        pass "exact-cap output is complete (flag false, no marker, $OUT_LEN bytes)"
+    else
+        fail "exact-cap output misclassified: truncated=$TRUNC_OUT len=${OUT_LEN:-?}"
+    fi
+else
+    fail "exact-cap command HTTP ${LAST_STATUS:-?}: $(head -c 200 <<<"$LAST_BODY")"
+fi
+
+# ── Phase 7b: stderr truncation is independent of stdout ───────────
+log_section "Phase 7b: stderr truncation"
+post_json "$GATEWAY_URL/agent/execute" "$(mk_code "head -c 2097152 /dev/zero | tr '\\0' 'b' >&2" shell)"
+if [[ "$LAST_STATUS" == "200" ]]; then
+    TRUNC_OUT="$(jget stdout_truncated)"
+    TRUNC_ERR="$(jget stderr_truncated)"
+    ERR_LEN="$(python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("stderr","")))' <<<"$LAST_BODY" 2>/dev/null)"
+    if [[ "$TRUNC_ERR" == "true" && "$TRUNC_OUT" == "false" && -n "$ERR_LEN" ]] && (( ERR_LEN <= 1200000 )); then
+        pass "stderr_truncated reported independently and stderr bounded ($ERR_LEN bytes)"
+    else
+        fail "stderr truncation flags/length wrong: out=$TRUNC_OUT err=$TRUNC_ERR len=${ERR_LEN:-?}"
+    fi
+else
+    fail "stderr truncation command HTTP ${LAST_STATUS:-?}: $(head -c 200 <<<"$LAST_BODY")"
 fi
 
 # ── Phase 8: MCP schema + calls ────────────────────────────────────
@@ -385,6 +493,64 @@ if [[ "$LAST_STATUS" == "200" ]] && [[ "$(mcp_text_stdout)" == "mcp-argv-ok"* ]]
     pass "MCP tools/call argv path executes"
 else
     fail "MCP argv call wrong: $(head -c 300 <<<"$LAST_BODY")"
+fi
+
+# Malformed extras are metadata errors, never silently coerced: a non-string
+# argv element / env value / cwd must return an isError tool result before any
+# sandbox RPC.
+post_json "$GATEWAY_URL/mcp" "$(python3 - "$SID" <<'PY'
+import json, sys
+print(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+    "name": "execute",
+    "arguments": {"sandfs_id": sys.argv[1], "argv": ["/bin/echo", 1]}}}))
+PY
+)"
+if [[ "$LAST_STATUS" == "200" ]] && mcp_tool_error_has 'argv[1] must be a string'; then
+    pass "MCP rejects a non-string argv element"
+else
+    fail "MCP non-string argv not rejected: $(head -c 300 <<<"$LAST_BODY")"
+fi
+
+post_json "$GATEWAY_URL/mcp" "$(python3 - "$SID" <<'PY'
+import json, sys
+print(json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+    "name": "execute",
+    "arguments": {"sandfs_id": sys.argv[1], "code": "true",
+                  "env": {"A": 1}}}}))
+PY
+)"
+if [[ "$LAST_STATUS" == "200" ]] && mcp_tool_error_has 'env["A"] must be a string'; then
+    pass "MCP rejects a non-string env value"
+else
+    fail "MCP non-string env value not rejected: $(head -c 300 <<<"$LAST_BODY")"
+fi
+
+post_json "$GATEWAY_URL/mcp" "$(python3 - "$SID" <<'PY'
+import json, sys
+print(json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+    "name": "execute",
+    "arguments": {"sandfs_id": sys.argv[1], "code": "true", "cwd": 7}}}))
+PY
+)"
+if [[ "$LAST_STATUS" == "200" ]] && mcp_tool_error_has 'argument "cwd" must be a string'; then
+    pass "MCP rejects a non-string cwd"
+else
+    fail "MCP non-string cwd not rejected: $(head -c 300 <<<"$LAST_BODY")"
+fi
+
+# sandctl exposes the same exec extras end to end (direct argv + env + cwd).
+if [[ -x "$ROOT/output/sandctl" ]]; then
+    SANCTL_OUT=$("$ROOT/output/sandctl" --gateway-url "$GATEWAY_URL" api execute \
+        --sandfs "$SID" --api-key "$KEY" \
+        --argv '["/bin/sh","-c","pwd; printf %s \"$A\""]' \
+        --cwd /workspace --env A=ok 2>/dev/null || true)
+    if grep -q '/workspace' <<<"$SANCTL_OUT" && grep -q 'ok' <<<"$SANCTL_OUT"; then
+        pass "sandctl api execute forwards argv/env/cwd"
+    else
+        fail "sandctl api execute extras wrong: $(head -c 300 <<<"$SANCTL_OUT")"
+    fi
+else
+    fail "output/sandctl missing (sandctl api execute coverage cannot run)"
 fi
 
 # ── Summary ────────────────────────────────────────────────────────

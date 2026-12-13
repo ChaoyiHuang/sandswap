@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -211,16 +212,27 @@ func TestValidateExecExtras(t *testing.T) {
 		}
 	}
 
+	envTooMany := make(map[string]string, maxExecEnvEntries+1)
+	for i := 0; i <= maxExecEnvEntries; i++ {
+		envTooMany[fmt.Sprintf("K%d", i)] = "v"
+	}
+	argvTooMany := make([]string, maxExecArgvEntries+1)
+	for i := range argvTooMany {
+		argvTooMany[i] = "a"
+	}
 	invalid := []ExecuteRequest{
-		{Code: "true", Env: map[string]string{"HOME": "/x"}},       // reserved
-		{Code: "true", Env: map[string]string{"1BAD": "x"}},        // bad key
-		{Code: "true", Env: map[string]string{"A": "x\x00y"}},      // NUL value
-		{Code: "true", Cwd: "relative/dir"},                        // not absolute
-		{Code: "true", Cwd: "/bad\x00path"},                        // NUL cwd
-		{Code: "true", Cwd: strings.Repeat("/x", maxExecCwdBytes)}, // too long
-		{Argv: []string{"/bin/echo", ""}},                          // empty element
-		{Argv: []string{"a\x00b"}},                                 // NUL element
-		{Argv: []string{strings.Repeat("x", maxExecArgvBytes)}},    // too long
+		{Code: "true", Env: map[string]string{"HOME": "/x"}},                              // reserved
+		{Code: "true", Env: map[string]string{"1BAD": "x"}},                               // bad key
+		{Code: "true", Env: map[string]string{"A": "x\x00y"}},                             // NUL value
+		{Code: "true", Env: envTooMany},                                                   // entry cap
+		{Code: "true", Env: map[string]string{"A": strings.Repeat("x", maxExecEnvBytes)}}, // byte cap
+		{Code: "true", Cwd: "relative/dir"},                                               // not absolute
+		{Code: "true", Cwd: "/bad\x00path"},                                               // NUL cwd
+		{Code: "true", Cwd: strings.Repeat("/x", maxExecCwdBytes)},                        // too long
+		{Argv: []string{"/bin/echo", ""}},                                                 // empty element
+		{Argv: []string{"a\x00b"}},                                                        // NUL element
+		{Argv: argvTooMany},                                                               // entry cap
+		{Argv: []string{strings.Repeat("x", maxExecArgvBytes)}},                           // byte cap
 	}
 	for i, req := range invalid {
 		if err := validateExecExtras(req.Env, req.Cwd, req.Argv); err == nil {

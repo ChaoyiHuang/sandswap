@@ -50,12 +50,10 @@ production consumption step.
 
 ### 1.1 Create a flat template
 
-A flat template is nothing but a **chroot-able rootfs directory**: `/bin/sh`
-present, `dev/ proc/ sys/ tmp/ workspace/ home/agent/` existing (the warden
-mounts the real proc/dev inside the guest, and in overlay mode binds the
-volume's `home/` onto `home/agent/`, which is also `HOME` for every exec in
-both modes — a stock image has an empty `home/` and nothing under it, so the
-import paths create it). Any source works — the repo ships two builders:
+A flat template is a **chroot-able rootfs directory**: `/bin/sh` plus the
+attach-critical skeleton (`dev/ proc/ sys/ tmp/ workspace/ home/agent/`;
+the import paths create a missing entry). Any source works — the repo ships
+two builders:
 
 - `build.sh rootfs-template` — the minimal busybox base: one static binary,
   a symlink farm for the coreutils, minimal `/etc`, writable `/tmp`
@@ -116,46 +114,21 @@ into the volume (a flat pull caches nothing —
 ### 1.3 Capture: freeze, then save
 
 Capture is explicit: **freeze** the flat SandFS on the exec gateway,
-**save-template** on the human gateway, then **unfreeze** to resume. Freeze is
-the point-in-time contract — it gates agent operations (`409 SANDFS_FROZEN`),
-runs an in-guest preparation sweep (the group-readability the template
-contract requires, without touching private paths), and drains the volume on
-every connected node. The save then copies a quiesced tree:
+**save-template** on the human gateway, then **unfreeze** to resume. Freeze
+is the point-in-time contract: it gates agent operations, runs a preparation
+sweep that makes the captured subset group-readable without widening private
+paths, and drains the volume. The save copies the quiesced tree into the
+local store as an overlay ref (`layers/local-<name>-<ver>/`), immediately
+visible to every prov instance on a shared templates tree; `vcpus` /
+`memory_mb` become the template's minimum resources.
 
-```
-POST https://<exec-gw>/ops/sandfs/{sandfs_id}/freeze          {"on": true, "reason": "build snapshot"}
-POST https://<human-gw>/human/sandfs/{sandfs_id}/save-template {"template_ref": "python-ml:v1", "description": "…"}
-POST https://<exec-gw>/ops/sandfs/{sandfs_id}/freeze          {"on": false}
-```
-
-Exact authentication, status codes and response shapes:
+Commands, authentication, status codes and response shapes:
 [Ops API](../reference/ops-api.md#3-freeze-endpoint-template-capture) and
 [Human API](../reference/human-api.md#post-humansandfssandfs_idsave-template--save-as-local-template).
-
-Freeze is an **exec-plane ops operation** (both on and off): the exec plane
-owns the node streams that run the preparation command and the drain, so the
-endpoint lives on the exec gateway's agent listener behind the static ops
-bearer (the same ops token as `/stats`). Only `save-template` runs on
-the human gateway. The ops caller sequences the three calls. In single-node
-deployments the same process serves both listeners; the agent listener still
-carries the ops route.
-
-The rootfs directory is copied into the local store's
-`layers/local-<name>-<ver>/` and the ref is registered **as an overlay
-template** — the frozen rootfs becomes a read-only base. On a shared
-templates tree that single capture makes the template available to every
-prov instance in the deployment at once; there is no publish step on the way
-([step 4](#14-publish-it-the-oci-artifact) is only for storage boundaries).
-`vcpus` / `memory_mb` become the template's minimum resources (overridable
-at creation). The capture boundaries:
-
-- only a **flat** SandFS can be frozen/saved — an overlay SandFS's rootfs is
-  a read-only overlay, and its agent writes live in `workspace/`/`home/`,
-  not in the rootfs;
-- `home/` and `workspace/` **contents** are never copied (the skeleton
-  directories remain), and a credential denylist fails the save by path —
-  private keys and tenant content cannot enter a shared template;
-- `freeze off` is required to resume; there is no automatic thaw.
+The capture policy — flat-only, `home/`/`workspace/` contents excluded,
+credential denylist, fail-closed unreadable entries — is the
+[Template Contract §2.2](../operations/template-contract.md#22-template-capture-freeze--save).
+`freeze off` is required to resume; there is no automatic thaw.
 
 ### 1.4 Publish it: the OCI artifact
 

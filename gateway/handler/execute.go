@@ -197,8 +197,8 @@ type ExecuteResponse struct {
 	Error             string `json:"error,omitempty"`
 	ExecID            string `json:"exec_id,omitempty"`             // background only
 	Status            string `json:"status,omitempty"`              // "done"|"running"|"timed_out"|"killed"|"not_found"|"expired"
-	StdoutTruncated   bool   `json:"stdout_truncated"`              // true = stdout is a prefix of the command output (warden output cap)
-	StderrTruncated   bool   `json:"stderr_truncated"`              // true = stderr is a prefix of the command output (warden output cap)
+	StdoutTruncated   bool   `json:"stdout_truncated"`              // true = the warden output cap discarded stdout bytes (capped, marker may replace tail)
+	StderrTruncated   bool   `json:"stderr_truncated"`              // true = the warden output cap discarded stderr bytes (capped, marker may replace tail)
 	ExecDurationNs    uint64 `json:"exec_duration_ns,omitempty"`    // warden: full exec() call (warm) / warden total incl. mount (cold)
 	SandlotDurationNs uint64 `json:"sandlot_duration_ns,omitempty"` // sandlot: dispatch-to-response (ns)
 	GatewayDurationNs uint64 `json:"gateway_duration_ns,omitempty"` // gateway: E2E elapsed time (ns)
@@ -498,6 +498,15 @@ func (h *ExecuteHandler) ExecuteDirect(ctx context.Context, apiKey string, req E
 	if err := gateActive(h.identityStore, identity); err != nil {
 		return nil, err
 	}
+	// Register this admitted request with the process-local freeze gate. The
+	// freeze does not hold the lease/mount locks while it waits, so a request
+	// that passed gateActive just before freezeGateBegin must still be visible
+	// to (and waited out by) waitFreezeAdmission; see freezeAdmit.
+	freezeAdmission, ok := freezeAdmit(identity.SandfsID)
+	if !ok {
+		return nil, errFrozen()
+	}
+	defer freezeAdmission.release()
 
 	// 4. Hand off to the admitted core (the freeze prep path enters it below
 	// the gate on purpose — see executeAdmitted).
@@ -925,6 +934,22 @@ func (h *ExecuteHandler) executeAdmitted(ctx context.Context, identity *Resolved
 	h.leaseMgr.SetVolumePath(identity.SandfsID, identity.RootFSPath)
 	h.leaseMgr.SetVolumeEpoch(identity.SandfsID, identity.VolumeEpoch)
 
+	// Command-level exec setup failure (missing cwd, unresolvable argv[0]):
+	// the warden answered and the mount is proven live, so the lease and
+	// ownership bookkeeping above have already run. This is a client error —
+	// return 400 without EnterCleaning, which would destroy a healthy VM.
+	if execRes.Status == "exec_setup_failed" {
+		msg := strings.TrimSpace(execRes.Stderr)
+		if msg == "" {
+			msg = "the command could not be started"
+		}
+		return nil, &execHTTPError{
+			code:      http.StatusBadRequest,
+			msg:       "command could not start: " + msg,
+			errorCode: "EXEC_SETUP_FAILED",
+		}
+	}
+
 	return &ExecuteDirectResult{
 		Stdout:            execRes.Stdout,
 		Stderr:            execRes.Stderr,
@@ -1172,7 +1197,11 @@ func (h *ExecuteHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if he, ok := err.(*execHTTPError); ok {
-			writeJSONError(w, he.msg, he.code)
+			if he.errorCode != "" {
+				writeJSONErrorCode(w, he.msg, he.errorCode, he.code)
+			} else {
+				writeJSONError(w, he.msg, he.code)
+			}
 			return
 		}
 		if he, ok := err.(*authHTTPError); ok {

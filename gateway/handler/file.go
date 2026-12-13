@@ -518,6 +518,14 @@ func (h *FileHandler) DoFileOpDirect(ctx context.Context, sandfsID, apiKey strin
 	if err := gateActive(h.identityStore, identity); err != nil {
 		return pool.FileOpResult{}, err
 	}
+	// Register with the freeze admission tracker (see ExecuteDirect): a file op
+	// that passed the gate just before a freeze started must be waited out
+	// before the prep command runs.
+	freezeAdmission, ok := freezeAdmit(identity.SandfsID)
+	if !ok {
+		return pool.FileOpResult{}, errFrozen()
+	}
+	defer freezeAdmission.release()
 	req.AgentID = identity.AgentID
 
 	// Resilience: check sandfsState

@@ -252,6 +252,15 @@ func writeJSONError(w http.ResponseWriter, msg string, code int) {
 	json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
+// writeJSONErrorCode is writeJSONError plus the stable machine-readable
+// error_code used by named client-class refusals (wire-size gate,
+// EXEC_SETUP_FAILED).
+func writeJSONErrorCode(w http.ResponseWriter, msg, errorCode string, code int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]string{"error": msg, "error_code": errorCode})
+}
+
 // resilienceError is a structured error for resilience-related failures
 // (concurrent mount, sandbox cleaning, ownership conflict, etc.).
 // It carries an error_code for programmatic handling by AI agents and a

@@ -60,10 +60,10 @@ Execute code in a SandFS sandbox (sync or background).
 |-------|------|:--------:|-------------|
 | `sandfs_id` | string | yes | SandFS instance to execute in. |
 | `code` | string | one of | Code/command to execute. Mutually exclusive with `argv`; exactly one of the two is required. |
-| `argv` | array of strings | one of | Direct-exec vector, e.g. `["/bin/bash","-c","make test"]` — **no shell is spawned** and shell metacharacters are not interpreted. Mutually exclusive with `code`. `argv[0]` is resolved inside the sandbox chroot (an absolute path, or a PATH lookup against the fixed agent `PATH`); elements must be non-empty, UTF-8, NUL-free, ≤ 8192 elements / 8 MiB total. |
+| `argv` | array of strings | one of | Direct-exec vector, e.g. `["/bin/bash","-c","make test"]` — **no shell is spawned** and shell metacharacters are not interpreted. Mutually exclusive with `code`. `argv[0]` is resolved inside the sandbox chroot (an absolute path, or a PATH lookup against the fixed agent `PATH`); elements must be non-empty, UTF-8, NUL-free, ≤ 8192 elements / 8 MiB total. An unresolvable `argv[0]` is `400` (`error_code: EXEC_SETUP_FAILED`), not a sandbox failure. |
 | `language` | string | no | `python`/`python3`, `node`/`javascript`/`js`, `ruby`/`rb`, `shell`/`sh`/`bash`. Unknown/empty → passed through as a raw shell command. Non-shell languages are wrapped with their interpreter (`/bin/sh -c`). Ignored when `argv` is used. |
 | `env` | object | no | Per-command environment merged over the fixed sandbox environment (`HOME`, `PATH`, `PYTHONUSERBASE`, `npm_config_prefix`, `CARGO_HOME`, `GOPATH`). Keys must match `[A-Za-z_][A-Za-z0-9_]*`; those six reserved keys are refused with `400`. Values are UTF-8 and NUL-free; total encoded size ≤ 64 KiB. Applied to the command's environment only (never to the warden process). |
-| `cwd` | string | no | Absolute working directory inside the sandbox (default `/workspace`), resolved inside the chroot; `..` cannot leave the sandbox and procfs magic links are refused (see [Isolation §5.1.2](../how-it-works/isolation-and-swap.md#512-per-exec-confinement)). A missing directory fails the command (`400`-class error) — there is no silent fallback. ≤ 4096 bytes. |
+| `cwd` | string | no | Absolute working directory inside the sandbox (default `/workspace`), resolved inside the chroot; `..` cannot leave the sandbox and procfs magic links are refused (see [Isolation §5.1.2](../how-it-works/isolation-and-swap.md#512-per-exec-confinement)). A missing/unresolvable directory fails the request with `400` (`error_code: EXEC_SETUP_FAILED`) — no silent fallback, and the sandbox is NOT destroyed (no agent code ran). ≤ 4096 bytes. |
 | `timeout` | int | no | Sync command timeout in seconds. `0`/omitted = gateway default (`-default-exec-timeout-sec`, 30). Values above `-max-exec-timeout-sec` (180, must sit strictly below the warden's countdown) are **clamped**, not rejected. Ignored for background execs. Must be `>= 0`; a negative value returns `400`. |
 | `background` | bool | no | `true` = start as a background exec, return `exec_id` immediately. `false` (default) = block until completion/timeout. |
 | `lease_duration` | int | no | Background only: the exec's **absolute run-time cap** in seconds (`0`/omitted = the configured `-max-background-lease-sec` cap, default 1 h). The VM is held for up to this long; status polls do **not** extend it. Validated on every request — negative or above-cap → `400` — but otherwise ignored for sync execs. See [Background exec lifecycle](#background-exec-lifecycle). |
@@ -79,7 +79,7 @@ string; the confinement rationale is in
 |-------|------|-------|
 | `stdout` | string | Command stdout (sync); omitted when empty/background. |
 | `stderr` | string | Command stderr (sync); omitted when empty/background. |
-| `stdout_truncated` | bool | Always present. `true` = `stdout` is a prefix: the warden's per-stream output cap (`warden.max_output_bytes`, default 1 MiB) discarded bytes. |
+| `stdout_truncated` | bool | Always present. `true` = the warden's per-stream output cap (`warden.max_output_bytes`, default 1 MiB) discarded at least one byte: `stdout` is capped and may carry the truncation marker in place of its tail. `false` means the output was complete (including output that ended exactly at the cap). |
 | `stderr_truncated` | bool | Always present; same for `stderr`. |
 | `exit_code` | int | Always present. Meaningful when `status=done`: the real process exit code (0–255; 128+signum for signal death, e.g. 137 = SIGKILL). `0` for `timed_out` and background starts. |
 | `exec_id` | string | Background only — use with `/agent/exec/status` and `/agent/exec/kill`. |
@@ -117,7 +117,9 @@ taken (same agent, within the sticky window).
 
 **Status codes:** `200` success; `400` bad request (missing `sandfs_id` or both
 `code` and `argv`, `code` with `argv`, reserved/invalid `env` key, non-absolute
-`cwd`, negative `timeout`/`lease_duration`, `lease_duration` above the cap,
+`cwd`, a `cwd`/`argv[0]` that does not resolve inside the sandbox
+(`error_code: EXEC_SETUP_FAILED`; the sandbox and its mount stay alive),
+negative `timeout`/`lease_duration`, `lease_duration` above the cap,
 invalid JSON); `401` missing/invalid API key; `404` sandfs not found **or owned by
 another agent** (identical response by design); `409 SANDFS_NOT_ACTIVE` (the
 sandfs is mid template-swap or deletion — retryable); `409 SANDFS_FROZEN` (the
@@ -501,6 +503,7 @@ Two recovery classes sit behind these codes:
 |--------------|------|---------|------------------|
 | `SANDFS_NOT_ACTIVE` | 409 | SandFS mid template-swap or deletion (lifecycle gate) — wait for the operator's swap to settle, then retry. | 1000 |
 | `SANDFS_FROZEN` | 409 | SandFS frozen for template capture (freeze is on) — exec/file ops are gated until the operator unfreezes it; retry after. | 1000 |
+| `EXEC_SETUP_FAILED` | 400 | The command could not start: `cwd`/`argv[0]` does not resolve inside the sandbox. No agent code ran; the sandbox and its mount stay healthy. Fix the path and retry. | — |
 | `SANDBOX_CLEANING` | 503 | SandFS in CLEANING state after a failure. | 10000 |
 | `UNMOUNT_IN_PROGRESS` | 503 | A switch/unmount is in flight (dual-mount guard). | 1000 |
 | `CONCURRENT_MOUNT` | 503 | Another cold mount for this sandfs is in progress. | 1000 |

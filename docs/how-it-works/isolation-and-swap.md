@@ -532,22 +532,15 @@ process can *name*. Even a chroot escape is still confined by the filter.
 #### 5.1.2 Per-exec confinement
 
 Every exec goes through the same pipeline: new session (`setsid`), chroot
-into the active SandFS, `chdir("/")` to normalize the inherited cwd,
-no-new-privileges, an **explicit capset** that clears the live
-effective/permitted/inheritable sets (the warden inherits PID 1's full
-capability set, `CAP_SYS_PTRACE` included — no attacker-influenced path
-resolution may run with it), then the request's `cwd` resolved with
-`openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` and `fchdir` (or the fixed
-default `/workspace`), seccomp, then `/bin/sh -c <command>` or, when the
-request supplies an `argv`, that argv directly (no shell). The magic-link
-refusal is what makes `cwd` safe: `chroot` does not change cwd, and
-`/proc/self/cwd` (no capability needed) or `/proc/1/root` (followable with
-the inherited `CAP_SYS_PTRACE`) would otherwise leave the process with a cwd
-outside its root. The shell is not part of the boundary: both modes get the
-identical `pre_exec` fence. The
-kernel-side half of this confinement — the minimized build and the
-complete allowed/denied policy — is
-[Guest Kernel Hardening](guest-kernel-hardening.md).
+into the active SandFS, the inherited cwd normalized into the new root, no
+new privileges, an explicit capability drop (the child must not retain the
+warden's PID-1 set, `CAP_SYS_PTRACE` included), a cwd resolved inside the
+chroot with procfs magic links refused, and seccomp — then `/bin/sh -c` or,
+when the request supplies `argv`, that argv directly. Both modes share the
+same pre-exec fence; the shell is not part of the boundary. The kernel-side
+half is [Guest Kernel Hardening](guest-kernel-hardening.md); exact
+field/flag semantics are in
+[Internal Protocols](../reference/protocols.md).
 
 | Layer | Strict (overlay default) | Install (flat default) |
 |---|---|---|
@@ -626,13 +619,10 @@ so the warden hardens itself at boot:
   discards every signal to PID 1 whose disposition is default, and
   `SIGKILL`/`SIGSTOP` can never be delivered. `kill -9 1` does nothing.
 - **The warden binary is not re-executable**: after boot the warden clears
-  the execute bits on its own initramfs image (found via `/proc/self/exe`).
-  `/proc/self/exe` is a capability-free magic link that names the caller's
-  own executable — until an exec child replaces the warden image it names the
-  warden binary — so an `argv[0]`, a shebang interpreter, or a planted
-  `/bin/sh` symlink resolving to it must not be able to run trusted initramfs
-  code from outside the chroot. The warden never re-execs itself; a VM reboot
-  unpacks a fresh initramfs.
+  the execute bits on its own image, so a child that resolves
+  `/proc/self/exe` (an `argv[0]`, shebang, or planted symlink) cannot run
+  trusted initramfs code from outside the chroot. A VM reboot unpacks a fresh
+  initramfs.
 - **The capability set cannot be widened**: `capset` is bounded by the
   bounding set (pre-dropped at boot to the install baseline), and
   `CAP_SETPCAP` — the capability that would otherwise reconfigure a set —

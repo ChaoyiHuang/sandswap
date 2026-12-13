@@ -54,6 +54,14 @@ func setupTestGateway(t *testing.T) *testGateway {
 // the rest of the suite uses for deterministic curl-paced assertions.
 func setupTestGatewayWithLease(t *testing.T, sticky time.Duration) *testGateway {
 	t.Helper()
+	return setupTestGatewayWithClient(t, sticky, pool.NewStubSandlotClient())
+}
+
+// setupTestGatewayWithClient is the same fixture with a caller-supplied sandlot
+// client, so a test can drive an exact node response (e.g. the warden's
+// exec_setup_failed status) without a real stream.
+func setupTestGatewayWithClient(t *testing.T, sticky time.Duration, sandlotClient pool.SandlotClient) *testGateway {
+	t.Helper()
 
 	volRoot := t.TempDir()
 	reg := registry.New(volRoot)
@@ -66,16 +74,15 @@ func setupTestGatewayWithLease(t *testing.T, sticky time.Duration) *testGateway 
 	storageDouble.SetTemplates([]storage.TemplateInfo{{Name: "test", Version: "v1", Mode: "flat"}})
 	reg.SetStorageOps(storageDouble)
 
-	stubClient := pool.NewStubSandlotClient()
-	pm := pool.NewManager(stubClient, slog.New(slog.DiscardHandler))
+	pm := pool.NewManager(sandlotClient, slog.New(slog.DiscardHandler))
 
 	lm := lease.New(sticky, 5*time.Second)
 
 	pm.AddNode("localhost")
 	pm.UpdateNodeCapacity("localhost", []pool.SpecCapacity{{SpecID: "medium", Total: 3}})
 
-	execHandler := handler.NewExecuteHandler(reg.Store(), pm, lm, stubClient, lease.NewMountLock(), nil, lease.NewSandfsState(), 30, 300, 0, slog.New(slog.DiscardHandler))
-	fileHandler := handler.NewFileHandler(reg.Store(), pm, lm, stubClient, lease.NewMountLock(), nil, lease.NewSandfsState(), slog.New(slog.DiscardHandler))
+	execHandler := handler.NewExecuteHandler(reg.Store(), pm, lm, sandlotClient, lease.NewMountLock(), nil, lease.NewSandfsState(), 30, 300, 0, slog.New(slog.DiscardHandler))
+	fileHandler := handler.NewFileHandler(reg.Store(), pm, lm, sandlotClient, lease.NewMountLock(), nil, lease.NewSandfsState(), slog.New(slog.DiscardHandler))
 	humanHandler := handler.NewHumanHandler(reg, pm, slog.New(slog.DiscardHandler))
 	agentHandler := handler.NewAgentHandler(reg.Store(), slog.New(slog.DiscardHandler))
 
@@ -96,6 +103,43 @@ func setupTestGatewayWithLease(t *testing.T, sticky time.Duration) *testGateway 
 		lm:           lm,
 		agentAPIKey:  apiKey,
 		agentID:      agent.ID,
+	}
+}
+
+// execSetupFailClient is the stub with the warden's command-level setup-failure
+// reply: no agent code ran, the VM is healthy, and the sandlot has already
+// recorded the cold mount.
+type execSetupFailClient struct{ pool.SandlotClient }
+
+func (c execSetupFailClient) MountRootfsAndExecute(context.Context, pool.ExecRequest) (pool.ExecResult, error) {
+	return pool.ExecResult{
+		Status: "exec_setup_failed",
+		Stderr: "exec: exec_workspace spawn failed: cwd missing",
+		Spec:   "medium",
+	}, nil
+}
+
+// TestExecSetupFailureReturns400AndKeepsSandbox pins the gateway half of the
+// bad-cwd/argv contract: a command-level setup failure is a 400, never
+// SANDBOX_CLEANING. The second request proves the process did not enter the
+// cleaning state (which would answer 503).
+func TestExecSetupFailureReturns400AndKeepsSandbox(t *testing.T) {
+	gw := setupTestGatewayWithClient(t, 100*time.Millisecond, execSetupFailClient{pool.NewStubSandlotClient()})
+	id := createTestSandFS(t, gw, "setup-fail")
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/agent/execute",
+			strings.NewReader(`{"sandfs_id":"`+id+`","code":"true"}`))
+		req.Header.Set("Authorization", "Bearer "+gw.agentAPIKey)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		gw.execHandler.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("request %d: status = %d, want 400 (body %s)", i, w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "command could not start") ||
+			!strings.Contains(w.Body.String(), "EXEC_SETUP_FAILED") {
+			t.Fatalf("request %d: body does not carry the named failure: %s", i, w.Body.String())
+		}
 	}
 }
 
