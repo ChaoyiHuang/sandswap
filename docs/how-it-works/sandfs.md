@@ -15,8 +15,8 @@ running VM is a filter swap (`allowed_dirs`, ~0.20 ms) plus a guest
 bind-mount swap. Nothing inside the VM persists unless it lands in the
 SandFS directory.
 
-Every SandFS is created in one of two volume modes — **flat** or
-**overlay** ([Concepts](concepts.md)). The mode is chosen at creation
+Every SandFS is created in one of three volume modes — **flat**, **overlay**
+or **overlay-rw** ([Concepts](concepts.md)). The mode is chosen at creation
 (`POST /human/sandfs`, where both `template` and `mode` are required —
 Sandswap does not auto-detect the mode) and recorded on the SandFS. It decides how the template
 becomes the volume's content, what the guest may write, and whether OS
@@ -24,7 +24,7 @@ package managers work. Where templates come from and how they are stored is
 [Templates](templates.md); making your own is in
 [Building Templates](../building/templates.md).
 
-## 1. The two modes
+## 1. The three modes
 
 ### 1.1 Flat — the whole directory is a writable rootfs
 
@@ -76,21 +76,38 @@ files, `/home/agent` for everything a home directory accumulates. Overlay is
 the **serve** mode: many SandFS instances share one immutable template while
 each keeps its own private, persistent writable area.
 
+### 1.3 overlay-rw — read-only shared base + per-SandFS writable upper
+
+`mode=overlay-rw` is the serve mode for sandboxes that must install OS
+packages. Creation is metadata-only: the same overlay layout plus a
+per-SandFS `rootfs-upper/` delta and its template stamp. The host read-only
+overlay at `rootfs/` remains the lower; sandvmm merges the upper over it in
+userspace, so the guest sees one merged, writable rootfs. System-path writes
+become upper copy-ups; `/workspace` and `/home/agent` keep their overlay-mode
+binds.
+Execs use the Install profile, so `apt`/`dpkg` work, and the installed state
+lives only in this SandFS: `save-template`/`freeze` are refused and a template
+swap is workspace-only (`/workspace` survives; the root upper and
+`/home/agent` are reset). Guest metadata (ownership, modes, xattrs/ACLs) is
+virtualized in the per-SandFS delta; the implementation contract and its
+limits are in the [overlay-rw SEP](../../sep/sep-overlay-rw-2026-12-12.md).
+`flat` remains the template-build mode.
+
 ## 2. What persists where
 
-| Path (guest) | Flat | Overlay |
-|---|---|---|
-| template files (`/usr`, `/etc`, …) | writable, persists | **read-only** (kernel-enforced) |
-| `/workspace` | persists (in the volume) | persists (bind to the volume) |
-| `/home/agent` | persists (in the volume) | persists (bind to the volume) |
-| `/tmp` | persists (plain dir in the volume) | tmpfs — node-local, lost on switch |
+| Path (guest) | Flat | Overlay | overlay-rw |
+|---|---|---|---|
+| template files (`/usr`, `/etc`, …) | writable, persists | **read-only** (kernel-enforced) | writable, persists in `rootfs-upper/`; **reset on template swap** |
+| `/workspace` | persists (in the volume) | persists (bind to the volume) | persists (bind to the volume); kept on swap |
+| `/home/agent` | persists (in the volume) | persists (bind to the volume) | persists (bind to the volume); **reset on swap** |
+| `/tmp` | persists (plain dir in the volume) | tmpfs — node-local, lost on switch | tmpfs — node-local, lost on switch |
 
-In both modes the persistent paths live on the volume's own storage, so
+In all modes the persistent paths live on the volume's own storage, so
 files survive agent switches, VM recreation, and node migration.
 
 ## 3. Packages: OS vs language
 
-The warden sets the same environment on **every** exec, in both modes,
+The warden sets the same environment on **every** exec, in all modes,
 steering installs into `/home/agent`:
 
 | Variable | Value |
@@ -104,23 +121,27 @@ steering installs into `/home/agent`:
 
 `pip install --user numpy`, `npm install -g typescript`, `cargo install
 ripgrep`, and `go install …` all land under `/home/agent` — they need no
-privileges, so they work in **both** modes and persist like any other file.
+privileges, so they work in **all** modes and persist like any other file.
 
 OS package managers are different: `apt`/`dpkg` need capabilities
 (`CAP_CHOWN`, `CAP_SETUID`, …). Sandswap makes that a property of the mode,
 derived server-side from the SandFS record — agents cannot request it:
 
-| | Flat | Overlay |
-|---|---|---|
-| Exec profile | **Install** — 10 ambient capabilities (Docker's default set minus `CAP_NET_RAW`/`CAP_SETFCAP`/`CAP_SYS_CHROOT`/`CAP_SETPCAP`/`CAP_MKNOD`) | **Strict** — zero capabilities |
-| `apk` / `apt` / `dpkg` / `yum` / `dnf` | work | fail (by design) |
-| seccomp / `NO_NEW_PRIVS` | same 82-syscall deny list, enforced in both | same |
+| | Flat | Overlay | overlay-rw |
+|---|---|---|---|
+| Exec profile | **Install** — 10 ambient capabilities (Docker's default set minus `CAP_NET_RAW`/`CAP_SETFCAP`/`CAP_SYS_CHROOT`/`CAP_SETPCAP`/`CAP_MKNOD`) | **Strict** — zero capabilities | **Install** — same 10-capability set as flat |
+| `apk` / `apt` / `dpkg` / `yum` / `dnf` | work | fail (by design) | work; the result lives only in this SandFS |
+| seccomp / `NO_NEW_PRIVS` | same 82-syscall deny list, enforced in all | same | same |
 
 The intended workflow follows directly: **build in flat** (install OS
 packages, configure the environment), **freeze with save-as-template**,
 **serve many overlay SandFS from the result** — each instance getting a
 read-only, tamper-proof copy of what flat produced, with full language-level
-extensibility in `/home/agent`.
+extensibility in `/home/agent`. **overlay-rw** is the alternative when the
+install must happen inside the serving SandFS: the writable upper is private
+to that SandFS, and a template swap deliberately discards it (only
+`/workspace` survives), so installed packages never have to be reconciled
+with a new template.
 
 ## 4. Why the overlay is read-only
 
@@ -189,26 +210,32 @@ Three properties make it safe under concurrent execution:
   with a linearizable read before refusing).
 
 `/home/agent` carries over by default (`keep`); `archive` renames it aside
-(recoverable), `reset` starts fresh. `/tmp` is tmpfs and never survives a
-swap — the same rule as an agent switch. Background execs do not survive a
+(recoverable), `reset` starts fresh. `overlay-rw` is workspace-only: the
+request must use `reset` (or omit it), the root upper and `/home/agent` are
+discarded on every attach — including a same-ref re-attach — and only
+`/workspace` survives.
+`/tmp` is tmpfs and never survives a swap — the same rule as an agent
+switch. Background execs do not survive a
 swap either: the drain's unmount clears them, and their status polls
 resolve to `expired`.
 
 ## 6. Security
 
-Both modes share the same layer stack (full model in
+All modes share the same layer stack (full model in
 [Isolation and Swap](isolation-and-swap.md)):
 
 1. **virtio-fs `allowed_dirs`** (VMM level) — the guest sees exactly one
    directory: the active SandFS's. Not whitelisted paths return NotFound
    even from a guest escape.
 2. **chroot** (guest level) — the command is confined to `/mnt/rootfs`.
-3. **Read-only rootfs** (overlay mode) — kernel-enforced, on top of the
-   above.
+3. **Read-only base** (overlay mode: the whole rootfs; overlay-rw: the
+   lower half, with writes confined to the per-SandFS `rootfs-upper/` and
+   the upper's control state hidden from the guest) — kernel-enforced for
+   the overlay base, on top of the above.
 
-Capability policy is per [mode](#3-packages-os-vs-language): flat execs run
-with the 10-capability install profile, overlay execs with zero — both
-under the same seccomp deny list and `NO_NEW_PRIVS`.
+Capability policy is per [mode](#3-packages-os-vs-language): flat and
+overlay-rw execs run with the 10-capability install profile, overlay execs
+with zero — all under the same seccomp deny list and `NO_NEW_PRIVS`.
 
 **What flat's install profile is for.** Flat is the template-build
 environment: it is the one place where OS packages are installed, and the
@@ -221,17 +248,21 @@ tenant therefore carries the install profile inside that tenant's sandbox:
 the capabilities are in-guest only (no host effect; `CAP_KILL` cannot signal
 PID 1, `DAC_*` is bounded by the chroot and the virtio-fs allow-list), and
 the guest-kernel attack surface is the accepted cost of the build workflow.
-Teams that do not need package installation should use overlay.
+Teams that do not need package installation should use overlay. An
+overlay-rw SandFS carries the same in-guest install profile for its whole
+lifetime; its writable upper is per-SandFS, `save-template` is refused, and a
+template swap resets the root upper and `/home/agent`.
 
 ## 7. Choosing a mode
 
 | If you need | Pick |
 |---|---|
 | OS package installation, full control of the rootfs, building an image | **flat** |
+| OS package installation inside a shared-base sandbox, per-SandFS result | **overlay-rw** |
 | One template serving many sandboxes cheaply | **overlay** |
 | Tamper-proof base files (`/usr` immutable to the agent) | **overlay** |
-| Fast creation at scale (no per-instance copy) | **overlay** |
-| Storage efficiency (layers shared, not copied) | **overlay** |
+| Fast creation at scale (no per-instance copy) | **overlay** or **overlay-rw** |
+| Storage efficiency (layers shared, not copied) | **overlay** or **overlay-rw** |
 
 Flat on a local disk and overlay on a shared filesystem mix freely in one
 deployment — the mode is per-SandFS. What each mode costs on which storage

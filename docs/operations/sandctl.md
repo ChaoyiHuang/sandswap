@@ -154,7 +154,7 @@ The same `-ns/--namespace` flag applies to every `api sandfs` subcommand.
 
 | Subcommand | Flags |
 |------------|-------|
-| `api sandfs create` | `--agent` (required), `--name` (required), `--template` (required), `--mode` (default `flat`), `--vcpus`, `--memory-mb`, `--description` |
+| `api sandfs create` | `--agent` (required), `--name` (required), `--template` (required), `--mode` (`flat` default \| `overlay` \| `overlay-rw`), `--vcpus`, `--memory-mb`, `--description` |
 | `api sandfs list` | `--limit`, `--all` (as `agent list`) |
 | `api sandfs get <sandfs_id>` | — |
 | `api sandfs delete <sandfs_id>` | — |

@@ -856,7 +856,7 @@ type HumanCreateSandFSRequest struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"` // ≤200 chars, for agent discovery
 	Template    string `json:"template,omitempty"`    // Template reference (e.g., "mysql:v1")
-	Mode        string `json:"mode"`                  // "flat" | "overlay" (required)
+	Mode        string `json:"mode"`                  // "flat" | "overlay" | "overlay-rw" (required)
 	VCPUs       uint32 `json:"vcpus,omitempty"`       // minimum vCPUs; overrides the template default
 	MemoryMB    uint64 `json:"memory_mb,omitempty"`   // minimum memory MB; overrides the template default
 }
@@ -1080,6 +1080,17 @@ func (h *HumanHandler) teardownSandfs(sandfsID string, drainWaitSec int) error {
 		// a provable miss.
 		return fmt.Errorf("delete %s: read record: %w", sandfsID, recErr)
 	}
+	// Serialize with attach/swap: without this, a delete that starts from
+	// "detached" can remove the volume while a concurrent attach is swapping it.
+	// A bounded wait keeps one stuck lifecycle op from pinning the delete
+	// handler; the caller gets a retryable 503 instead.
+	lockCtx, lockCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer lockCancel()
+	unlock, lockErr := h.identityStore.LockSandfsLifecycle(lockCtx, sandfsID)
+	if lockErr != nil {
+		return fmt.Errorf("delete %s: acquire lifecycle lock: %w", sandfsID, lockErr)
+	}
+	defer unlock()
 	initialDetached := recErr == nil && rec.Status == identity.SandfsStatusDetached
 	// The delete gate is a PRECONDITION, not a best-effort write: if the
 	// record cannot be moved to deleting (or proven gone), nothing is removed.
@@ -1209,6 +1220,10 @@ func (h *HumanHandler) deleteSandFS(w http.ResponseWriter, r *http.Request, sand
 			// A freeze committed between the pre-check above and the deleting
 			// gate: the store seam's refusal is authoritative.
 			writeFrozenRefusal(w, &identity.Record{ID: sandfsID, Frozen: true}, "")
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeJSONError(w, "a lifecycle operation (attach/swap) is in progress; retry the delete", http.StatusServiceUnavailable)
 			return
 		}
 		// Through the ONE storage-error mapping table: DeleteVolume raises the
@@ -1477,8 +1492,8 @@ func (h *HumanHandler) detachTemplate(w http.ResponseWriter, r *http.Request, sa
 	if frozenLifecycleRefusal(w, rec) {
 		return
 	}
-	if rec.Mode != "overlay" {
-		writeJSONError(w, "detach-template requires an overlay-mode sandfs (flat volumes have no separate template layer)", http.StatusBadRequest)
+	if rec.Mode != "overlay" && rec.Mode != "overlay-rw" {
+		writeJSONError(w, "detach-template requires an overlay or overlay-rw sandfs (flat volumes have no separate template layer)", http.StatusBadRequest)
 		return
 	}
 	// A deletion in flight OWNS the lifecycle: detaching here would flip the
@@ -1562,21 +1577,6 @@ type attachResult struct {
 // SwapTemplate on the storage plane, record completion. Returns ok=false
 // after writing the HTTP error when validation or the op fails.
 func (h *HumanHandler) attachFlow(w http.ResponseWriter, r *http.Request, sandfsID string) (*attachResult, bool) {
-	rec, ok := freshRecordOrError(w, h.identityStore, sandfsID)
-	if !ok {
-		return nil, false
-	}
-	if frozenLifecycleRefusal(w, rec) {
-		return nil, false
-	}
-	if rec.Mode != "overlay" {
-		writeJSONError(w, "attach-template requires an overlay-mode sandfs", http.StatusBadRequest)
-		return nil, false
-	}
-	if rec.Status != identity.SandfsStatusDetached {
-		writeJSONError(w, fmt.Sprintf("sandfs must be detached before attaching a template (current status %q — detach first)", rec.Status), http.StatusConflict)
-		return nil, false
-	}
 	var req AttachTemplateRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, smallJSONBodyLimit)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeJSONError(w, "invalid json", http.StatusBadRequest)
@@ -1604,6 +1604,48 @@ func (h *HumanHandler) attachFlow(w http.ResponseWriter, r *http.Request, sandfs
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute) // auto-pull can move GBs
 	defer cancel()
+
+	// Serialize the whole attach (record check → storage swap → record
+	// completion) per sandfs. Without this, two concurrent attaches can both
+	// pass the detached check and swap different refs; the record completion
+	// order would then disagree with the marker order. The reload below runs
+	// under the lock, so the status/mode decisions are current.
+	unlock, err := h.identityStore.LockSandfsLifecycle(ctx, sandfsID)
+	if err != nil {
+		h.logger.Warn("attach: acquire lifecycle lock failed", "sandfsID", sandfsID, "error", err)
+		writeJSONError(w, "sandfs lifecycle operation in progress or identity store unavailable; retry", http.StatusServiceUnavailable)
+		return nil, false
+	}
+	defer unlock()
+
+	rec, ok := freshRecordOrError(w, h.identityStore, sandfsID)
+	if !ok {
+		return nil, false
+	}
+	if frozenLifecycleRefusal(w, rec) {
+		return nil, false
+	}
+	if rec.Mode != "overlay" && rec.Mode != "overlay-rw" {
+		writeJSONError(w, "attach-template requires an overlay or overlay-rw sandfs", http.StatusBadRequest)
+		return nil, false
+	}
+	if rec.Status != identity.SandfsStatusDetached {
+		writeJSONError(w, fmt.Sprintf("sandfs must be detached before attaching a template (current status %q — detach first)", rec.Status), http.StatusConflict)
+		return nil, false
+	}
+	// overlay-rw retention is workspace-only: the writable upper and
+	// /home/agent are reset on every attach, so only /workspace survives.
+	// Reject keep/archive instead of silently ignoring them, and force reset so
+	// the provisioner never has to infer the policy. Same-ref attaches reset
+	// too: the record is detached, so no exec can be using the upper.
+	if rec.Mode == "overlay-rw" {
+		if req.Home != "" && req.Home != storage.HomeReset {
+			writeJSONError(w, "overlay-rw requires home=\"reset\": only /workspace is retained across a template swap", http.StatusBadRequest)
+			return nil, false
+		}
+		req.Home = storage.HomeReset
+	}
+
 	swap, err := ops.SwapTemplate(ctx, sandfsID, req.TemplateRef, req.Home)
 	if err != nil {
 		h.writeStorageErr(w, err, "swap template")
@@ -1701,9 +1743,19 @@ func (h *HumanHandler) swapTemplate(w http.ResponseWriter, r *http.Request, sand
 	if frozenLifecycleRefusal(w, rec) {
 		return
 	}
-	if rec.Mode != "overlay" {
-		writeJSONError(w, "swap-template requires an overlay-mode sandfs (flat volumes have no separate template layer)", http.StatusBadRequest)
+	if rec.Mode != "overlay" && rec.Mode != "overlay-rw" {
+		writeJSONError(w, "swap-template requires an overlay or overlay-rw sandfs (flat volumes have no separate template layer)", http.StatusBadRequest)
 		return
+	}
+	// overlay-rw retention is workspace-only (see attachFlow): reject
+	// keep/archive and force the reset the provisioner will apply to both
+	// /home/agent and the writable upper.
+	if rec.Mode == "overlay-rw" {
+		if req.Home != "" && req.Home != storage.HomeReset {
+			writeJSONError(w, "overlay-rw requires home=\"reset\": only /workspace is retained across a template swap", http.StatusBadRequest)
+			return
+		}
+		req.Home = storage.HomeReset
 	}
 	// Same ownership rule as detach: a deletion in flight wins the lifecycle.
 	if rec.Status == identity.SandfsStatusDeleting {
@@ -2022,6 +2074,10 @@ func (h *HumanHandler) saveAsTemplate(w http.ResponseWriter, r *http.Request, sa
 		// Defense in depth: flat sandfs never enter the lifecycle states.
 		if !rec.IsActive() {
 			writeSandfsNotActive(w, rec.Status)
+			return
+		}
+		if rec.Mode == "overlay-rw" {
+			writeJSONError(w, "overlay-rw does not support save-template: package installs are per-SandFS and are reset on template swap", http.StatusConflict)
 			return
 		}
 		if !rec.Frozen {

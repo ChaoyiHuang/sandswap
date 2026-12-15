@@ -476,8 +476,15 @@ if [[ "$(id -u)" == "0" ]]; then
         install -m 660 -g "$SL_GID" /dev/null /run/sandswap/sandlot.role 2>/dev/null || : > /run/sandswap/sandlot.role
     fi
     chgrp "$SL_GID" /run/sandswap/sandlot.role 2>/dev/null || true
-    install -d -m 755 "$(dirname "$VOL_ROOT")/templates" 2>/dev/null || true
-    mkdir -p "$PROV_TMP/certs" "$PROV_TMP/flat"
+    # The throwaway prov runs as SANDPROV (uid 983) with zero capabilities.
+    # The battery's shared volumes root and template store are owned by the
+    # merged exec,prov identity (sandlot) at 2710/2750 and are deliberately
+    # not writable by another identity — so this probe gets its OWN volumes,
+    # template store and flat dir (prov-owned, 2770). It exercises the
+    # production identity/capability/stream shape, not the shared test store.
+    mkdir -p "$PROV_TMP/certs" "$PROV_TMP/flat" "$PROV_TMP/volumes" "$PROV_TMP/templates"
+    chown "$PROV_UID":"$SS_SHARED_GROUP" "$PROV_TMP/flat" "$PROV_TMP/volumes" "$PROV_TMP/templates"
+    chmod 2770 "$PROV_TMP/flat" "$PROV_TMP/volumes" "$PROV_TMP/templates"
     # The stream binds node_id == certificate CN (per-node pairs), and the
     # generated config resolves its pair under this probe's CERT_DIR. Mint
     # the probe's OWN pair (not the generic test-node-1 one), then copy it
@@ -495,6 +502,24 @@ if [[ "$(id -u)" == "0" ]]; then
     NETWORK_BACKEND="none" \
     CERT_DIR="$PROV_TMP/certs" \
         tc_gen_sandlot_config "$PROV_TMP/sandlot-prov.yaml"
+    # Point the probe at its private volumes/template store (the generated
+    # config defaults to the shared battery root, which the sandlot-owned
+    # 2710/2750 shapes correctly refuse to a second identity).
+    python3 - "$PROV_TMP/sandlot-prov.yaml" "$PROV_TMP/volumes" "$PROV_TMP/templates" <<'PYCONF'
+import sys
+path, vols, tpl = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(path).read().splitlines()
+out = []
+for line in lines:
+    if line.strip().startswith("volumes_dir:"):
+        out.append(f'  volumes_dir: "{vols}"')
+    elif line.strip() == "provision:":
+        out.append(line)
+        out.append(f'  templates_dir: "{tpl}"')
+    else:
+        out.append(line)
+open(path, "w").write("\n".join(out) + "\n")
+PYCONF
     # tc_gen_sandlot_config re-runs tc_node_cert, which scopes every
     # sandlot-*.key to the sandlot identity at 0600. That is right for a
     # normal node and wrong for this probe: it runs as SANDPROV. Re-apply

@@ -169,6 +169,28 @@ func (c *Client) SetFs(ctx context.Context, id, tag string, allowedDirs []string
 	return c.rawSetFs(ctx, id, tag, allowedDirs, alias)
 }
 
+// SetFsOverlay installs the allow-list AND activates the Sandswap
+// writable upper overlay for an overlay-rw volume in one VMM generation swap.
+// The VMM derives <volumeDir>/rootfs (read-only lower) and
+// <volumeDir>/rootfs-upper (writable upper), validates the upper's template
+// stamp, and performs the swap in the same critical section as the reuse
+// tripwire/revoke. Both raw and HTTP transports carry it (same-release
+// components only).
+func (c *Client) SetFsOverlay(ctx context.Context, id, tag, volumeDir, alias string) error {
+	if setFsUseHTTP.Load() {
+		return c.do(ctx, http.MethodPut, "/api/v1/vm.set-fs", map[string]interface{}{
+			"id":  id,
+			"tag": tag,
+			"backendfs_config": map[string]interface{}{
+				"allowed_dirs": []string{volumeDir},
+				"alias":        alias,
+				"overlay":      map[string]interface{}{"volume_dir": volumeDir},
+			},
+		}, nil)
+	}
+	return c.rawSetFsOverlay(ctx, id, tag, volumeDir, alias)
+}
+
 // IsPreviousTenantRefs reports whether a SetFs error is the VMM's reuse
 // tripwire: the export being swapped away still holds open handles or
 // un-FORGOTTEN inode references, so the swap was refused and the live

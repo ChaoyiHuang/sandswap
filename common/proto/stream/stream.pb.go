@@ -1001,10 +1001,11 @@ type MountRootfsAndExecute struct {
 	// storage reads on the matching fast path. The marker wins on divergence
 	// (the gateway record is updated after the marker in the attach flow).
 	TemplateRef string `protobuf:"bytes,10,opt,name=template_ref,json=templateRef,proto3" json:"template_ref,omitempty"`
-	// volume_mode is the identity record's volume mode: "flat" or "overlay". The warden
-	// mounts according to THIS value, never by probing the volume's on-disk
-	// layout (a flat volume is agent-writable, so a planted rootfs/ directory
-	// must not be able to flip the mount into overlay semantics). Empty is
+	// volume_mode is the identity record's volume mode: "flat", "overlay" or
+	// "overlay-rw". The warden mounts according to THIS value, never by
+	// probing the volume's on-disk layout (a flat volume is agent-writable, so
+	// a planted rootfs/ directory must not be able to flip the mount into
+	// overlay semantics). Empty is
 	// refused on the node (no compatibility window: the field ships with the
 	// protocol before first production use).
 	VolumeMode string `protobuf:"bytes,11,opt,name=volume_mode,json=volumeMode,proto3" json:"volume_mode,omitempty"`
@@ -2621,7 +2622,7 @@ func (*ProvisionCommand_VerifyVolume) isProvisionCommand_Action() {}
 type EnsureVolume struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	SandfsId    string                 `protobuf:"bytes,1,opt,name=sandfs_id,json=sandfsId,proto3" json:"sandfs_id,omitempty"`
-	Mode        string                 `protobuf:"bytes,2,opt,name=mode,proto3" json:"mode,omitempty"`                                  // "flat" | "overlay" (required, no auto-detect)
+	Mode        string                 `protobuf:"bytes,2,opt,name=mode,proto3" json:"mode,omitempty"`                                  // "flat" | "overlay" | "overlay-rw" (required, no auto-detect)
 	TemplateRef string                 `protobuf:"bytes,3,opt,name=template_ref,json=templateRef,proto3" json:"template_ref,omitempty"` // required
 	// volume_epoch is written into the signed volume stamp; exec nodes compare
 	// it on every cold mount.

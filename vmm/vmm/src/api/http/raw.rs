@@ -40,17 +40,23 @@ use crate::vm_config::FsConfig;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use crate::raw_parse::{parse_set_fs_body, SetFsRequest, MAX_ID_LEN, MAX_PATH_LEN, MAX_PATHS, MAX_TAG_LEN};
-use virtio_devices::fs::BackendFsConfig;
+use crate::raw_parse::{
+    parse_set_fs_body, parse_set_fs_overlay_body, SetFsRequest, MAX_ID_LEN, MAX_PATH_LEN,
+    MAX_PATHS, MAX_TAG_LEN,
+};
+use virtio_devices::fs::{BackendFsConfig, OverlayFsConfig};
 
 /// Protocol version of this build. In-range requests are answered in the
 /// request's own version; out-of-range requests get this value in the
 /// rejection frame.
 pub const RAW_PROTO_VERSION: u8 = 1;
 
-/// Operations. PING carries no body; SET_FS carries the encoded whitelist.
+/// Operations. PING carries no body; SET_FS carries the encoded whitelist;
+/// SET_FS_OVERLAY carries the whitelist AND activates the writable upper
+/// (`overlay-rw`) backend in one atomic generation swap.
 pub const OP_PING: u8 = 0;
 pub const OP_SET_FS: u8 = 1;
+pub const OP_SET_FS_OVERLAY: u8 = 2;
 
 /// Total request-body budget == micro_http MAX_PAYLOAD_SIZE.
 pub const MAX_FRAME_BODY: usize = 51_200;
@@ -253,6 +259,22 @@ pub fn serve_raw_connection(mut stream: UnixStream) {
                 }
                 Err(e) => (STATUS_ERROR, e),
             },
+            OP_SET_FS_OVERLAY => match parse_set_fs_overlay_body(body) {
+                Ok(req) => {
+                    let mut cfg =
+                        build_fs_config(&req.tag, &req.id, vec![req.volume_dir.clone()], req.alias);
+                    if let Some(backend) = cfg.backendfs_config.as_mut() {
+                        backend.overlay = Some(OverlayFsConfig {
+                            volume_dir: req.volume_dir,
+                        });
+                    }
+                    match vm_set_fs(Arc::new(cfg)) {
+                        Ok(_) => (STATUS_OK, String::new()),
+                        Err(e) => (STATUS_ERROR, format!("{e}")),
+                    }
+                }
+                Err(e) => (STATUS_ERROR, e),
+            },
             other => (STATUS_ERROR, format!("unknown op {other}")),
         };
 
@@ -287,12 +309,13 @@ mod tests {
     /// renumbering them silently breaks every live sandlot against a
     /// mixed-version deploy (the protocol-version e2e covers the
     /// version-window behavior; this pins the op table itself). The
-    /// complete raw surface is exactly these two ops — anything else
+    /// complete raw surface is exactly these three ops — anything else
     /// answers `unknown op` at the dispatch match.
     #[test]
     fn raw_op_wire_values_are_pinned() {
         assert_eq!(OP_PING, 0, "PING is wire op 0");
         assert_eq!(OP_SET_FS, 1, "SET_FS is wire op 1");
+        assert_eq!(OP_SET_FS_OVERLAY, 2, "SET_FS_OVERLAY is wire op 2");
     }
 
     /// encode_response must truncate on a UTF-8 BYTE boundary: MAX_RESP_BODY

@@ -54,7 +54,8 @@ type ExecRequest struct {
 	// old overlay) remounts from the volume's .template marker before the
 	// guest mounts. Zero hot-path cost — a payload string + in-memory compare.
 	TemplateRef string
-	// VolumeMode is the identity record's mode ("flat"/"overlay"). The warden
+	// VolumeMode is the identity record's mode
+	// ("flat"/"overlay"/"overlay-rw"). The warden
 	// mounts according to this value, never by probing the agent-writable
 	// volume layout.
 	VolumeMode string

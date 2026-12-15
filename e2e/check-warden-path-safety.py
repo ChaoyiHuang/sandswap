@@ -82,6 +82,8 @@ WRITE_ALLOW = {
         "devpts dir inside the /dev tmpfs the warden just mounted",
     'std::fs::write(path, format!("{}\\n", value))':
         "KERNEL_SYSCTL_HARDENING: compile-time /proc/sys paths the warden owns",
+    'fs::write(path, b"0 0\\n")':
+        "PING_GROUP_RANGE_PATH: fixed /proc/sys/net/ipv4/ping_group_range the warden owns (test-only path override)",
 }
 
 JUSTIFY_MARKERS = (

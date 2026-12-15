@@ -12,6 +12,7 @@
 package identity
 
 import (
+	"context"
 	"crypto/subtle"
 	"fmt"
 	"log/slog"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/semaphore"
 
 	"common/sandfs"
 )
@@ -45,6 +47,9 @@ type MemoryStore struct {
 	// 32-bit id redraw cannot immediately resurrect a name whose old record
 	// may still sit in a lagging gateway's watch cache.
 	tombstones map[string]time.Time
+	// lifecycleLocks serializes attach/swap/delete per sandfs in this process
+	// (the single-node equivalent of the etcd lifecycle mutex).
+	lifecycleLocks sync.Map // sandfsID -> *semaphore.Weighted
 
 	// Persistence state, written once by NewPersistentMemoryStore before the
 	// store is shared with any goroutine; snapshotPath is also read under
@@ -676,6 +681,19 @@ func (s *MemoryStore) UpdateSandfsTemplate(sandfsID, templateRef string, vcpus u
 	return nil
 }
 
+// LockSandfsLifecycle serializes volume-mutating lifecycle operations for one
+// sandfs in this process. A single-node deployment has no second gateway, so a
+// local weighted semaphore is the whole coordination surface; the etcd store
+// implements the same contract with a distributed mutex.
+func (s *MemoryStore) LockSandfsLifecycle(ctx context.Context, sandfsID string) (func(), error) {
+	v, _ := s.lifecycleLocks.LoadOrStore(sandfsID, semaphore.NewWeighted(1))
+	sem := v.(*semaphore.Weighted)
+	if err := sem.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	return func() { sem.Release(1) }, nil
+}
+
 // CountSandFSByTemplate counts overlay-mode records naming templateRef
 // (local-cache scan; bounded sample of ids).
 func (s *MemoryStore) CountSandFSByTemplate(templateRef string) (int, []string) {
@@ -688,7 +706,7 @@ func (s *MemoryStore) CountSandFSByTemplate(templateRef string) (int, []string) 
 		// Ref identity is the ref FILE identity: the ref->filename encoding
 		// is not injective, so "a:b_c" and "a_b:c" name the same template.
 		// A raw-string compare would let a colliding ref miss a live volume.
-		if rec.Mode == "overlay" && sandfs.RefToFilename(rec.Template) == sandfs.RefToFilename(templateRef) {
+		if (rec.Mode == "overlay" || rec.Mode == "overlay-rw") && sandfs.RefToFilename(rec.Template) == sandfs.RefToFilename(templateRef) {
 			count++
 			if len(sample) < templateInUseSampleSize {
 				sample = append(sample, id)

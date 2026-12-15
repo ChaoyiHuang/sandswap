@@ -86,9 +86,13 @@ Depends on the mode, and it is fixed per SandFS at creation (not per
 request). **Flat** keeps the Install execution profile, so OS package managers
 (`apt`/`dpkg`) work. **Overlay** drops all capabilities — no OS package
 installation — but language packages still work and persist under
-`/home/agent` (`pip install --user`, `npm install -g`, …). The common
-pattern: build a template in a flat SandFS (install OS packages, save as
-template), then run production SandFS instances from it in overlay mode. See
+`/home/agent` (`pip install --user`, `npm install -g`, …). **overlay-rw**
+keeps the Install profile and adds a per-SandFS writable upper, so OS packages
+install in place and live only in that SandFS (`save-template` is refused; a
+template swap keeps `/workspace` only). The common pattern: build a template
+in a flat SandFS (install OS packages, save as template), then run production
+SandFS instances from it in overlay mode; use overlay-rw when the install
+must happen in the serving SandFS. See
 [Isolation and Swap](../how-it-works/isolation-and-swap.md) and
 [Storage](../how-it-works/sandfs.md).
 

@@ -127,7 +127,7 @@ func apiSandFS(g Global, args []string) {
 		fs.StringVar(&name, "name", "", "sandfs name (required)")
 		fs.StringVar(&desc, "description", "", "sandfs description")
 		fs.StringVar(&template, "template", "", "template ref (e.g. ubuntu:24.04)")
-		fs.StringVar(&mode, "mode", "flat", "flat | overlay")
+		fs.StringVar(&mode, "mode", "flat", "flat | overlay | overlay-rw")
 		fs.Uint64Var(&vcpus, "vcpus", 0, "minimum vCPUs (0 = inherit template/no requirement)")
 		fs.Uint64Var(&memMB, "memory-mb", 0, "minimum memory MB (0 = inherit/no requirement)")
 		fs.Parse(args[1:])

@@ -230,6 +230,13 @@ func (h *ExecuteHandler) freezeOn(ctx context.Context, store identity.FreezeStor
 		if rec.Status != "" {
 			return errNotActive(rec.Status)
 		}
+		if rec.Mode == "overlay-rw" {
+			return &resilienceError{
+				code:      http.StatusConflict,
+				msg:       "overlay-rw does not support freeze/save-template: package installs are per-SandFS and are reset on template swap",
+				errorCode: "SANDFS_FREEZE_UNSUPPORTED",
+			}
+		}
 		if rec.Mode != "flat" {
 			return &resilienceError{
 				code:      http.StatusConflict,

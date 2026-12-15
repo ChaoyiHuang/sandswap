@@ -54,7 +54,7 @@ type ResolvedIdentity struct {
 	MinVCPUs    uint32
 	MinMemoryMB uint64
 	Template    string
-	// Mode is the record's mode ("flat"/"overlay"). Kept so handlers can
+	// Mode is the record's mode ("flat"/"overlay"/"overlay-rw"). Kept so handlers can
 	// derive the node-facing template handshake below without re-reading the
 	// record.
 	Mode            string
@@ -113,7 +113,7 @@ func resolveFromAgent(store identity.Store, agent *identity.Agent, sandfsID stri
 	// again, but the gateway must not ship a corrupt record down the mount
 	// path. These are construction bugs / storage corruption, not user input —
 	// the create path validates both fields.
-	if sandfs.Mode != "flat" && sandfs.Mode != "overlay" {
+	if sandfs.Mode != "flat" && sandfs.Mode != "overlay" && sandfs.Mode != "overlay-rw" {
 		return nil, &authHTTPError{code: http.StatusInternalServerError, msg: "sandfs record has an invalid volume mode"}
 	}
 	if sandfs.RootFSPath == "" {
@@ -129,15 +129,16 @@ func resolveFromAgent(store identity.Store, agent *identity.Agent, sandfsID stri
 		MinMemoryMB:     sandfs.MinMemoryMB,
 		Template:        sandfs.Template,
 		Mode:            sandfs.Mode,
-		InstallPackages: sandfs.AllowsPackageInstall(), // derived from mode: flat→allow, overlay→deny
+		InstallPackages: sandfs.AllowsPackageInstall(), // derived from mode: flat/overlay-rw→allow, overlay→deny
 		Status:          sandfs.Status,
 		Frozen:          sandfs.Frozen,
 	}, nil
 }
 
 // MountTemplateRef is the template ref the NODE should receive in mount
-// commands: the record's template for overlay sandfs, "" for flat ones. The
-// node treats a marker at the volume root as storage truth (a template swap
+// commands: the record's template for overlay and overlay-rw sandfs, "" for
+// flat ones. The node treats a marker at the volume root as storage truth (a
+// template swap
 // can land there while the node is offline) — and in FLAT mode the volume
 // root IS the agent's chroot root, so the marker path is agent-writable.
 // Sending "" for flat records tells the node "this sandfs has no template",

@@ -235,10 +235,11 @@ message MountRootfsAndExecute {
   // storage reads on the matching fast path. The marker wins on divergence
   // (the gateway record is updated after the marker in the attach flow).
   string template_ref = 10;
-  // volume_mode is the identity record's volume mode: "flat" or "overlay". The warden
-  // mounts according to THIS value, never by probing the volume's on-disk
-  // layout (a flat volume is agent-writable, so a planted rootfs/ directory
-  // must not be able to flip the mount into overlay semantics). Empty is
+  // volume_mode is the identity record's volume mode: "flat", "overlay" or
+  // "overlay-rw". The warden mounts according to THIS value, never by
+  // probing the volume's on-disk layout (a flat volume is agent-writable, so
+  // a planted rootfs/ directory must not be able to flip the mount into
+  // overlay semantics). Empty is
   // refused on the node (no compatibility window: the field ships with the
   // protocol before first production use).
   string volume_mode = 11;
@@ -560,7 +561,7 @@ message ProvisionCommand {
 // resources so the create path needs no separate StatTemplate round trip.
 message EnsureVolume {
   string sandfs_id = 1;
-  string mode = 2;          // "flat" | "overlay" (required, no auto-detect)
+  string mode = 2;          // "flat" | "overlay" | "overlay-rw" (required, no auto-detect)
   string template_ref = 3;  // required
   // volume_epoch is written into the signed volume stamp; exec nodes compare
   // it on every cold mount.

@@ -1640,6 +1640,35 @@ func (s *EtcdStore) UpdateSandfsTemplate(sandfsID, templateRef string, vcpus uin
 	})
 }
 
+// LockSandfsLifecycle serializes volume-mutating lifecycle operations for one
+// sandfs across every gateway. It uses a dedicated etcd mutex key, separate
+// from the record-write lock: the attach flow holds this lock across the
+// storage swap and then calls UpdateSandfsTemplate, which takes the record
+// lock internally; using the same non-reentrant key here would deadlock. The
+// session's keepalive holds the lock through a long auto-pull, and the lease
+// expires if the holder dies, so a crashed attach cannot wedge the sandfs.
+func (s *EtcdStore) LockSandfsLifecycle(ctx context.Context, sandfsID string) (func(), error) {
+	session, err := concurrency.NewSession(s.client, concurrency.WithContext(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("etcd session: %w", err)
+	}
+	mutex := concurrency.NewMutex(session, s.lockKeyFor("sandfs-lifecycle/"+sandfsID))
+	if err := mutex.Lock(ctx); err != nil {
+		_ = session.Close()
+		return nil, fmt.Errorf("acquire lifecycle lock: %w", err)
+	}
+	return func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := mutex.Unlock(unlockCtx); err != nil {
+			s.logger.Warn("lifecycle lock unlock failed", "sandfsID", sandfsID, "error", err)
+		}
+		if err := session.Close(); err != nil {
+			s.logger.Warn("lifecycle lock session close failed", "sandfsID", sandfsID, "error", err)
+		}
+	}, nil
+}
+
 // CountSandFSByTemplate counts overlay-mode records naming templateRef
 // (local-cache scan — the human gateway holds the full cache; no etcd reads).
 // Returns the count plus a bounded id sample for the TEMPLATE_IN_USE refusal.
@@ -1652,7 +1681,7 @@ func (s *EtcdStore) CountSandFSByTemplate(templateRef string) (int, []string) {
 	for id, rec := range s.sandfs {
 		// Ref identity is the ref FILE identity (see MemoryStore): colliding
 		// encodings name the same template and must count as in use.
-		if rec.Mode == "overlay" && sandfs.RefToFilename(rec.Template) == sandfs.RefToFilename(templateRef) {
+		if (rec.Mode == "overlay" || rec.Mode == "overlay-rw") && sandfs.RefToFilename(rec.Template) == sandfs.RefToFilename(templateRef) {
 			count++
 			if len(sample) < templateInUseSampleSize {
 				sample = append(sample, id)

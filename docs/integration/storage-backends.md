@@ -48,7 +48,10 @@ it high-performance.
   avoids the `RENAME_WHITEOUT` / `trusted.*` xattr requirements that make
   *writable* OverlayFS unusable on network filesystems. This is the one
   overlay property that makes virtually any network filesystem usable as a
-  template store.
+  template store. `overlay-rw` keeps the same read-only lower and adds a
+  per-SandFS `rootfs-upper/` built only from plain files, directories and
+  renames — no host xattrs and no host writable OverlayFS — so the upper
+  works on the same backends.
 - **Performance.** Target ≤ 5 ms access latency. Not on the exec hot path
   (mount/umount run off the response path), but template operations and
   agent file I/O traverse it.

@@ -205,6 +205,7 @@ pub struct DirEntry2 {
 }
 
 /// A reply to a `getxattr` method call.
+#[derive(Debug)]
 pub enum GetxattrReply {
     /// The value of the requested extended attribute. This can be arbitrary textual or binary data
     /// and does not need to be nul-terminated.
@@ -218,6 +219,7 @@ pub enum GetxattrReply {
 }
 
 /// A reply to a `listxattr` method call.
+#[derive(Debug)]
 pub enum ListxattrReply {
     /// A buffer containing a nul-separated list of the names of all the extended attributes
     /// associated with this `Inode`. This list of names may be unordered and includes a namespace
@@ -511,6 +513,32 @@ pub trait FileSystem {
     /// the root. Default no-op for implementations without passthrough
     /// state.
     fn revoke_agent_state(&self) {}
+
+    /// Prepare the Sandswap writable upper (`overlay-rw`) backend for a
+    /// volume WITHOUT touching the live export. The `Server` calls this
+    /// before taking the root-filter lock and passes the returned handle to
+    /// `install_overlay` under the lock, so a cancelled or refused switch
+    /// simply drops the handle instead of leaving global prepared state.
+    /// Default: EOPNOTSUPP (filesystem has no overlay-rw backend).
+    fn prepare_overlay(
+        &self,
+        _volume_dir: &std::path::Path,
+    ) -> io::Result<std::sync::Arc<crate::sandswapfs::PreparedOverlay>> {
+        Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
+
+    /// Install a previously prepared writable upper backend for `volume_dir`.
+    /// The `Server` calls this inside the same critical section as the
+    /// allow-list swap and `revoke_agent_state`, so the new backend goes live
+    /// atomically with the filter generation. Re-checks the volume marker
+    /// under the lock and refuses a stale generation.
+    fn install_overlay(
+        &self,
+        _prepared: std::sync::Arc<crate::sandswapfs::PreparedOverlay>,
+        _volume_dir: &std::path::Path,
+    ) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
 
     /// The reuse tripwire behind the set-fs refusal: (open handles,
     /// non-root inode lookup references) the guest still holds into the

@@ -12,9 +12,42 @@
 package identity
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
+
+// The single-node lifecycle lock is a per-sandfs semaphore: a second holder
+// waits (bounded by ctx) until the first releases, and independent sandfs ids
+// do not block each other.
+func TestMemoryStoreLifecycleLock(t *testing.T) {
+	s := NewMemoryStore(t.TempDir())
+	unlock, err := s.LockSandfsLifecycle(context.Background(), "sf-a")
+	if err != nil {
+		t.Fatalf("first lock: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := s.LockSandfsLifecycle(ctx, "sf-a"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second lock for the same sandfs: want DeadlineExceeded, got %v", err)
+	}
+
+	other, err := s.LockSandfsLifecycle(context.Background(), "sf-b")
+	if err != nil {
+		t.Fatalf("independent sandfs lock: %v", err)
+	}
+	other()
+
+	unlock()
+	reacquired, err := s.LockSandfsLifecycle(context.Background(), "sf-a")
+	if err != nil {
+		t.Fatalf("reacquire after unlock: %v", err)
+	}
+	reacquired()
+}
 
 // ─── Record.UsesOverlayFS ──────────────────────────────────────
 

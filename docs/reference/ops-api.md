@@ -99,7 +99,10 @@ untouched and exec resumes. `drained` is only meaningful on `on:true` (for
 Semantics:
 
 - `on` requires an **active flat** sandfs (`409 SANDFS_FREEZE_FLAT_ONLY`
-  otherwise) and no active background exec unless `force`
+  otherwise; an `overlay-rw` sandfs answers
+  `409 SANDFS_FREEZE_UNSUPPORTED` because its writable upper is per-SandFS
+  internal state and is never captured) and no active background exec unless
+  `force`
   (`409 FREEZE_BUSY`). Requests already admitted just before the gate closed
   are tracked and waited out, as are in-flight sync execs; the volume is then
   unmounted on every connected node (the warden's unmount kills the agent's
@@ -123,7 +126,8 @@ Semantics:
 **Status codes:** `200` (including an idempotent freeze of an already-frozen
 sandfs); `400` invalid JSON or a missing `on`; `401` missing/invalid ops
 bearer; `404` unknown sandfs (or the endpoint disabled — no
-`-ops-token-file`); `409` `SANDFS_FREEZE_FLAT_ONLY`, `SANDFS_NOT_ACTIVE` (mid
+`-ops-token-file`); `409` `SANDFS_FREEZE_FLAT_ONLY`, `SANDFS_FREEZE_UNSUPPORTED`,
+`SANDFS_NOT_ACTIVE` (mid
 swap/deletion), `FREEZE_BUSY`, `SAVE_IN_PROGRESS`; `502` the preparation
 command failed (the body tail names the failure); `503` `FREEZE_NOT_DRAINED`
 — retry, the identity store could not be read (a store failure is never

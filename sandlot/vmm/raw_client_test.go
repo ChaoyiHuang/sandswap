@@ -421,3 +421,50 @@ func TestIsPreviousTenantRefs(t *testing.T) {
 		}
 	}
 }
+
+func TestEncodeSetFsOverlayBody(t *testing.T) {
+	id, tag, vol, alias := "fs0", "sandswap", "/var/sandswap/volumes/sf-a", "gen0"
+	body, err := encodeSetFsOverlayBody(id, tag, vol, alias)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if body[0] != byte(len(tag)) || string(body[1:1+len(tag)]) != tag {
+		t.Fatal("tag encoding mismatch")
+	}
+	off := 1 + len(tag)
+	if body[off] != byte(len(id)) || string(body[off+1:off+1+len(id)]) != id {
+		t.Fatal("id encoding mismatch")
+	}
+	off += 1 + len(id)
+	vlen := int(binary.BigEndian.Uint16(body[off : off+2]))
+	off += 2
+	if vlen != len(vol) || string(body[off:off+vlen]) != vol {
+		t.Fatal("volume_dir encoding mismatch")
+	}
+	off += vlen
+	if body[off] != byte(len(alias)) || string(body[off+1:off+1+len(alias)]) != alias {
+		t.Fatal("alias encoding mismatch")
+	}
+	if off+1+len(alias) != len(body) {
+		t.Fatalf("trailing bytes: %d", len(body)-(off+1+len(alias)))
+	}
+
+	for name, tc := range map[string]struct {
+		id, tag, vol, alias string
+		want                string
+	}{
+		"relative volume": {id, tag, "volumes/sf-a", alias, "absolute"},
+		"dotdot volume":   {id, tag, "/var/../etc", alias, "'..'"},
+		"empty alias":     {id, tag, vol, "", "alias"},
+		"bad alias":       {id, tag, vol, "a/b", "alias"},
+		"empty tag":       {id, "", vol, alias, "tag"},
+	} {
+		if _, err := encodeSetFsOverlayBody(tc.id, tc.tag, tc.vol, tc.alias); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want containing %q", name, err, tc.want)
+		}
+	}
+	long := "/" + strings.Repeat("a", rawMaxPath)
+	if _, err := encodeSetFsOverlayBody(id, tag, long, alias); err == nil || !strings.Contains(err.Error(), "PATH_MAX") {
+		t.Errorf("oversize volume: err = %v, want PATH_MAX", err)
+	}
+}

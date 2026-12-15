@@ -159,6 +159,22 @@ func TestDeleteAgentTombstonesSandfsIDs(t *testing.T) {
 	}
 }
 
+func TestCountSandFSByTemplateIncludesOverlayRW(t *testing.T) {
+	s := newLifecycleStore(t)
+	agents, _ := s.ListAgents()
+	if len(agents) != 1 {
+		t.Fatalf("agents = %d, want 1", len(agents))
+	}
+	if _, err := s.CreateSandFS(agents[0].ID, CreateSandFSRequest{Name: "rw", Template: "app:v1", Mode: "overlay-rw"}); err != nil {
+		t.Fatal(err)
+	}
+	// One read-only overlay + one overlay-rw both pin the ref; the flat
+	// sandfs from the fixture must still not count.
+	if count, _ := s.CountSandFSByTemplate("app:v1"); count != 2 {
+		t.Fatalf("count = %d, want 2 (overlay + overlay-rw)", count)
+	}
+}
+
 func TestCountSandFSByTemplateOverlayOnly(t *testing.T) {
 	s := newLifecycleStore(t)
 	count, sample := s.CountSandFSByTemplate("app:v1")

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -32,17 +33,18 @@ import (
 const (
 	rawProtoVersion = 1
 
-	rawOpPing   = 0
-	rawOpSetFs  = 1
-	rawHdrLen   = 8
-	rawRespHdr  = 8
-	rawMaxBody  = 51_200 // == micro_http MAX_PAYLOAD_SIZE
-	rawMaxResp  = 1024
-	rawMaxPath  = 4095 // PATH_MAX-1: a longer path cannot exist on the host
-	rawMaxPaths = 8
-	rawMaxTag   = 32
-	rawMaxID    = 64
-	rawMaxAlias = 64
+	rawOpPing         = 0
+	rawOpSetFs        = 1
+	rawOpSetFsOverlay = 2
+	rawHdrLen         = 8
+	rawRespHdr        = 8
+	rawMaxBody        = 51_200 // == micro_http MAX_PAYLOAD_SIZE
+	rawMaxResp        = 1024
+	rawMaxPath        = 4095 // PATH_MAX-1: a longer path cannot exist on the host
+	rawMaxPaths       = 8
+	rawMaxTag         = 32
+	rawMaxID          = 64
+	rawMaxAlias       = 64
 
 	rawStatusOK            = 0
 	rawStatusErr           = 1
@@ -264,4 +266,60 @@ func validExportAlias(a string) bool {
 // rawPing issues the PING op over the raw frame protocol.
 func (c *Client) rawPing(ctx context.Context) error {
 	return c.rawRoundTrip(ctx, rawOpPing, nil)
+}
+
+// encodeSetFsOverlayBody builds the OP_SET_FS_OVERLAY request body:
+//
+//	[u8 tag_len][tag][u8 id_len][id]
+//	[u16 volume_dir_len][volume_dir][u8 alias_len][alias]
+//
+// The volume dir is the tenant volume (a direct child of the share root); the
+// VMM derives <volume_dir>/rootfs and <volume_dir>/rootfs-upper and activates
+// the two-layer writable upper backend atomically with the allow-list swap.
+func encodeSetFsOverlayBody(id, tag, volumeDir, alias string) ([]byte, error) {
+	if l := len(tag); l == 0 || l > rawMaxTag {
+		return nil, fmt.Errorf("set-fs-overlay tag length %d out of 1..=%d", l, rawMaxTag)
+	}
+	if l := len(id); l == 0 || l > rawMaxID {
+		return nil, fmt.Errorf("set-fs-overlay id length %d out of 1..=%d", l, rawMaxID)
+	}
+	if l := len(volumeDir); l == 0 || l > rawMaxPath {
+		return nil, fmt.Errorf("set-fs-overlay volume_dir length %d out of 1..=%d (PATH_MAX-1)", l, rawMaxPath)
+	}
+	if volumeDir[0] != '/' {
+		return nil, fmt.Errorf("set-fs-overlay volume_dir %q is not an absolute path", volumeDir)
+	}
+	for _, c := range strings.Split(volumeDir, "/") {
+		if c == ".." {
+			return nil, fmt.Errorf("set-fs-overlay volume_dir %q contains a '..' component", volumeDir)
+		}
+	}
+	if l := len(alias); l == 0 || l > rawMaxAlias {
+		return nil, fmt.Errorf("set-fs-overlay alias length %d out of 1..=%d", l, rawMaxAlias)
+	}
+	if !validExportAlias(alias) {
+		return nil, fmt.Errorf("set-fs-overlay alias %q must be one component of [A-Za-z0-9._-], 1..=%d bytes, not . or ..", alias, rawMaxAlias)
+	}
+	body := make([]byte, 0, 4+len(tag)+len(id)+len(volumeDir)+len(alias))
+	body = append(body, byte(len(tag)))
+	body = append(body, tag...)
+	body = append(body, byte(len(id)))
+	body = append(body, id...)
+	body = binary.BigEndian.AppendUint16(body, uint16(len(volumeDir)))
+	body = append(body, volumeDir...)
+	body = append(body, byte(len(alias)))
+	body = append(body, alias...)
+	if len(body) > rawMaxBody {
+		return nil, fmt.Errorf("set-fs-overlay frame body %d over cap %d", len(body), rawMaxBody)
+	}
+	return body, nil
+}
+
+// rawSetFsOverlay issues OP_SET_FS_OVERLAY over the raw frame protocol.
+func (c *Client) rawSetFsOverlay(ctx context.Context, id, tag, volumeDir, alias string) error {
+	body, err := encodeSetFsOverlayBody(id, tag, volumeDir, alias)
+	if err != nil {
+		return err
+	}
+	return c.rawRoundTrip(ctx, rawOpSetFsOverlay, body)
 }

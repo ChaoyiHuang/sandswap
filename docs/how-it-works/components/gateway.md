@@ -57,18 +57,18 @@ The control plane's gateway half — manage SandFS identities and templates,
 and route all sandfs/template storage work to the prov sandlot instances. Full
 request/response schemas: [Human API](../../reference/human-api.md).
 
-- **SandFS lifecycle CRUD**: create (template ref + mode required — flat or
-  overlay; the template's declared minimum resources resolve to a VM spec,
-  overridable at create time), cursor-paginated list, get with lifecycle
-  status, delete. Delete is gated and ordered: `deleting` refuses work
+- **SandFS lifecycle CRUD**: create (template ref + mode required — `flat`,
+  `overlay` or `overlay-rw`; the template's declared minimum resources
+  resolve to a VM spec, overridable at create time), cursor-paginated list,
+  get with lifecycle status, delete. Delete is gated and ordered: `deleting` refuses work
   (409 `SANDFS_NOT_ACTIVE`) → bounded drain of mounts → overlay cleanup →
   volume + record + ownership release, synchronously.
-- **Template swap** (overlay mode): `detach-template` (gate execs → drain →
-  `detached`, 202 + status when the drain outlives `wait_sec`) →
-  `attach-template` (rewrites the `.template` marker via the provision
-  plane,
-  home policy keep/archive/reset) → or one-shot `swap-template`. The
-  status machine lives on the SandFS record.
+- **Template swap** (overlay and overlay-rw): `detach-template` (gate
+  execs → drain → `detached`, 202 + status when the drain outlives
+  `wait_sec`) → `attach-template` (rewrites the `.template` marker via the
+  provision plane; home policy keep/archive/reset, while overlay-rw is
+  reset-only) → or one-shot `swap-template`. The status machine lives on
+  the SandFS record.
 - **Template management**: pull from an OCI registry, push, list, and
   delete — delete runs the two-layer in-use check (409
   `TEMPLATE_IN_USE` + count/sample) then garbage-collects unreferenced

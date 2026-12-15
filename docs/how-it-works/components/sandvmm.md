@@ -21,9 +21,10 @@ Source: `vmm/` (Rust). Provenance and the replacement contract:
   `vm.create` builds the VM paused; `vm.boot` starts the vCPUs.
 - **Host the permanent virtio-fs device**: tag `sandswap`, the shared
   volumes dir, `read_only=false`. Created once at boot, never hot-plugged.
-  `read_only=false` is deliberate (the VMM default is `true`): flat volumes
-  and `workspace/` must be writable — the overlay mode's read-only rootfs
-  is enforced by the guest-side overlay mount, not by the device flag.
+  `read_only=false` is deliberate (the VMM default is `true`): flat volumes,
+  `workspace/`, and an `overlay-rw` tenant's merged root must be writable.
+  Overlay mode's read-only rootfs is enforced by the host-side read-only
+  overlay that the warden binds, not by the device flag.
   The share root is the volumes directory, but the sandvmm identity holds
   **no list permission on it** (mode `2710`, group traverse-only): the
   virtio-fs server reaches exactly one tenant directory per mount — the

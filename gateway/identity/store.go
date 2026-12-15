@@ -22,6 +22,7 @@
 package identity
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -160,7 +161,7 @@ type Record struct {
 	// cannot mount a newer owner's volume.
 	VolumeEpoch string    `json:"volume_epoch,omitempty"`
 	Template    string    `json:"template"`                // template ref (e.g., "mysql:v1")
-	Mode        string    `json:"mode,omitempty"`          // "flat" | "overlay"; determines how template is consumed
+	Mode        string    `json:"mode,omitempty"`          // "flat" | "overlay" | "overlay-rw"; determines how template is consumed
 	MinVCPUs    uint32    `json:"min_vcpus,omitempty"`     // minimum vCPUs; 0 = no requirement
 	MinMemoryMB uint64    `json:"min_memory_mb,omitempty"` // minimum memory MB; 0 = no requirement
 	CreatedAt   time.Time `json:"created_at"`
@@ -287,9 +288,12 @@ func (r *Record) UsesOverlayFS() bool {
 
 // AllowsPackageInstall reports whether OS package installation is permitted in
 // this sandfs. Derived from mode: flat mode retains ambient caps so apt/dpkg
-// work; overlay mode drops all caps (maximum isolation). Not stored per-record.
+// work; overlay-rw mode also retains them because its per-SandFS writable
+// upper is what package installation targets; read-only overlay mode drops all
+// caps
+// (maximum isolation). Not stored per-record.
 func (r *Record) AllowsPackageInstall() bool {
-	return r.Mode == "flat"
+	return r.Mode == "flat" || r.Mode == "overlay-rw"
 }
 
 // Store is the interface for Agent and SandFS authentication and metadata.
@@ -361,6 +365,15 @@ type Store interface {
 	// new template with a non-active status (or vice versa).
 	UpdateSandfsTemplate(sandfsID, templateRef string, vcpus uint32, memMB uint64) error
 
+	// LockSandfsLifecycle serializes volume-mutating lifecycle operations
+	// (attach/swap and delete) for one sandfs across every gateway. The caller
+	// holds the returned unlock across the storage operation AND the record
+	// completion write, so a second attach cannot swap the same volume between
+	// them. ctx bounds the wait for a concurrent holder; the lock is released
+	// automatically when the session dies. It is a control-plane lock only —
+	// never taken on the exec hot path.
+	LockSandfsLifecycle(ctx context.Context, sandfsID string) (unlock func(), err error)
+
 	// CountSandFSByTemplate counts records whose Template equals templateRef
 	// and Mode is overlay (overlay volumes carry a runtime dependency on the
 	// template's layers; flat volumes copied content at creation and do not).
@@ -403,7 +416,7 @@ type CreateSandFSRequest struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"` // ≤200 chars, for agent discovery
 	Template    string `json:"template,omitempty"`    // Template reference (e.g., "mysql:v1")
-	Mode        string `json:"mode,omitempty"`        // "flat" | "overlay" (required)
+	Mode        string `json:"mode,omitempty"`        // "flat" | "overlay" | "overlay-rw" (required)
 	VCPUs       uint32 `json:"vcpus,omitempty"`       // minimum vCPUs; overrides the template default
 	MemoryMB    uint64 `json:"memory_mb,omitempty"`   // minimum memory MB; overrides the template default
 	VolumeEpoch string `json:"volume_epoch,omitempty"`

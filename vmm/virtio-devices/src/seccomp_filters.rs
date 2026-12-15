@@ -358,6 +358,9 @@ fn virtio_fs_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
         (libc::SYS_openat2, vec![]),
         (libc::SYS_open_by_handle_at, vec![]),
         (libc::SYS_prctl, vec![]),
+        // Positioned file I/O: the passthrough uses the vectored forms.
+        // The overlay-rw copy-up fallback uses plain read/write (see
+        // sandswapfs.rs), so pread64/pwrite64 are not needed on this thread.
         (libc::SYS_preadv, vec![]),
         (libc::SYS_prlimit64, vec![]),
         (libc::SYS_pwritev, vec![]),
@@ -569,6 +572,17 @@ mod tests {
             assert!(
                 rules.iter().any(|(r, _)| *r == nr),
                 "virtio_fs_thread_rules must allow {name} ({nr}) — the in-process FUSE server issues it on this thread (filter audit)"
+            );
+        }
+    }
+
+    #[test]
+    fn virtio_fs_rules_do_not_need_pread64_pwrite64() {
+        let rules = virtio_fs_thread_rules();
+        for (name, nr) in [("pread64", libc::SYS_pread64), ("pwrite64", libc::SYS_pwrite64)] {
+            assert!(
+                !rules.iter().any(|(r, _)| *r == nr),
+                "{name} ({nr}) is not needed by the in-process FUSE server; the overlay copy-up fallback uses read/write"
             );
         }
     }

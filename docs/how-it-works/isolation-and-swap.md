@@ -125,17 +125,22 @@ RPC: it protects only the bookkeeping, so a concurrent cold request waits
 for this request's *mount* (milliseconds), not for its *exec* (up to the
 exec timeout).
 
-1. **Host overlay** (overlay mode only): mount the template's layers
+1. **Host overlay** (overlay and overlay-rw): mount the template's layers
    read-only at `<volume>/rootfs/` on the host — the guest's read-only
-   rootfs is backed by a read-only mount, so the read-only property is the
-   kernel's, not a permission bit the guest could change.
+   lower is backed by a read-only mount, so the read-only property is the
+   kernel's, not a permission bit the guest could change. For overlay-rw the
+   writable half is the per-SandFS `<volume>/rootfs-upper/`, merged by
+   sandvmm; it is not a host mount.
 2. **Swap out any old volume** — normally none (the lease-expiry release
    already unmounted), but if the VM still holds A's mount (a stale lease
    window, a failed earlier release), the warden's full unmount sequence
    runs first (§3.3), and A's egress binding is revoked with it. Never
    stack mounts.
-3. **Filter swap**: `set-fs allowed_dirs = [B's directory]`. From this
-   point the guest can see B's directory through virtio-fs — and only B's.
+3. **Filter swap**: `set-fs allowed_dirs = [B's directory]` (for an
+   overlay-rw tenant the writable upper backend is activated in the same
+   critical section). From this point the guest can see
+   B's directory through virtio-fs — and only B's; the revoke drops both the
+   passthrough and overlay inode/handle namespaces.
 4. **Publish the egress identity binding** for the new attachment
    ([Egress Enabler Contract](egress-enabler.md)) — before the mount RPC, so the
    first guest process that runs can never produce un-attributed traffic.
@@ -151,8 +156,8 @@ could still resolve A's files while B is being attached).
 
 ### 3.2 The in-guest mount
 
-The warden builds the guest view inside `mount_workspace`, for both volume
-modes ([SandFS](sandfs.md) has the mode semantics). The mode is the
+The warden builds the guest view inside `mount_workspace`, for all three
+volume modes ([SandFS](sandfs.md) has the mode semantics). The mode is the
 **identity record's**, carried on the mount op (`volume_mode`): the warden
 never probes the volume's layout. This matters because a flat volume is
 agent-writable — a planted `rootfs/` directory must not be able to choose
@@ -169,9 +174,11 @@ the flat-mode stamp cover).
    - *overlay*: `<volume>/rootfs` → `/mnt/rootfs` (read-only, inherited
      from the host overlay), `<volume>/workspace` → `…/workspace` and
      `<volume>/home` → `…/home/agent` (read-write).
-3. **Fresh tmpfs** at `/tmp` (overlay mode) — node-local, never shared,
-   size-capped.
-4. **Hardening** (both modes): a RAM-backed busybox bound over
+   - *overlay-rw*: the same binds, except `<volume>/rootfs` → `/mnt/rootfs`
+     is read-write: sandvmm serves the merged lower + private upper there.
+3. **Fresh tmpfs** at `/tmp` (overlay and overlay-rw) — node-local, never
+   shared, size-capped.
+4. **Hardening** (all modes): a RAM-backed busybox bound over
    `/bin/busybox` and made **read-only** through a `mount_setattr(2)`
    fd-anchored flip (a writable alias of the warden's own binary would let
    one tenant's trojan execute for every later tenant in the same VM); a
@@ -600,7 +607,11 @@ cannot widen because `capset` is bounded by the bounding set, and the
 capabilities Docker grants that Sandswap withholds — `CAP_NET_RAW`,
 `CAP_SETFCAP`, `CAP_SYS_CHROOT`, and the `CAP_SETPCAP`/`CAP_MKNOD` pair —
 are exactly the persistence and escape
-primitives a chrooted workload does not need.
+primitives a chrooted workload does not need. Basic `ping` does not require
+them: the warden sets `net.ipv4.ping_group_range="0 0"` so gid 0 can use
+ICMP/ICMPv6 echo datagrams without `CAP_NET_RAW`; raw sockets, spoofing and
+sniffing remain unavailable, and the guest→host controls below still drop
+ICMP to host addresses.
 
 #### 5.1.3 The warden as a target
 

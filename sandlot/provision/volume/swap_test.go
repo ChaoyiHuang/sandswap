@@ -110,20 +110,30 @@ func TestSwapTemplateRepointsMarkerAndKeepsWorkspace(t *testing.T) {
 	}
 }
 
-func TestSwapTemplateIdempotentSameRef(t *testing.T) {
+func TestSwapTemplateSameRefPolicy(t *testing.T) {
 	p, _, vol := newOverlayFixture(t)
 
 	if _, err := p.SwapTemplate(context.Background(), "sandfs-ov", "app:v2", HomeKeep); err != nil {
 		t.Fatal(err)
 	}
-	// Re-issue the SAME ref with a DIFFERENT home policy: still a no-op (the
-	// volume already serves the requested ref — the home policy only applies
-	// when the ref actually moves).
+	// Same ref with keep/archive: no-op. archive must not re-archive the
+	// current home (a retry of an interrupted attach would otherwise drop the
+	// previously archived copy).
+	for _, policy := range []string{HomeKeep, HomeArchive} {
+		if _, err := p.SwapTemplate(context.Background(), "sandfs-ov", "app:v2", policy); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.ReadFile(filepath.Join(vol, "home", ".profile")); err != nil {
+			t.Fatalf("same-ref %s must not apply the home policy: %v", policy, err)
+		}
+	}
+	// Same ref with reset: the explicit policy applies even though the marker
+	// does not move.
 	if _, err := p.SwapTemplate(context.Background(), "sandfs-ov", "app:v2", HomeReset); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.ReadFile(filepath.Join(vol, "home", ".profile")); err != nil {
-		t.Fatalf("same-ref re-issue must not apply home policy: %v", err)
+	if _, err := os.Stat(filepath.Join(vol, "home", ".profile")); !os.IsNotExist(err) {
+		t.Fatalf("same-ref reset must wipe home (err=%v)", err)
 	}
 }
 

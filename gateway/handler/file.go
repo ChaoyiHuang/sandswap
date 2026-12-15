@@ -712,11 +712,11 @@ func (h *FileHandler) DoFileOpDirect(ctx context.Context, sandfsID, apiKey strin
 	req.SandfsID = identity.SandfsID
 	req.MinSpec = spec
 	// "" for flat records: the node ignores any marker when the record expects
-	// no template (the flat rootfs is agent-writable). Overlay records keep the
-	// swap-staleness check on the node (cold path only).
+	// no template (the flat rootfs is agent-writable). Overlay and overlay-rw
+	// records keep the swap-staleness check on the node (cold path only).
 	req.TemplateRef = identity.MountTemplateRef()
 	// Record-driven mount mode (see ResolvedIdentity.Mode): the warden must
-	// never infer flat/overlay from the agent-writable volume layout.
+	// never infer the mode from the agent-writable volume layout.
 	req.VolumeMode = identity.Mode
 	// Bound capacity was reserved atomically inside pool.Acquire (cold mount
 	// only — the warm path reuses an already-bound VM counted on the prior cold

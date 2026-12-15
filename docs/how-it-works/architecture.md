@@ -475,11 +475,13 @@ authenticate the `api_key`, resolve `sandfs_id` and its ownership, pick a
 node (filter → affinity → score, reserving one clean slot), open the lease,
 and send a single mount-and-execute command. Sandlot side: bind a CLEAN VM
 to the sandfs (one sandfs → one VM; a warm bound VM is reused), lazily
-host-mount the read-only lowerdir in overlay mode, and swap the virtio-fs
-filter (`allowed_dirs = [agent's dir]`, ~0.20 ms); the warden then performs
-the guest mount (bind rootfs → `/mnt/rootfs`, plus workspace/home/tmpfs in
-overlay mode) and runs the command in a chroot — mount and exec travel in a
-single vsock round trip. Only the active agent's directory is visible to
+host-mount the read-only lowerdir in overlay and overlay-rw, and swap the
+virtio-fs filter (`allowed_dirs = [agent's dir]`, ~0.20 ms; overlay-rw also
+publishes the prepared writable upper backend in that swap's critical
+section); the warden then performs the guest mount (bind rootfs →
+`/mnt/rootfs`, plus workspace/home/tmpfs in overlay and overlay-rw) and runs
+the command in a chroot — mount and exec travel in a single vsock round
+trip. Only the active agent's directory is visible to
 the guest; every write lands on the agent's persistent volume.
 
 **4. Sticky lease (same agent, consecutive calls).** Within the lease

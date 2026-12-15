@@ -649,6 +649,84 @@ impl<F: FileSystem + Sync> Server<F> {
         Ok(())
     }
 
+    /// `overlay-rw` variant of `update_filter_cancellable`: revoke the
+    /// outgoing tenant, activate the per-volume writable upper backend, then
+    /// install the new allow-list — all under the same root-filter lock, so a
+    /// root lookup can never observe the new export before its backend is
+    /// active (or resurrect an old by-nodeid reference after the revoke).
+    ///
+    /// On an activation failure the old allow-list is left in place and the
+    /// caller's set-fs failure path destroys the VM: the previous tenant's
+    /// inode state was already revoked, so the VM is never reused.
+    pub fn update_filter_with_overlay_cancellable(
+        &self,
+        whitelist: &[String],
+        alias: Option<&str>,
+        overlay_dir: &std::path::Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(Error::InvalidFilter(anyhow!(
+                "filter update cancelled by the caller — previous filter kept"
+            )));
+        }
+
+        // PREPARE OUTSIDE THE FILTER LOCK: opening the lower/upper and
+        // loading/replaying the binary metadata snapshot and WAL is the
+        // expensive part and must not block root lookups or the outgoing
+        // tenant's teardown. The prepared handle is invisible to requests
+        // until install_overlay publishes it below; an early return drops it.
+        let prepared = match self.fs.prepare_overlay(overlay_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                return Err(Error::InvalidFilter(anyhow!(
+                    "overlay preparation failed for {:?}: {e}",
+                    overlay_dir.file_name().unwrap_or_default()
+                )));
+            }
+        };
+
+        let mut filter = self.root_filter.as_ref().lock().unwrap();
+
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(Error::InvalidFilter(anyhow!(
+                "filter update cancelled by the caller — previous filter kept"
+            )));
+        }
+
+        if filter.entry_count() > 0 {
+            let (handles, inode_refs) = self.fs.agent_reference_count();
+            if handles > 0 || inode_refs > 0 {
+                return Err(Error::PreviousTenantRefs {
+                    handles,
+                    inode_refs,
+                });
+            }
+        }
+
+        // Revoke BEFORE installing: revoke_agent_state also drops any
+        // previous overlay backend, and the new backend must be installed
+        // into a state that carries nothing from the outgoing tenant.
+        self.fs.revoke_agent_state();
+        if let Err(e) = self.fs.install_overlay(prepared, overlay_dir) {
+            return Err(Error::InvalidFilter(anyhow!(
+                "overlay activation failed for {:?}: {e}",
+                overlay_dir.file_name().unwrap_or_default()
+            )));
+        }
+
+        if let Err(e) = filter.update(whitelist, alias, cancel) {
+            // The allow-list was not installed; drop the freshly installed
+            // backend so a later generation cannot observe it. The caller
+            // treats the VM as dirty (the old filter is still live but its
+            // inode state is revoked).
+            self.fs.revoke_agent_state();
+            return Err(e);
+        }
+
+        Ok(())
+    }
+
     #[allow(clippy::cognitive_complexity)]
     pub fn handle_message<T: FsCacheReqHandler>(
         &self,

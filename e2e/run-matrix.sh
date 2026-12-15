@@ -131,6 +131,7 @@ MATRIX_SPEC=(
     "e2e/exec-interface.sh|A||-|env/cwd/argv exec fields, truncation flags, cwd magic-link refusal, MCP schema+argv call"
     "e2e/parallel-exec.sh|A||-|"
     "e2e/overlayfs-isolation.sh|A||-|"
+    "e2e/overlay-rw.sh|A||-|overlay-rw: metadata-only create, upper persistence, workspace-only swap, xattrs/ACLs, unlink+recreate, apt install|artifacts:output/rootfs-ubuntu"
     "e2e/cross-tenant-residue.sh|A||-|||artifacts:output/rootfs-ubuntu"
     "e2e/template-lifecycle.sh|A||-|"
     "e2e/template-swap.sh|A||-|"

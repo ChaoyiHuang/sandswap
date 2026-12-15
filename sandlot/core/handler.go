@@ -1426,6 +1426,30 @@ func setFsAllowedDirs(ctx context.Context, client *vmm.Client, allowedDirs []str
 	)
 }
 
+// setFsForVolume installs the next volume generation on the VM's virtio-fs
+// device. `overlay-rw` additionally activates the writable upper backend in
+// the same VMM critical section (filter swap + backend activation + revoke);
+// every other mode keeps the existing allow-list-only swap.
+func setFsForVolume(ctx context.Context, client *vmm.Client, volumePath, alias, volumeMode string) error {
+	if client == nil {
+		return nil
+	}
+	if volumeMode != "overlay-rw" {
+		return setFsAllowedDirs(ctx, client, []string{volumePath}, alias)
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, setFsTimeout)
+		defer cancel()
+	}
+	return setFsTripwireRetry(
+		func() error {
+			return client.SetFsOverlay(ctx, virtioFsDeviceID, virtioFsTag, volumePath, alias)
+		},
+		prevRefsRetryDelay,
+	)
+}
+
 // setFsTripwireRetry is setFsAllowedDirs' retry core, extracted so the
 // FORGET-lag semantics are unit-testable without a live VMM.
 //
