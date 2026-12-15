@@ -88,9 +88,12 @@ binds.
 Execs use the Install profile, so `apt`/`dpkg` work, and the installed state
 lives only in this SandFS: `save-template`/`freeze` are refused and a template
 swap is workspace-only (`/workspace` survives; the root upper and
-`/home/agent` are reset). Guest metadata (ownership, modes, xattrs/ACLs) is
-virtualized in the per-SandFS delta; the implementation contract and its
-limits are in the [overlay-rw SEP](../../sep/sep-overlay-rw-2026-12-12.md).
+`/home/agent` are reset). Guest metadata (ownership, modes, xattrs) is
+virtualized in the per-SandFS delta; POSIX ACL xattrs are stored and returned
+but FUSE POSIX ACL negotiation is not enabled, so guest permission checks stay
+uid/gid/mode-based (`setfacl`/`getfacl` round-trip without ACL enforcement).
+The implementation contract and its limits are in the
+[overlay-rw SEP](../../sep/sep-overlay-rw-2026-12-12.md).
 `flat` remains the template-build mode.
 
 ## 2. What persists where

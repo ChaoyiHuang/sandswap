@@ -3,8 +3,6 @@ use std::os::unix::fs::{symlink, MetadataExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
-const ROOT: u64 = OVL_BIT | OVL_ROOT_LOCAL;
-
 fn tmpdir() -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!(
@@ -44,6 +42,11 @@ fn fixture() -> (PathBuf, Overlay) {
 
 fn lookup(ov: &mut Overlay, parent: u64, name: &[u8]) -> io::Result<Entry> {
     ov.lookup(parent, name)
+}
+
+fn root_lookup(ov: &mut Overlay, name: &[u8]) -> io::Result<Entry> {
+    let root = ov.root_id;
+    lookup(ov, root, name)
 }
 
 fn prepared_for_test(vol: &Path) -> std::sync::Arc<PreparedOverlay> {
@@ -88,7 +91,7 @@ fn read_file(f: &File) -> Vec<u8> {
 #[test]
 fn lookup_and_read_lower_file() {
     let (_vol, mut ov) = fixture();
-    let etc = lookup(&mut ov, ROOT, b"etc").unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
     assert_eq!(etc.attr.st_mode & libc::S_IFMT, libc::S_IFDIR);
     let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
     assert_eq!(hosts.attr.st_uid, 0);
@@ -101,7 +104,7 @@ fn lookup_and_read_lower_file() {
 #[test]
 fn copy_up_preserves_data_and_publishes_upper() {
     let (vol, mut ov) = fixture();
-    let etc = lookup(&mut ov, ROOT, b"etc").unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
     let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
     let (h, _) = ov.open_file(hosts.inode, libc::O_RDWR as u32).unwrap();
     let h = h.unwrap();
@@ -129,7 +132,7 @@ fn copy_up_preserves_data_and_publishes_upper() {
 #[test]
 fn unlink_lower_creates_whiteout_and_hides_entry() {
     let (vol, mut ov) = fixture();
-    let usr = lookup(&mut ov, ROOT, b"usr").unwrap();
+    let usr = root_lookup(&mut ov, b"usr").unwrap();
     let bin = lookup(&mut ov, usr.inode, b"bin").unwrap();
     let tool = lookup(&mut ov, bin.inode, b"tool").unwrap();
     assert!(tool.attr.st_ino > 0);
@@ -150,11 +153,32 @@ fn unlink_lower_creates_whiteout_and_hides_entry() {
 #[test]
 fn delete_recreate_directory_is_opaque() {
     let (_vol, mut ov) = fixture();
-    let usr = lookup(&mut ov, ROOT, b"usr").unwrap();
+    let usr = root_lookup(&mut ov, b"usr").unwrap();
     let share = lookup(&mut ov, usr.inode, b"share").unwrap();
+    let doc = lookup(&mut ov, share.inode, b"doc").unwrap();
+    assert_eq!(
+        ov.rmdir(share.inode, b"doc").unwrap_err().raw_os_error(),
+        Some(libc::ENOTEMPTY)
+    );
+    let base = lookup(&mut ov, doc.inode, b"base-files").unwrap();
+    ov.unlink(base.inode, b"README").unwrap();
+    ov.rmdir(doc.inode, b"base-files").unwrap();
     ov.rmdir(share.inode, b"doc").unwrap();
     let doc = ov.mkdir(share.inode, b"doc", 0o755, 0, 0, 0).unwrap();
     assert!(lookup(&mut ov, doc.inode, b"base-files").is_err());
+    assert!(!ov.exists_merged(b"usr/share/doc", b"base-files"));
+    let (created, _h, _) = ov
+        .create(
+            doc.inode,
+            b"base-files",
+            0o644,
+            libc::O_WRONLY as u32,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+    assert_eq!(created.attr.st_mode & libc::S_IFMT, libc::S_IFREG);
     let h = ov.opendir(doc.inode).unwrap();
     let names: Vec<String> = ov
         .readdir(h, 0)
@@ -163,13 +187,96 @@ fn delete_recreate_directory_is_opaque() {
         .iter()
         .map(|e| e.name.to_string_lossy().to_string())
         .collect();
-    assert!(!names.contains(&"base-files".to_string()), "{names:?}");
+    assert!(names.contains(&"base-files".to_string()), "{names:?}");
+}
+
+#[test]
+fn rmdir_refuses_nonempty_merged_directory() {
+    let (vol, mut ov) = fixture();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let dir = ov.mkdir(etc.inode, b"d", 0o755, 0, 0, 0).unwrap();
+    ov.create(
+        dir.inode,
+        b"f",
+        0o644,
+        libc::O_WRONLY as u32,
+        0,
+        0,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        ov.rmdir(etc.inode, b"d").unwrap_err().raw_os_error(),
+        Some(libc::ENOTEMPTY)
+    );
+    ov.unlink(dir.inode, b"f").unwrap();
+    ov.rmdir(etc.inode, b"d").unwrap();
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn directory_copy_up_and_rename_preserve_mode_overrides() {
+    let (vol, mut ov) = fixture();
+    // ensure_upper_dir must not overwrite a directory chmod done while it was
+    // lower-only.
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    ov.record_override(b"etc", |o| o.mode = Some(0o700))
+        .unwrap();
+    ov.create(
+        etc.inode,
+        b"newfile",
+        0o644,
+        libc::O_WRONLY as u32,
+        0,
+        0,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        ov.overrides.get(b"etc".as_slice()).and_then(|o| o.mode),
+        Some(0o700)
+    );
+    // copy_up_dir_from records the virtual lower mode instead of exposing the
+    // host group/setgid mode.
+    let lower_doc_mode = std::fs::metadata(vol.join("rootfs/usr/share/doc"))
+        .unwrap()
+        .mode() as u32
+        & 0o7777;
+    ov.copy_up_dir(b"usr/share/doc").unwrap();
+    assert_eq!(
+        ov.overrides
+            .get(b"usr/share/doc".as_slice())
+            .and_then(|o| o.mode),
+        Some(lower_doc_mode)
+    );
+    // Renaming a lower-only directory must not overwrite its moved mode
+    // override with the lower template mode.
+    ov.record_override(b"usr/share/doc", |o| o.mode = Some(0o700))
+        .unwrap();
+    let usr = root_lookup(&mut ov, b"usr").unwrap();
+    let share = lookup(&mut ov, usr.inode, b"share").unwrap();
+    ov.rename(share.inode, b"doc", share.inode, b"doc2", 0)
+        .unwrap();
+    assert!(!ov.overrides.contains_key(b"usr/share/doc".as_slice()));
+    assert_eq!(
+        ov.overrides
+            .get(b"usr/share/doc2".as_slice())
+            .and_then(|o| o.mode),
+        Some(0o700)
+    );
+    drop(ov);
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(
+        ov.overrides.get(b"usr/share/doc2".as_slice()).and_then(|o| o.mode),
+        Some(0o700)
+    );
+    let _ = std::fs::remove_dir_all(vol);
 }
 
 #[test]
 fn rename_lower_file_whiteouts_old_name() {
     let (vol, mut ov) = fixture();
-    let etc = lookup(&mut ov, ROOT, b"etc").unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
     lookup(&mut ov, etc.inode, b"hosts").unwrap();
     ov.rename(etc.inode, b"hosts", etc.inode, b"hosts2", 0)
         .unwrap();
@@ -183,7 +290,7 @@ fn rename_lower_file_whiteouts_old_name() {
 #[test]
 fn rename_lower_dir_redirects_children_without_copying() {
     let (vol, mut ov) = fixture();
-    let usr = lookup(&mut ov, ROOT, b"usr").unwrap();
+    let usr = root_lookup(&mut ov, b"usr").unwrap();
     let share = lookup(&mut ov, usr.inode, b"share").unwrap();
     let doc = lookup(&mut ov, share.inode, b"doc").unwrap();
     let base = lookup(&mut ov, doc.inode, b"base-files").unwrap();
@@ -233,7 +340,7 @@ fn rename_lower_dir_redirects_children_without_copying() {
     assert!(moved_upper.join("new.txt").exists());
     drop(ov);
     let mut ov = Overlay::from_volume_dir(&vol).unwrap();
-    let usr = lookup(&mut ov, ROOT, b"usr").unwrap();
+    let usr = root_lookup(&mut ov, b"usr").unwrap();
     let share = lookup(&mut ov, usr.inode, b"share").unwrap();
     let doc = lookup(&mut ov, share.inode, b"doc").unwrap();
     let moved = lookup(&mut ov, doc.inode, b"moved").unwrap();
@@ -258,7 +365,7 @@ fn rename_lower_dir_redirects_children_without_copying() {
 #[test]
 fn rename_merged_dir_keeps_upper_and_lower_children() {
     let (vol, mut ov) = fixture();
-    let usr = lookup(&mut ov, ROOT, b"usr").unwrap();
+    let usr = root_lookup(&mut ov, b"usr").unwrap();
     let share = lookup(&mut ov, usr.inode, b"share").unwrap();
     let doc = lookup(&mut ov, share.inode, b"doc").unwrap();
     let base = lookup(&mut ov, doc.inode, b"base-files").unwrap();
@@ -289,7 +396,7 @@ fn rename_merged_dir_keeps_upper_and_lower_children() {
     drop(ov);
     // The moved override and redirect both survive reload.
     let mut ov = Overlay::from_volume_dir(&vol).unwrap();
-    let usr = lookup(&mut ov, ROOT, b"usr").unwrap();
+    let usr = root_lookup(&mut ov, b"usr").unwrap();
     let share = lookup(&mut ov, usr.inode, b"share").unwrap();
     let doc = lookup(&mut ov, share.inode, b"doc").unwrap();
     let merged = lookup(&mut ov, doc.inode, b"merged").unwrap();
@@ -313,7 +420,7 @@ fn invalid_redirect_metadata_is_rejected() {
 #[test]
 fn readlink_serves_lower_symlink() {
     let (_vol, mut ov) = fixture();
-    let bin = lookup(&mut ov, ROOT, b"bin").unwrap();
+    let bin = root_lookup(&mut ov, b"bin").unwrap();
     assert_eq!(ov.readlink(bin.inode).unwrap(), b"usr/bin");
 }
 
@@ -330,9 +437,9 @@ fn stamp_mismatch_refuses_activation() {
 #[test]
 fn internal_names_are_hidden() {
     let (_vol, mut ov) = fixture();
-    assert!(lookup(&mut ov, ROOT, b".sandswap-meta").is_err());
-    assert!(lookup(&mut ov, ROOT, b".wh.hosts").is_err());
-    assert!(lookup(&mut ov, ROOT, b".sandswap-template").is_err());
+    assert!(root_lookup(&mut ov, b".sandswap-meta").is_err());
+    assert!(root_lookup(&mut ov, b".wh.hosts").is_err());
+    assert!(root_lookup(&mut ov, b".sandswap-template").is_err());
 }
 
 #[test]
@@ -411,6 +518,127 @@ fn router_exposes_virtual_rootfs_and_hides_control_names() {
 }
 
 #[test]
+fn activation_allocates_fresh_overlay_ids_and_handles() {
+    let (vol, mut ov) = fixture();
+    let root1 = ov.root_id;
+    let usr1 = root_lookup(&mut ov, b"usr").unwrap();
+    let bin1 = lookup(&mut ov, usr1.inode, b"bin").unwrap();
+    let tool1 = lookup(&mut ov, bin1.inode, b"tool").unwrap();
+    let (h1, _) = ov.open_file(tool1.inode, libc::O_RDONLY as u32).unwrap();
+    let h1 = h1.unwrap();
+    drop(ov);
+
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_ne!(ov.root_id, root1, "overlay root nodeid must not be reused");
+    assert_eq!(ov.root_id & OVL_BIT, OVL_BIT);
+    let stale = ov.lookup(root1, b"etc").err().expect("stale parent must fail");
+    assert_eq!(stale.raw_os_error(), Some(libc::ESTALE));
+    let usr2 = root_lookup(&mut ov, b"usr").unwrap();
+    assert_ne!(usr2.inode, usr1.inode);
+    let bin2 = lookup(&mut ov, usr2.inode, b"bin").unwrap();
+    let tool2 = lookup(&mut ov, bin2.inode, b"tool").unwrap();
+    let (h2, _) = ov.open_file(tool2.inode, libc::O_RDONLY as u32).unwrap();
+    assert_ne!(h2.unwrap(), h1, "overlay handles must not be reused");
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn statfs_is_synthetic_for_overlay_inodes() {
+    let (vol, _ov) = fixture();
+    let share = tmpdir();
+    let cfg = crate::passthrough::Config {
+        root_dir: share.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    let inner = PassthroughFs::new(cfg).unwrap();
+    let fs = SandswapFs::new(inner);
+    fs.install_overlay(prepared_for_test(&vol), &vol).unwrap();
+    let root_id = fs
+        .state
+        .lock()
+        .unwrap()
+        .overlay
+        .as_ref()
+        .unwrap()
+        .root_id;
+    let ctx = Context { uid: 0, gid: 0, pid: 0 };
+    let sv = fs.statfs(ctx, root_id).unwrap();
+    let want = synthetic_statfs();
+    assert_eq!(sv.f_blocks, want.f_blocks);
+    assert_eq!(sv.f_bfree, want.f_bfree);
+    assert_eq!(sv.f_bavail, want.f_bavail);
+    assert_eq!(sv.f_files, want.f_files);
+    assert_eq!(sv.f_namemax, want.f_namemax);
+    assert_eq!(
+        fs.statfs(ctx, OVL_BIT | 0x1234).err().unwrap().raw_os_error(),
+        Some(libc::EBADF)
+    );
+    drop(fs);
+    let _ = std::fs::remove_dir_all(vol);
+    let _ = std::fs::remove_dir_all(share);
+}
+
+#[test]
+fn metadata_open_rejects_symlink() {
+    let (vol, ov) = fixture();
+    drop(ov);
+    let meta = vol.join("rootfs-upper/.sandswap-meta");
+    std::fs::remove_file(&meta).unwrap();
+    let target = vol.join("outside-meta");
+    std::fs::write(&target, b"x").unwrap();
+    symlink(&target, &meta).unwrap();
+    assert!(Overlay::from_volume_dir(&vol).is_err());
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn volume_root_raw_open_and_readdir_are_refused() {
+    let (vol, _ov) = fixture();
+    let share = tmpdir();
+    let cfg = crate::passthrough::Config {
+        root_dir: share.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    let inner = PassthroughFs::new(cfg).unwrap();
+    let fs = SandswapFs::new(inner);
+    fs.install_overlay(prepared_for_test(&vol), &vol).unwrap();
+    fs.state.lock().unwrap().volume_root = Some(12345);
+    fs.volume_root_ino.store(12345, Ordering::Release);
+    let ctx = Context { uid: 0, gid: 0, pid: 0 };
+    assert_eq!(
+        fs.open(ctx, 12345, false, libc::O_RDONLY as u32)
+            .err()
+            .unwrap()
+            .raw_os_error(),
+        Some(libc::EISDIR)
+    );
+    assert_eq!(
+        fs.readdir(ctx, 12345, 0, 4096, 0)
+            .err()
+            .unwrap()
+            .raw_os_error(),
+        Some(libc::EBADF)
+    );
+    for hidden in [
+        b".home.orphan-1\0".as_slice(),
+        b".rootfs-upper.pre-swap-1\0",
+        b"..rootfs-upper.pre-swap-1.orphan-1\0",
+        b"home.pre-attach-1\0",
+    ] {
+        let n = Name::parse(hidden).unwrap();
+        assert!(
+            fs.lookup(ctx, 12345, &n, None).is_err(),
+            "orphan/control name {:?} must be hidden",
+            hidden
+        );
+        assert!(fs.volume_control_denied(12345, &n));
+    }
+    drop(fs);
+    let _ = std::fs::remove_dir_all(vol);
+    let _ = std::fs::remove_dir_all(share);
+}
+
+#[test]
 fn ubuntu_rootfs_symlink_chain_and_loader_read() {
     // Diagnostic against the repo's real Ubuntu rootfs: the dynamic
     // loader path is a chain of relative symlinks and the shell is a
@@ -435,9 +663,9 @@ fn ubuntu_rootfs_symlink_chain_and_loader_read() {
     std::fs::write(upper.join(".sandswap-template"), b"ubuntu:v1\n").unwrap();
     let mut ov = Overlay::from_volume_dir(&vol).unwrap();
 
-    let bin = lookup(&mut ov, ROOT, b"bin").unwrap();
+    let bin = root_lookup(&mut ov, b"bin").unwrap();
     assert_eq!(ov.readlink(bin.inode).unwrap(), b"usr/bin");
-    let usr = lookup(&mut ov, ROOT, b"usr").unwrap();
+    let usr = root_lookup(&mut ov, b"usr").unwrap();
     let usr_bin = lookup(&mut ov, usr.inode, b"bin").unwrap();
     let sh = lookup(&mut ov, usr_bin.inode, b"sh").unwrap();
     assert_eq!(ov.readlink(sh.inode).unwrap(), b"dash");
@@ -448,7 +676,7 @@ fn ubuntu_rootfs_symlink_chain_and_loader_read() {
     assert!(data.len() as i64 >= dash.attr.st_size);
     assert_eq!(&data[..4], b"\x7fELF", "dash is not an ELF through the overlay");
 
-    let lib64 = lookup(&mut ov, ROOT, b"lib64").unwrap();
+    let lib64 = root_lookup(&mut ov, b"lib64").unwrap();
     assert_eq!(ov.readlink(lib64.inode).unwrap(), b"usr/lib64");
     let usr_lib64 = lookup(&mut ov, usr.inode, b"lib64").unwrap();
     let ld = lookup(&mut ov, usr_lib64.inode, b"ld-linux-x86-64.so.2").unwrap();
@@ -470,7 +698,7 @@ fn ubuntu_rootfs_symlink_chain_and_loader_read() {
 #[test]
 fn setattr_records_virtual_metadata() {
     let (vol, mut ov) = fixture();
-    let etc = lookup(&mut ov, ROOT, b"etc").unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
     let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
     let mut attr = hosts.attr;
     attr.st_uid = 1000;
@@ -502,7 +730,7 @@ fn exec_open_flags_are_stripped_before_openat2() {
     // them with EINVAL; open_in_root must strip the bit or every exec of
     // an overlay-served file fails with EINVAL.
     let (vol, mut ov) = fixture();
-    let usr = lookup(&mut ov, ROOT, b"usr").unwrap();
+    let usr = root_lookup(&mut ov, b"usr").unwrap();
     let bin = lookup(&mut ov, usr.inode, b"bin").unwrap();
     let tool = lookup(&mut ov, bin.inode, b"tool").unwrap();
     let flags = libc::O_RDONLY as u32 | FMODE_EXEC_FLAG as u32;
@@ -519,7 +747,7 @@ fn create_records_the_creating_uid_as_virtual_owner() {
     // its new file/dir, otherwise the kernel rejects its later
     // fchmod/fchown with EPERM before the request reaches the overlay.
     let (vol, mut ov) = fixture();
-    let etc = lookup(&mut ov, ROOT, b"etc").unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
     let (entry, _h, _) = ov
         .create(
             etc.inode,
@@ -584,7 +812,7 @@ fn upper_objects_carry_the_shared_group_access() {
     // group rw, host dirs group rwx + setgid, matching the template and
     // volume storage contract. The guest mode stays the requested one.
     let (vol, mut ov) = fixture();
-    let etc = lookup(&mut ov, ROOT, b"etc").unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
     ov.create(
         etc.inode,
         b"shared",
@@ -618,7 +846,7 @@ fn upper_objects_carry_the_shared_group_access() {
 #[test]
 fn virtual_xattrs_roundtrip_and_mask_lower() {
     let (vol, mut ov) = fixture();
-    let etc = lookup(&mut ov, ROOT, b"etc").unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
     let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
 
     ov.xattr_set(hosts.inode, b"user.test", b"hello", 0).unwrap();
@@ -693,7 +921,7 @@ fn virtual_xattrs_roundtrip_and_mask_lower() {
 #[test]
 fn xattr_caps_are_enforced() {
     let (vol, mut ov) = fixture();
-    let etc = lookup(&mut ov, ROOT, b"etc").unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
     let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
     let big = vec![7u8; MAX_XATTR_VALUE + 1];
     assert_eq!(
@@ -705,6 +933,12 @@ fn xattr_caps_are_enforced() {
     let long_name = vec![b'a'; MAX_XATTR_NAME + 1];
     assert_eq!(
         ov.xattr_set(hosts.inode, &long_name, b"v", 0)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::E2BIG)
+    );
+    assert_eq!(
+        ov.record_xattr_removed(b"etc/hosts", &long_name)
             .unwrap_err()
             .raw_os_error(),
         Some(libc::E2BIG)
@@ -732,7 +966,7 @@ fn xattr_caps_are_enforced() {
 #[test]
 fn metadata_roundtrip_and_tombstone() {
     let (vol, mut ov) = fixture();
-    let etc = lookup(&mut ov, ROOT, b"etc").unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
     ov.record_override(b"etc/hosts", |o| {
         o.uid = Some(7);
         o.mode = Some(0o640);
@@ -742,7 +976,7 @@ fn metadata_roundtrip_and_tombstone() {
     drop(ov);
 
     let mut ov = Overlay::from_volume_dir(&vol).unwrap();
-    let etc = lookup(&mut ov, ROOT, b"etc").unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
     let hosts2 = lookup(&mut ov, etc.inode, b"hosts").unwrap();
     assert_eq!(hosts2.attr.st_uid, 7);
     assert_eq!(hosts2.attr.st_mode & 0o7777, 0o640);
@@ -755,7 +989,7 @@ fn metadata_roundtrip_and_tombstone() {
     ov.sync_meta();
     drop(ov);
     let mut ov = Overlay::from_volume_dir(&vol).unwrap();
-    let etc = lookup(&mut ov, ROOT, b"etc").unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
     let (entry, _h, _) = ov
         .create(
             etc.inode,
@@ -781,7 +1015,7 @@ fn metadata_roundtrip_and_tombstone() {
     // The recreate-after-tombstone record survives a reload without
     // resurrecting the deleted path's old fields/xattrs.
     let mut ov = Overlay::from_volume_dir(&vol).unwrap();
-    let etc = lookup(&mut ov, ROOT, b"etc").unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
     let hosts3 = lookup(&mut ov, etc.inode, b"hosts").unwrap();
     assert_eq!(hosts3.attr.st_uid, 0);
     assert_eq!(hosts3.attr.st_mode & 0o7777, 0o644);
@@ -816,7 +1050,7 @@ fn wal_delete_removes_prior_entries_but_keeps_later_ones() {
 #[test]
 fn copy_up_preserves_existing_mode_override() {
     let (vol, mut ov) = fixture();
-    let usr = lookup(&mut ov, ROOT, b"usr").unwrap();
+    let usr = root_lookup(&mut ov, b"usr").unwrap();
     let bin = lookup(&mut ov, usr.inode, b"bin").unwrap();
     let tool = lookup(&mut ov, bin.inode, b"tool").unwrap();
     ov.record_override(b"usr/bin/tool", |o| o.mode = Some(0o600))
@@ -840,7 +1074,7 @@ fn copy_up_preserves_existing_mode_override() {
 #[test]
 fn rename_override_survives_compaction_triggered_mid_move() {
     let (vol, mut ov) = fixture();
-    let usr = lookup(&mut ov, ROOT, b"usr").unwrap();
+    let usr = root_lookup(&mut ov, b"usr").unwrap();
     let bin = lookup(&mut ov, usr.inode, b"bin").unwrap();
     ov.create(
         bin.inode,
@@ -1062,7 +1296,7 @@ fn metadata_crc_fails_closed_and_ignores_torn_tail() {
 #[test]
 fn recreate_allocates_a_fresh_nodeid_and_keeps_the_open_snapshot() {
     let (vol, mut ov) = fixture();
-    let usr = lookup(&mut ov, ROOT, b"usr").unwrap();
+    let usr = root_lookup(&mut ov, b"usr").unwrap();
     let bin = lookup(&mut ov, usr.inode, b"bin").unwrap();
     let tool = lookup(&mut ov, bin.inode, b"tool").unwrap();
     let old_id = tool.inode;
@@ -1279,7 +1513,7 @@ fn empty_metadata_activation_is_lazy_and_torn_tail_repairs_on_append() {
 #[test]
 fn fsyncdir_persists_upper_dir_and_meta() {
     let (vol, mut ov) = fixture();
-    let etc = lookup(&mut ov, ROOT, b"etc").unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
     // Copy etc up by creating a child, then fsync the directory.
     ov.create(
         etc.inode,
@@ -1292,7 +1526,8 @@ fn fsyncdir_persists_upper_dir_and_meta() {
     )
     .unwrap();
     ov.fsyncdir(etc.inode, false).unwrap();
-    ov.fsyncdir(ROOT, true).unwrap();
+    let root = ov.root_id;
+    ov.fsyncdir(root, true).unwrap();
     let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
     assert_eq!(
         ov.fsyncdir(hosts.inode, false).unwrap_err().raw_os_error(),

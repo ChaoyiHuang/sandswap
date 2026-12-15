@@ -41,6 +41,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,9 +56,38 @@ use crate::passthrough::PassthroughFs;
 /// Public inode/handle namespace marker for overlay objects. The inner
 /// passthrough allocates small sequential ids, so bit 40 is free.
 const OVL_BIT: u64 = 1 << 40;
-const OVL_ROOT_LOCAL: u64 = 1;
+/// Overlay inode and handle allocators are process-wide and monotonic: a
+/// revoked tenant's nodeids/handles must never alias a later tenant's
+/// objects on a reused VM (FUSE inode/generation uniqueness contract).
+static NEXT_OVL_INO_LOCAL: AtomicU64 = AtomicU64::new(1);
+static NEXT_OVL_HANDLE_LOCAL: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_ovl_ino() -> u64 {
+    OVL_BIT | NEXT_OVL_INO_LOCAL.fetch_add(1, Ordering::Relaxed)
+}
+
+fn alloc_ovl_handle_local() -> u64 {
+    NEXT_OVL_HANDLE_LOCAL.fetch_add(1, Ordering::Relaxed)
+}
+
 const ATTR_TIMEOUT: Duration = Duration::from_secs(1);
 const VIRTUAL_DEV: u64 = 0x5353_0001;
+
+fn synthetic_statfs() -> libc::statvfs64 {
+    // Match PassthroughFs::statfs: the backing filesystem's real
+    // capacity/free-space counters are host-wide and cross-tenant visible.
+    let mut out: libc::statvfs64 = unsafe { std::mem::zeroed() };
+    out.f_bsize = 4096;
+    out.f_frsize = 4096;
+    out.f_blocks = 1 << 28; // 1 TiB at 4 KiB
+    out.f_bfree = 1 << 27; // 512 GiB
+    out.f_bavail = 1 << 27;
+    out.f_files = 0;
+    out.f_ffree = 0;
+    out.f_favail = 0;
+    out.f_namemax = 255;
+    out
+}
 const META_NAME: &[u8] = b".sandswap-meta";
 const META_TMP_NAME: &[u8] = b".sandswap-meta.tmp";
 /// The one binary metadata format (pre-production, so no migration path is
@@ -129,6 +159,19 @@ fn is_internal_name(name: &[u8]) -> bool {
         || name == OPAQUE_NAME
         || name.starts_with(WH_PREFIX)
         || name.starts_with(TMP_PREFIX)
+}
+
+/// Entries at the volume root that are storage-plane state, not guest
+/// content. Keep lookup, mutation denial, and directory filtering aligned.
+fn is_hidden_volume_entry(name: &[u8]) -> bool {
+    is_internal_name(name)
+        || name == b"rootfs-upper"
+        || name.starts_with(b".rootfs-upper")
+        || name.starts_with(b"..rootfs-upper")
+        || name == b".template"
+        || name == b".sandfs-id"
+        || name.starts_with(b".home.orphan-")
+        || name.starts_with(b"home.pre-attach-")
 }
 
 /// A redirect target is a lower-layer-relative path (never absolute, never
@@ -229,6 +272,26 @@ fn open_in_root(root: &File, rel: &[u8], flags: i32, mode: Option<u32>) -> io::R
     )?;
     // SAFETY: do_open_relative_to returned a fresh owned descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn require_regular_file(f: &File) -> io::Result<()> {
+    let mut st: libc::stat64 = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstat(
+            f.as_raw_fd(),
+            &mut st as *mut libc::stat64 as *mut libc::stat,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "metadata file must be a regular file",
+        ));
+    }
+    Ok(())
 }
 
 fn open_parent(root: &File, rel: &[u8]) -> io::Result<(File, CString)> {
@@ -510,9 +573,8 @@ struct Overlay {
     upper: File,
     inodes: HashMap<u64, OInode>,
     by_path: HashMap<Vec<u8>, u64>,
-    next_ino: u64,
+    root_id: u64,
     handles: HashMap<u64, OHandle>,
-    next_handle: u64,
     overrides: HashMap<Vec<u8>, Override>,
     meta: File,
     /// Valid WAL bytes following the snapshot region.
@@ -552,6 +614,9 @@ pub struct SandswapFs {
     /// Fast path for flat/overlay shares: when no overlay backend is active the
     /// router delegates without taking the state lock on the hot lookup path.
     overlay_active: std::sync::atomic::AtomicBool,
+    /// Mirrors State::volume_root for the non-overlay OPEN/READDIR guards
+    /// without taking the state lock on the workspace/home hot path.
+    volume_root_ino: AtomicU64,
 }
 
 impl SandswapFs {
@@ -563,6 +628,7 @@ impl SandswapFs {
                 overlay: None,
             }),
             overlay_active: std::sync::atomic::AtomicBool::new(false),
+            volume_root_ino: AtomicU64::new(0),
         }
     }
 
@@ -597,9 +663,7 @@ impl SandswapFs {
             || n == b"rootfs-upper"
             || n == b"workspace"
             || n == b"home"
-            || n == b".template"
-            || n == b".sandfs-id"
-            || is_internal_name(n)
+            || is_hidden_volume_entry(n)
     }
 }
 
@@ -680,24 +744,16 @@ impl Overlay {
             ));
         }
 
-        let meta_path = volume_dir.join("rootfs-upper").join(".sandswap-meta");
-        let meta = {
-            let c = CString::new(meta_path.as_os_str().as_bytes()).map_err(|_| einval())?;
-            let fd = unsafe {
-                libc::open(
-                    c.as_ptr(),
-                    libc::O_RDWR | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
-                    0o660,
-                )
-            };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            unsafe { File::from_raw_fd(fd) }
-        };
+        let meta = open_in_root(
+            &upper,
+            META_NAME,
+            libc::O_RDWR | libc::O_CREAT | libc::O_APPEND,
+            Some(0o660),
+        )?;
+        require_regular_file(&meta)?;
         let loaded = load_meta(&meta)?;
 
-        let root_id = OVL_BIT | OVL_ROOT_LOCAL;
+        let root_id = alloc_ovl_ino();
         let mut inodes = HashMap::new();
         inodes.insert(
             root_id,
@@ -721,9 +777,8 @@ impl Overlay {
             upper,
             inodes,
             by_path,
-            next_ino: OVL_ROOT_LOCAL + 1,
+            root_id,
             handles: HashMap::new(),
-            next_handle: 1,
             overrides: loaded.overrides,
             meta,
             meta_appended: loaded.appended,
@@ -745,7 +800,7 @@ impl Overlay {
     }
 
     fn root_entry(&mut self) -> io::Result<Entry> {
-        let id = OVL_BIT | OVL_ROOT_LOCAL;
+        let id = self.root_id;
         self.bump_lookup(id)?;
         let mut attr = stat_at(&self.lower, b"")?;
         self.present(&mut attr, b"");
@@ -801,9 +856,7 @@ impl Overlay {
         if self.by_path.contains_key(rel) {
             self.by_path.remove(rel);
         }
-        let local = self.next_ino;
-        self.next_ino += 1;
-        let id = OVL_BIT | local;
+        let id = alloc_ovl_ino();
         self.inodes.insert(
             id,
             OInode {
@@ -1028,6 +1081,9 @@ impl Overlay {
 
     /// Mask a lower xattr (the guest's removexattr), or drop a virtual one.
     fn record_xattr_removed(&mut self, rel: &[u8], name: &[u8]) -> io::Result<()> {
+        if !valid_meta_xattr_name(name) {
+            return Err(io::Error::from_raw_os_error(libc::E2BIG));
+        }
         if !self.overrides.contains_key(rel) && self.overrides.len() >= MAX_META_ENTRIES {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
@@ -1394,7 +1450,7 @@ impl Overlay {
         if stat_at(&self.upper, &rel).is_ok() {
             return true;
         }
-        if self.has_whiteout(parent_rel, name) {
+        if self.is_opaque(parent_rel) || self.has_whiteout(parent_rel, name) {
             return false;
         }
         let lower_rel = self.lower_path(&rel);
@@ -1604,9 +1660,17 @@ impl Overlay {
         ensure_upper_dir(self, parent_rel)?;
         self.remove_whiteout(parent_rel, name)?;
         let st = stat_at(&self.lower, lower_rel)?;
-        let dir_host = host_mode(st.st_mode as u32, true);
+        let shown = st.st_mode as u32 & 0o7777;
+        let dir_host = host_mode(shown, true);
         mkdir_at(&self.upper, rel, 0o770)?;
         chmod_at(&self.upper, rel, dir_host)?;
+        let has_mode_override = self
+            .overrides
+            .get(rel)
+            .map_or(false, |o| o.mode.is_some());
+        if !has_mode_override && dir_host & 0o7777 != shown {
+            self.record_override(rel, |o| o.mode = Some(shown))?;
+        }
         let entries = open_dir_stream(&self.lower, lower_rel)?.unwrap_or_default();
         for (child, _) in entries {
             if is_internal_name(&child) {
@@ -1820,8 +1884,7 @@ impl Overlay {
             (&self.lower, self.lower_path(&ino.rel))
         };
         let file = open_in_root(root, &path, flags as i32, None)?;
-        let local = self.next_handle;
-        self.next_handle += 1;
+        let local = alloc_ovl_handle_local();
         self.handles.insert(local, OHandle::File { file, inode });
         Ok((Some(local), OpenOptions::empty()))
     }
@@ -1844,7 +1907,7 @@ impl Overlay {
         let up = stat_at(&self.upper, &rel).ok();
         let lower_rel = self.lower_path(&rel);
         let low_raw = stat_at(&self.lower, &lower_rel).ok();
-        let hidden = self.has_whiteout(&parent_rel, name);
+        let hidden = self.is_opaque(&parent_rel) || self.has_whiteout(&parent_rel, name);
         let low = if hidden { None } else { low_raw };
         let exists = up.is_some() || low.is_some();
         if exists && flags & libc::O_EXCL as u32 != 0 {
@@ -2015,6 +2078,26 @@ impl Overlay {
         Ok(())
     }
 
+    fn merged_dir_has_visible_entries(&self, rel: &[u8]) -> io::Result<bool> {
+        if let Some(entries) = open_dir_stream(&self.upper, rel)? {
+            if entries.iter().any(|(name, _)| !is_internal_name(name)) {
+                return Ok(true);
+            }
+        }
+        if !self.is_opaque(rel) {
+            let lower_rel = self.lower_path(rel);
+            if let Some(entries) = open_dir_stream(&self.lower, &lower_rel)? {
+                for (name, _) in entries {
+                    if is_internal_name(&name) || self.has_whiteout(rel, &name) {
+                        continue;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn rmdir(&mut self, parent: u64, name: &[u8]) -> io::Result<()> {
         if is_internal_name(name) {
             return Err(io::Error::from_raw_os_error(libc::EPERM));
@@ -2027,14 +2110,17 @@ impl Overlay {
         if up.is_none() && low.is_none() {
             return Err(enoent());
         }
-        if up.as_ref().map(|s| s.st_mode & libc::S_IFMT) == Some(libc::S_IFREG)
-            || low.as_ref().map(|s| s.st_mode & libc::S_IFMT) == Some(libc::S_IFREG)
+        if up.is_some() && up.as_ref().map(|s| s.st_mode & libc::S_IFMT) != Some(libc::S_IFDIR)
+            || low.is_some()
+                && low.as_ref().map(|s| s.st_mode & libc::S_IFMT) != Some(libc::S_IFDIR)
         {
             return Err(enotdir());
         }
+        if self.merged_dir_has_visible_entries(&rel)? {
+            return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
+        }
         if up.is_some() {
-            // Remove internal markers/upper children; the guest has already
-            // removed every visible child.
+            // Only internal markers remain (the visible merged view is empty).
             remove_tree(&self.upper, &rel)?;
         }
         if low.is_some() {
@@ -2132,7 +2218,11 @@ impl Overlay {
                     self.create_whiteout(&old_parent, oldname)?;
                 }
                 self.move_inode_path(&old_rel, &new_rel);
-                if dir_host & 0o7777 != shown {
+                let has_mode_override = self
+                    .overrides
+                    .get(&new_rel)
+                    .map_or(false, |o| o.mode.is_some());
+                if !has_mode_override && dir_host & 0o7777 != shown {
                     self.record_override(&new_rel, |o| o.mode = Some(shown))?;
                 }
                 self.record_redirect(&new_rel, &old_lower)?;
@@ -2360,8 +2450,7 @@ impl Overlay {
                 type_: ty,
             });
         }
-        let local = self.next_handle;
-        self.next_handle += 1;
+        let local = alloc_ovl_handle_local();
         self.handles.insert(
             local,
             OHandle::Dir {
@@ -2474,7 +2563,11 @@ fn ensure_upper_dir(ov: &mut Overlay, rel: &[u8]) -> io::Result<()> {
                         let shown = st.st_mode as u32 & 0o7777;
                         let want = host_mode(shown, true);
                         let _ = chmod_at(&ov.upper, &cur, want);
-                        if want & 0o7777 != shown {
+                        let has_mode_override = ov
+                            .overrides
+                            .get(&cur)
+                            .map_or(false, |o| o.mode.is_some());
+                        if !has_mode_override && want & 0o7777 != shown {
                             let _ = ov.record_override(&cur, |o| o.mode = Some(shown));
                         }
                     }
@@ -3409,6 +3502,7 @@ impl FileSystem for SandswapFs {
             st.overlay = None;
             st.volume_root = None;
         }
+        self.volume_root_ino.store(0, Ordering::Release);
         self.inner.destroy();
     }
 
@@ -3429,6 +3523,7 @@ impl FileSystem for SandswapFs {
             st.overlay = None;
             st.volume_root = None;
         }
+        self.volume_root_ino.store(0, Ordering::Release);
     }
 
     fn agent_reference_count(&self) -> (u64, u64) {
@@ -3494,6 +3589,7 @@ impl FileSystem for SandswapFs {
         st.overlay = Some(ov);
         st.volume_root = None;
         drop(st);
+        self.volume_root_ino.store(0, Ordering::Release);
         self.overlay_active
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
@@ -3532,6 +3628,7 @@ impl FileSystem for SandswapFs {
         if parent == ROOT_ID && f_info.is_some() {
             let entry = self.inner.lookup(ctx, parent, name, f_info)?;
             st.volume_root = Some(entry.inode);
+            self.volume_root_ino.store(entry.inode, Ordering::Release);
             return Ok(entry);
         }
         if let (Some(vr), Some(ov)) = (st.volume_root, st.overlay.as_mut()) {
@@ -3540,12 +3637,7 @@ impl FileSystem for SandswapFs {
                 if n == b"rootfs" {
                     return ov.root_entry();
                 }
-                if is_internal_name(n)
-                    || n == b"rootfs-upper"
-                    || n.starts_with(b".rootfs-upper")
-                    || n == b".template"
-                    || n == b".sandfs-id"
-                {
+                if is_hidden_volume_entry(n) {
                     return Err(enoent());
                 }
             }
@@ -3863,6 +3955,15 @@ impl FileSystem for SandswapFs {
             let (h, opts) = ov.open_file(inode, flags)?;
             return Ok((h.map(|l| OVL_BIT | l), opts));
         }
+        if self.overlay_active.load(Ordering::Acquire) {
+            let vr = self.volume_root_ino.load(Ordering::Acquire);
+            if vr != 0 && inode == vr {
+                // FUSE directories are opened via OPENDIR (synthetic view);
+                // a raw OPEN on the volume-root directory would mint an inner
+                // PassthroughFs handle that bypasses hidden-name filtering.
+                return Err(eisdir());
+            }
+        }
         self.inner.open(ctx, inode, kill_priv, flags)
     }
 
@@ -3931,13 +4032,16 @@ impl FileSystem for SandswapFs {
                     .as_ref()
                     .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
                 let h = Self::inner_handle(handle);
-                let OHandle::File { file, .. } = ov
+                let OHandle::File { file, inode: h_inode } = ov
                     .handles
                     .get(&h)
                     .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?
                 else {
                     return Err(io::Error::from_raw_os_error(libc::EISDIR));
                 };
+                if *h_inode != inode {
+                    return Err(io::Error::from_raw_os_error(libc::EBADF));
+                }
                 file.try_clone()?
             };
             let mut w = w;
@@ -3972,13 +4076,16 @@ impl FileSystem for SandswapFs {
                     .as_ref()
                     .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
                 let h = Self::inner_handle(handle);
-                let OHandle::File { file, .. } = ov
+                let OHandle::File { file, inode: h_inode } = ov
                     .handles
                     .get(&h)
                     .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?
                 else {
                     return Err(io::Error::from_raw_os_error(libc::EISDIR));
                 };
+                if *h_inode != inode {
+                    return Err(io::Error::from_raw_os_error(libc::EBADF));
+                }
                 file.try_clone()?
             };
             let _ = kill_priv;
@@ -4032,13 +4139,16 @@ impl FileSystem for SandswapFs {
                     .as_ref()
                     .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
                 let h = Self::inner_handle(handle);
-                let OHandle::File { file, .. } = ov
+                let OHandle::File { file, inode: h_inode } = ov
                     .handles
                     .get(&h)
                     .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?
                 else {
                     return Err(io::Error::from_raw_os_error(libc::EISDIR));
                 };
+                if *h_inode != inode {
+                    return Err(io::Error::from_raw_os_error(libc::EBADF));
+                }
                 (file.try_clone()?, ov.meta.try_clone()?)
             };
             let r = unsafe {
@@ -4079,13 +4189,16 @@ impl FileSystem for SandswapFs {
                 .as_ref()
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
             let h = Self::inner_handle(handle);
-            let OHandle::File { file, .. } = ov
+            let OHandle::File { file, inode: h_inode } = ov
                 .handles
                 .get(&h)
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?
             else {
                 return Err(io::Error::from_raw_os_error(libc::EISDIR));
             };
+            if *h_inode != inode {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            }
             let r = unsafe {
                 libc::fallocate(
                     file.as_raw_fd(),
@@ -4116,7 +4229,16 @@ impl FileSystem for SandswapFs {
         if Self::is_overlay_handle(handle) {
             if let Ok(mut st) = self.state.lock() {
                 if let Some(ov) = st.overlay.as_mut() {
-                    ov.handles.remove(&Self::inner_handle(handle));
+                    let h = Self::inner_handle(handle);
+                    let matches = match ov.handles.get(&h) {
+                        Some(OHandle::File { inode: h_inode, .. })
+                        | Some(OHandle::Dir { inode: h_inode, .. }) => *h_inode == inode,
+                        None => true,
+                    };
+                    if !matches {
+                        return Err(io::Error::from_raw_os_error(libc::EBADF));
+                    }
+                    ov.handles.remove(&h);
                 }
             }
             return Ok(());
@@ -4135,12 +4257,10 @@ impl FileSystem for SandswapFs {
                 .overlay
                 .as_ref()
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
-            let mut sv: libc::statvfs64 = unsafe { std::mem::zeroed() };
-            let r = unsafe { libc::fstatvfs(ov.upper.as_raw_fd(), &mut sv as *mut libc::statvfs64 as *mut libc::statvfs) };
-            if r < 0 {
-                return Err(io::Error::last_os_error());
+            if !ov.inodes.contains_key(&inode) {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
             }
-            return Ok(sv);
+            return Ok(synthetic_statfs());
         }
         self.inner.statfs(ctx, inode)
     }
@@ -4164,13 +4284,16 @@ impl FileSystem for SandswapFs {
                 .as_ref()
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
             let h = Self::inner_handle(handle);
-            let OHandle::File { file, .. } = ov
+            let OHandle::File { file, inode: h_inode } = ov
                 .handles
                 .get(&h)
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?
             else {
                 return Err(io::Error::from_raw_os_error(libc::EISDIR));
             };
+            if *h_inode != inode {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            }
             let r = unsafe {
                 libc::lseek(
                     file.as_raw_fd(),
@@ -4215,20 +4338,23 @@ impl FileSystem for SandswapFs {
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
             let hi = Self::inner_handle(handle_in);
             let ho = Self::inner_handle(handle_out);
-            let OHandle::File { file: fi, .. } = ov
+            let OHandle::File { file: fi, inode: h_inode_in } = ov
                 .handles
                 .get(&hi)
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?
             else {
                 return Err(io::Error::from_raw_os_error(libc::EISDIR));
             };
-            let OHandle::File { file: fo, .. } = ov
+            let OHandle::File { file: fo, inode: h_inode_out } = ov
                 .handles
                 .get(&ho)
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?
             else {
                 return Err(io::Error::from_raw_os_error(libc::EISDIR));
             };
+            if *h_inode_in != inode_in || *h_inode_out != inode_out {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            }
             let mut off_in = offset_in as libc::loff_t;
             let mut off_out = offset_out as libc::loff_t;
             let r = unsafe {
@@ -4372,8 +4498,7 @@ impl FileSystem for SandswapFs {
         if let (Some(vr), Some(ov)) = (st.volume_root, st.overlay.as_mut()) {
             if inode == vr {
                 let entries = ov.dir_entries_for_volume()?;
-                let local = ov.next_handle;
-                ov.next_handle += 1;
+                let local = alloc_ovl_handle_local();
                 ov.handles.insert(
                     local,
                     OHandle::Dir {
@@ -4409,6 +4534,12 @@ impl FileSystem for SandswapFs {
                 ov.readdir(Self::inner_handle(handle), offset)?,
             ));
         }
+        if self.overlay_active.load(Ordering::Acquire) {
+            let vr = self.volume_root_ino.load(Ordering::Acquire);
+            if vr != 0 && inode == vr {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            }
+        }
         Ok(SandswapDirIter::Inner(
             self.inner.readdir(ctx, inode, handle, size, offset)?,
         ))
@@ -4432,7 +4563,12 @@ impl FileSystem for SandswapFs {
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
             let h = Self::inner_handle(handle);
             let id = match ov.handles.get(&h) {
-                Some(OHandle::Dir { inode, .. }) => *inode,
+                Some(OHandle::Dir { inode: dir_inode, .. }) => {
+                    if *dir_inode != inode {
+                        return Err(io::Error::from_raw_os_error(libc::EBADF));
+                    }
+                    *dir_inode
+                }
                 Some(OHandle::File { .. }) => {
                     return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
                 }
@@ -4459,7 +4595,16 @@ impl FileSystem for SandswapFs {
         if Self::is_overlay_handle(handle) {
             if let Ok(mut st) = self.state.lock() {
                 if let Some(ov) = st.overlay.as_mut() {
-                    ov.handles.remove(&Self::inner_handle(handle));
+                    let h = Self::inner_handle(handle);
+                    let matches = match ov.handles.get(&h) {
+                        Some(OHandle::File { inode: h_inode, .. })
+                        | Some(OHandle::Dir { inode: h_inode, .. }) => *h_inode == inode,
+                        None => true,
+                    };
+                    if !matches {
+                        return Err(io::Error::from_raw_os_error(libc::EBADF));
+                    }
+                    ov.handles.remove(&h);
                 }
             }
             return Ok(());
