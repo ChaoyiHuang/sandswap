@@ -153,7 +153,7 @@ func ValidateVolumePath(volRoot, path string) error {
 }
 
 // CreateSandFS creates a new SandFS with a dedicated directory on shared storage.
-// A template reference and mode ("flat" | "overlay") are both required — mode is
+// A template reference and mode ("flat" | "overlay" | "overlay-rw") are both required — mode is
 // not auto-detected. The context bounds template downloads (flat templates
 // materialized from an OCI registry can move substantial data).
 // Returns the sandfs record (no API key — auth is via the agent's API key) and
@@ -173,8 +173,8 @@ func (r *Registry) CreateSandFS(ctx context.Context, agentID string, req identit
 	}
 
 	// 2. Mode is required (no auto-detect)
-	if req.Mode != "flat" && req.Mode != "overlay" {
-		return nil, false, fmt.Errorf("mode is required: must be \"flat\" or \"overlay\"")
+	if req.Mode != "flat" && req.Mode != "overlay" && req.Mode != "overlay-rw" {
+		return nil, false, fmt.Errorf("mode is required: must be \"flat\", \"overlay\" or \"overlay-rw\"")
 	}
 
 	// Storage plane must be available (named 503 upstream, never a silent

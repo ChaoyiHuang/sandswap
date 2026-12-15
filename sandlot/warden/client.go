@@ -921,8 +921,9 @@ func (c *Client) ExecWorkspace(command string, spec ExecSpec, timeout time.Durat
 
 // MountAndExec is the combined mount_workspace + exec_workspace call: it
 // bind-mounts the agent directory then runs the command in a single vsock
-// round-trip. volumeMode is the identity record's mode ("flat"/"overlay");
-// the warden mounts by it and never probes the volume layout. Used on the
+// round-trip. volumeMode is the identity record's mode
+// ("flat"/"overlay"/"overlay-rw"); the warden mounts by it and never probes
+// the volume layout. Used on the
 // cold/cross-agent sync path to save one vsock RTT
 // versus separate Mount + ExecWorkspace calls. Response shape matches
 // ExecWorkspace, plus mounted: the warden's exclusive-ownership assertion —
@@ -968,7 +969,7 @@ func (c *Client) MountAndExec(devicePath, mountPoint, command string, spec ExecS
 // MountOnly establishes the in-VM mount via OP_MOUNT_AND_EXEC with an EMPTY
 // command — the warden mounts and skips the exec entirely (mount-only fast
 // path; see is_mount_only in the warden). volumeMode is the identity record's
-// mode ("flat"/"overlay"). Used by the cold FileOp path, which
+// mode ("flat"/"overlay"/"overlay-rw"). Used by the cold FileOp path, which
 // used to run `/bin/sh -c true` as a placeholder command just to reuse the
 // combined op — a full spawn+wait+group-kill cycle whose output nobody reads.
 // Read timeout is the file-op one (the mount is bounded guest-side work, no
@@ -1022,8 +1023,9 @@ func (c *Client) AsyncExec(command string, spec ExecSpec, installPackages bool, 
 
 // MountAndAsyncExec is the combined mount + async_exec call: it bind-mounts
 // the agent directory then starts the background command in a single vsock
-// round-trip. volumeMode is the identity record's mode ("flat"/"overlay").
-// Used on the cold/cross-agent async path to save one RTT.
+// round-trip. volumeMode is the identity record's mode
+// ("flat"/"overlay"/"overlay-rw"). Used on the cold/cross-agent async path
+// to save one RTT.
 // Returns exec_id and the warden's actually-mounted volume basename (see
 // MountAndExec) on success. An ExecSetupError also carries Mounted: the mount
 // succeeded even though the command did not start.

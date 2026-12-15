@@ -387,8 +387,9 @@ sandctl api sandfs save-template <sandfs_id> --name python-ml --version v1
 sandctl api sandfs freeze <sandfs_id> --off
 ```
 
-`save-template` (flat-mode SandFS only — an overlay rootfs is read-only and
-cannot be saved) snapshots the quiesced rootfs into the storage plane's
+`save-template` (flat-mode SandFS only — an overlay rootfs is read-only, and
+an `overlay-rw` writable upper is internal per-generation state) snapshots the
+quiesced rootfs into the storage plane's
 template store and registers the ref **as an overlay template** — the
 gateway forwards the request and the prov instance does the copy; the frozen
 rootfs becomes a read-only base shared by every SandFS created from it. The

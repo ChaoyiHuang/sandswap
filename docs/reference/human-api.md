@@ -240,7 +240,7 @@ curl -sS -X DELETE "$GW/human/agent/$AGENT" "${AUTH[@]}"
 | `name` | string | no | Defaults to `unnamed-sandfs`. |
 | `description` | string | no | Free-form description surfaced by `GET /agent/sandfs`. The codebase convention is ≤200 characters; the gateway does not reject longer values. |
 | `template` | string | yes | Template ref (e.g. `mysql:v1`). Must be a single reference token — no `/`, `\`, NUL or `..`, ≤ 256 chars; the same charset rule the storage plane applies is enforced at the gateway, so an impossible ref is a named `400` before any storage round trip. |
-| `mode` | string | yes | `flat` \| `overlay`. Required — not auto-detected. |
+| `mode` | string | yes | `flat` \| `overlay` \| `overlay-rw`. Required — not auto-detected. |
 | `vcpus` | uint32 | no | Minimum vCPUs the sandbox's VM must provide. `0` = no requirement (inherit the template's default, else any). Overrides the template default. |
 | `memory_mb` | uint64 | no | Minimum memory (MB) the sandbox's VM must provide. `0` = no requirement (inherit the template's default, else any). Overrides the template default. |
 
@@ -254,8 +254,12 @@ so a record can never be pinned into permanent `NO_AVAILABLE_SANDBOX`.
 
 `mode` determines the sandbox's package-installation policy, derived rather than
 per-request: **flat** mode retains ambient capabilities so OS package managers
-(apt/dpkg) work; **overlay** mode drops all capabilities (least privilege, no
-OS package installation). A flat SandFS is the template-BUILD environment:
+(apt/dpkg) work; **overlay-rw** also retains them and exposes a per-SandFS
+writable upper over the host read-only overlay (`<volume>/rootfs-upper`,
+merged by sandvmm) so OS packages install in place and exist only in that
+SandFS;
+**overlay** mode drops all capabilities (least privilege, no OS package
+installation). A flat SandFS is the template-BUILD environment:
 creating flat sandboxes and saving templates is an ops/admin workflow, and a
 flat sandbox handed to a tenant carries the 10-capability install profile
 inside that tenant's guest (see
@@ -264,7 +268,9 @@ effect). The flat build sandbox installs OS packages, and `save-template`
 freezes the result into a template that other sandboxes consume in **overlay**
 mode. **overlay** still supports installing language-specific packages
 without modifying the read-only file sections; any newly installed packages
-will be stored under /home/agent.
+will be stored under /home/agent. **overlay-rw** supports both OS and
+language packages; its writable upper is reset by a template swap (see the
+attach `home` policy below) and `save-template` does not support it.
 
 **Response** (`201`, `HumanCreateSandFSResponse`):
 
@@ -314,7 +320,7 @@ default 100 / max 1000, `cursor` continues after the previous page's last ID).
 | `description` | string | Operator-set description. |
 | `rootfs_path` | string | Host volume directory. |
 | `template` | string | Template ref (empty for a template-less legacy record). |
-| `mode` | string | `flat` \| `overlay` (omitted when empty). |
+| `mode` | string | `flat` \| `overlay` \| `overlay-rw` (omitted when empty). |
 | `min_vcpus` | uint32 | Minimum vCPUs (omitted when 0). |
 | `min_memory_mb` | uint64 | Minimum memory MB (omitted when 0). |
 | `created_at` | string | RFC 3339 timestamp. |
@@ -400,8 +406,10 @@ after the poll surfaces as an error naming it rather than a silent `204`.
 **Status codes:** `204`; `400` invalid id; `409 SANDFS_FROZEN` — the sandfs
 is frozen for template capture (the volume is the capture source; unfreeze
 it on the exec gateway first); `409 VOLUME_IDENTITY_MISMATCH`;
-`503` no prov instance connected, or the identity store could not be read
-(the frozen gate is never skipped on a read failure); `500` a terminal
+`503` no prov instance connected, the identity store could not be read (the
+frozen gate is never skipped on a read failure), or a concurrent
+attach/swap held the per-sandfs lifecycle lock past the delete's wait;
+`500` a terminal
 failure, including an unknown id (delete is not a silent no-op) and a failed
 ownership-key release; `401`/`403`.
 
@@ -468,17 +476,24 @@ no auto-pull is `422 TEMPLATE_NOT_FOUND`) and completes the record in one write
   archive kept.
 - `reset` — wiped.
 
-`workspace/` is never touched. `template_ref` obeys the ref charset rule (single
-token — no `/`, `\`, NUL or `..`; ≤ 256 chars).
+**`overlay-rw` is workspace-only**: `home` must be empty or `reset` (`keep`/
+`archive` are a named `400`), and the per-SandFS root upper is discarded and
+recreated with the template's stamp. This reset also applies when
+`template_ref` equals the current ref (a same-ref attach is a full reset, not
+a no-op). `/workspace` is never touched. `template_ref` obeys the ref charset
+rule (single token — no `/`, `\`, NUL or `..`; ≤ 256 chars).
 
 **Response** (`200`, `AttachTemplateResponse`): `{sandfs_id, template,
 status: "active", min_vcpus?, min_memory_mb?}` (min resources omitted when 0).
 
 **Status codes:** `200`; `400` invalid JSON, missing/invalid `template_ref`,
-invalid `home`, or a flat-mode sandfs; `404` unknown; `409` not detached (or
+invalid `home` (including `keep`/`archive` on an `overlay-rw` sandfs), or a
+flat-mode sandfs; `404` unknown; `409` not detached (or
 the record left `detached` during the attach — the storage swap landed, so
 re-attach once the status is stable); `409 VOLUME_IDENTITY_MISMATCH`; `422
-TEMPLATE_NOT_FOUND`; `503` no prov instance; `500` other failures; `401`/`403`.
+TEMPLATE_NOT_FOUND`; `503` no prov instance, or a concurrent lifecycle
+operation holds the per-sandfs lock past the attach's wait; `500` other
+failures; `401`/`403`.
 
 ```bash
 curl -sS -X POST "$GW/human/sandfs/$SF/attach-template" "${AUTH[@]}" \
@@ -498,9 +513,12 @@ the same clamped/echoed budget. `template_ref` obeys the ref charset rule,
 refused as a named `400` at the gateway before any storage round trip.
 
 **Status codes:** `200`/`202`; `400` invalid JSON, missing/invalid
-`template_ref`, invalid `home`, or a flat-mode sandfs; `404` unknown; `409` a
+`template_ref`, invalid `home` (including `keep`/`archive` on an `overlay-rw`
+sandfs), or a flat-mode sandfs; `404` unknown; `409` a
 deletion is in progress; `409 VOLUME_IDENTITY_MISMATCH`; `422
-TEMPLATE_NOT_FOUND`; `503` no prov instance; `500` other failures; `401`/`403`.
+TEMPLATE_NOT_FOUND`; `503` no prov instance, or a concurrent lifecycle
+operation holds the per-sandfs lock past the attach's wait; `500` other
+failures; `401`/`403`.
 
 ```bash
 curl -sS -X POST "$GW/human/sandfs/$SF/swap-template" "${AUTH[@]}" \
@@ -510,9 +528,11 @@ curl -sS -X POST "$GW/human/sandfs/$SF/swap-template" "${AUTH[@]}" \
 
 ### `POST /human/sandfs/{sandfs_id}/save-template` — save as local template
 
-Flat-mode SandFS only (the storage plane rejects an overlay volume because its
-rootfs is a read-only overlay). **Request** (`SaveAsTemplateRequest`, body limit
-1 MB):
+Flat-mode SandFS only. An `overlay` volume is rejected by the storage plane
+because its rootfs is read-only; an `overlay-rw` sandfs is refused by the
+gateway with `409` (its writable upper is an internal per-generation format
+that is never exported as an OCI layer). **Request** (`SaveAsTemplateRequest`,
+body limit 1 MB):
 
 | Field | Type | Required | Description |
 |-------|------|:--------:|-------------|
@@ -523,7 +543,8 @@ rootfs is a read-only overlay). **Request** (`SaveAsTemplateRequest`, body limit
 
 **Response** (`200`, `SaveAsTemplateResponse`): `{template_ref, path, size_kb}`.
 
-**The SandFS must be frozen first** (exec-plane ops:
+An `overlay-rw` sandfs is refused with HTTP `409` before the freeze check
+(`freeze` itself returns `409 SANDFS_FREEZE_UNSUPPORTED`). **The SandFS must be frozen first** (exec-plane ops:
 [freeze endpoint](ops-api.md#3-freeze-endpoint-template-capture)); an unfrozen
 save is refused with `409 FREEZE_REQUIRED`. The capture policy (private
 content never copied, credential denylist, readability) is the
@@ -532,7 +553,8 @@ content never copied, credential denylist, readability) is the
 **Status codes:** `200`; `400` invalid JSON, a missing `template_ref`, or a
 `template_ref` outside the ref charset rule (the gateway validates it before any
 storage round trip); `409` `SANDFS_NOT_ACTIVE` — the sandfs is not active (mid
-swap/deletion); `409` `FREEZE_REQUIRED` — the sandfs is not frozen; `409`
+swap/deletion); `409` an `overlay-rw` sandfs (refused unconditionally);
+`409` `FREEZE_REQUIRED` — the sandfs is not frozen; `409`
 `SAVE_IN_PROGRESS` — another capture holds the save lock; `409`
 `TEMPLATE_CREDENTIAL_DENIED` / `TEMPLATE_UNREADABLE` — the capture policy
 refused the rootfs and the body names the paths; `404` unknown sandfs; `502`

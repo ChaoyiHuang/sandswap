@@ -85,7 +85,7 @@ func validateVolumeEpoch(epoch string) error {
 type volumeStamp struct {
 	SandfsID   string
 	Generation string // volname fingerprint; "" = pre-generation stamp
-	Mode       string // "flat" | "overlay"; "" = stamped before the mode field
+	Mode       string // "flat" | "overlay" | "overlay-rw"; "" = stamped before the mode field
 	// VolumeEpoch is the random per-create identity from the sandfs record.
 	// Empty = a pre-epoch stamp (legacy/dev); a mount with an expected epoch
 	// refuses it.

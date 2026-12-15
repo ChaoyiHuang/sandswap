@@ -288,7 +288,11 @@ pub(crate) fn overlay_hot_busybox(root: &RootAnchor, logger: &Logger) -> Result<
 /// into the agent volume, whose /etc/resolv.conf is otherwise absent — the
 /// warden's own /etc/resolv.conf (set at boot) is not visible inside the
 /// chroot. Best-effort: any failure is logged and swallowed.
-pub(crate) async fn inject_guest_resolv_conf(root: &RootAnchor, logger: &Logger) {
+pub(crate) async fn inject_guest_resolv_conf(
+    root: &RootAnchor,
+    logger: &Logger,
+    force_bind: bool,
+) {
     let dns = crate::AGENT_CONFIG.net_dns.clone();
     if dns.is_empty() {
         // No warden.net_dns configured (offline VM) — leave the agent rootfs as
@@ -296,7 +300,7 @@ pub(crate) async fn inject_guest_resolv_conf(root: &RootAnchor, logger: &Logger)
         // stays in place.
         return;
     }
-    // `etc` sits in the agent's rootfs (flat mode): secure it against a
+    // `etc` sits in the agent's rootfs (flat mode only): secure it against a
     // planted symlink before anything is created or written beneath it.
     let etc_dir = match root.open_dir("etc", logger) {
         Some((_p, fd)) => RootAnchor { fd },
@@ -316,8 +320,19 @@ pub(crate) async fn inject_guest_resolv_conf(root: &RootAnchor, logger: &Logger)
     umount_verified(&path, Some(logger), &mut mounts);
     // O_NOFOLLOW write: a planted `etc/resolv.conf -> /…` symlink must never
     // turn into an arbitrary-path truncating write in the warden's namespace.
-    match etc_dir.write_file("resolv.conf", content.as_bytes(), logger) {
-        Ok(_f) => {
+    // overlay-rw: never write the node's DNS into the per-SandFS upper (it
+    // would persist in the tenant delta and be captured by any later
+    // inspection of the volume). Force the namespace-only bind fallback
+    // instead; a read-only overlay hits the same fallback via EROFS.
+    let write_res = if force_bind {
+        Err(std::io::Error::from_raw_os_error(libc::EROFS))
+    } else {
+        etc_dir
+            .write_file("resolv.conf", content.as_bytes(), logger)
+            .map(|_f| ())
+    };
+    match write_res {
+        Ok(()) => {
             debug!(
                 logger,
                 "inject_guest_resolv_conf: wrote {} (dns={:?})", path, dns
@@ -337,12 +352,12 @@ pub(crate) async fn inject_guest_resolv_conf(root: &RootAnchor, logger: &Logger)
             // same uid family) must not turn this into an arbitrary truncate.
             let write_tmp = || -> std::io::Result<()> {
                 use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
                 let mut f = std::fs::OpenOptions::new()
                     .create(true)
                     .write(true)
                     .truncate(true)
-                    .mode(0o600)
+                    .mode(0o644)
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(tmp_resolv)?;
                 if !f.metadata()?.file_type().is_file() {
@@ -351,6 +366,13 @@ pub(crate) async fn inject_guest_resolv_conf(root: &RootAnchor, logger: &Logger)
                         "not a regular file",
                     ));
                 }
+                // Every uid in the chroot must be able to read this bind:
+                // apt's sandboxed `_apt` method (uid 42) resolves hostnames
+                // in its own process, so a root-only 0600 file makes every
+                // package download fail with "Temporary failure resolving".
+                // 0644 is also what the writable-rootfs path leaves on
+                // /etc/resolv.conf.
+                f.set_permissions(PermissionsExt::from_mode(0o644))?;
                 f.write_all(content.as_bytes())?;
                 f.flush()
             };
@@ -892,6 +914,12 @@ pub(crate) fn setup_minimal_dev(
             stat::Mode::from_bits_truncate(mode),
             nix::sys::stat::makedev(maj as u64, min as u64),
         );
+        // mknod applies the process umask; _apt (which drops privileges) must
+        // be able to open /dev/null, so force the documented 0666 explicitly.
+        let _ = std::fs::set_permissions(
+            Path::new(&p),
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(mode),
+        );
     }
 
     // /dev/pts for ptys (needed by pty-based tools / shells).
@@ -1113,6 +1141,34 @@ pub(crate) fn harden_kernel_sysctls() -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Guest-local ping carve-out: allow gid 0 to create ICMP/ICMPv6 echo
+/// **datagram** sockets without CAP_NET_RAW. This is the kernel's narrow
+/// alternative to CAP_NET_RAW: raw sockets (source spoofing, sniffing,
+/// arbitrary packet construction) remain unavailable, the socket receives
+/// only replies to its own echo requests, and the host-side bridge INPUT
+/// allowlist (DNS only) still drops ICMP to host addresses. Per-netns: it
+/// affects this VM's network namespace only.
+pub(crate) const PING_GROUP_RANGE_PATH: &str = "/proc/sys/net/ipv4/ping_group_range";
+
+pub(crate) fn enable_ping_group_range_at(path: &Path) -> Result<()> {
+    fs::write(path, b"0 0\n")?;
+    let got = fs::read_to_string(path)?;
+    if got.trim() != "0 0" {
+        return Err(anyhow!(
+            "ping_group_range reads {:?} after write (want \"0 0\")",
+            got.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Best-effort: an absent sysctl means the kernel was built without ping
+/// sockets; the warden logs and continues (package installation does not
+/// depend on ICMP).
+pub(crate) fn enable_ping_group_range() -> Result<()> {
+    enable_ping_group_range_at(Path::new(PING_GROUP_RANGE_PATH))
 }
 
 /// Sub-paths (relative to the agent rootfs) unmounted by teardown_masked after

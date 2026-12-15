@@ -167,6 +167,16 @@ func TestFreezeRefusesOverlayAndLifecycleStates(t *testing.T) {
 		t.Fatalf("overlay freeze code = %v", err)
 	}
 
+	overlayRW, err := gw.reg.Store().CreateSandFS(gw.agentID, identity.CreateSandFSRequest{
+		Name: "ov-rw", Template: "test:v1", Mode: "overlay-rw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.execHandler.FreezeDirect(ctx, overlayRW.ID, true, false, ""); resilienceCode(t, err) != "SANDFS_FREEZE_UNSUPPORTED" {
+		t.Fatalf("overlay-rw freeze code = %v", err)
+	}
+
 	flat := createTestSandFS(t, gw, "freeze-detaching")
 	if err := gw.reg.Store().SetSandfsStatus(flat, identity.SandfsStatusDetaching); err != nil {
 		t.Fatal(err)

@@ -976,6 +976,9 @@ func (s *erroringStore) UpdateSandfsTemplate(sandfsID, templateRef string, vcpus
 func (s *erroringStore) CountSandFSByTemplate(templateRef string) (int, []string) {
 	return 0, nil
 }
+func (s *erroringStore) LockSandfsLifecycle(ctx context.Context, sandfsID string) (func(), error) {
+	return nil, errStore("not implemented")
+}
 
 type errStore string
 

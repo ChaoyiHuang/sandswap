@@ -124,6 +124,12 @@ func (o *Ops) SetVolumeAlias(name string) {
 	o.volumeAlias = name
 }
 
+// dirExists reports whether path is an existing directory.
+func dirExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
+}
+
 // volPathLocked resolves the volume directory (caller holds o.mu).
 func (o *Ops) volPathLocked(sandfsID string) string {
 	if o.volumeAlias != "" {
@@ -151,13 +157,20 @@ func (o *Ops) EnsureVolume(_ context.Context, sandfsID, mode, templateRef string
 	if err := os.MkdirAll(vol, 0o770); err != nil {
 		return nil, err
 	}
-	if mode == "overlay" {
+	if mode == "overlay" || mode == "overlay-rw" {
 		for _, d := range []string{"workspace", "home", "rootfs"} {
 			if err := os.MkdirAll(filepath.Join(vol, d), 0o770); err != nil {
 				return nil, err
 			}
 		}
 		_ = os.WriteFile(filepath.Join(vol, ".template"), []byte(templateRef), 0o644)
+		if mode == "overlay-rw" {
+			upper := filepath.Join(vol, "rootfs-upper")
+			if err := os.MkdirAll(upper, 0o770); err != nil {
+				return nil, err
+			}
+			_ = os.WriteFile(filepath.Join(upper, ".sandswap-template"), []byte(templateRef), 0o644)
+		}
 	}
 	return o.minResultLocked(&storage.EnsureResult{RootfsPath: vol, Pulled: o.ensurePulled}), nil
 }
@@ -252,7 +265,30 @@ func (o *Ops) SwapTemplate(_ context.Context, sandfsID, templateRef, homePolicy 
 		return nil, fmt.Errorf("storagetest: %s is not an overlay volume (no .template marker)", sandfsID)
 	}
 	if string(cur) == templateRef {
-		return o.minResultLocked(&storage.EnsureResult{RootfsPath: vol}), nil // idempotent
+		// Same ref: the marker does not move, but lifecycle retention still
+		// applies. overlay-rw always resets /home/agent and the writable
+		// upper; read-only overlay honors an explicit home=reset. Keep/archive
+		// stay no-ops here, matching the provisioner.
+		if homePolicy == storage.HomeReset {
+			if err := os.RemoveAll(filepath.Join(vol, "home")); err != nil {
+				return nil, err
+			}
+			if err := os.MkdirAll(filepath.Join(vol, "home"), 0o770); err != nil {
+				return nil, err
+			}
+		}
+		if upper := filepath.Join(vol, "rootfs-upper"); dirExists(upper) {
+			if err := os.RemoveAll(upper); err != nil {
+				return nil, err
+			}
+			if err := os.MkdirAll(upper, 0o770); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(filepath.Join(upper, ".sandswap-template"), []byte(templateRef), 0o644); err != nil {
+				return nil, err
+			}
+		}
+		return o.minResultLocked(&storage.EnsureResult{RootfsPath: vol}), nil
 	}
 	switch homePolicy {
 	case "", storage.HomeKeep:

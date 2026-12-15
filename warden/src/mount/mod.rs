@@ -22,7 +22,9 @@ mod tests;
 mod workspace;
 
 pub use boot::{general_mount, setup_busybox_source};
-pub(crate) use hardening::harden_kernel_sysctls;
+pub(crate) use hardening::{enable_ping_group_range, harden_kernel_sysctls};
+#[cfg(test)]
+pub(crate) use hardening::enable_ping_group_range_at;
 pub use workspace::mount_workspace;
 pub(crate) use anchor::RootAnchor;
 pub(crate) use workspace::{

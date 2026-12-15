@@ -197,3 +197,186 @@ mod tests {
             .contains("trailing"));
     }
 }
+
+/// Parsed `OP_SET_FS_OVERLAY` request body. Same framing discipline as
+/// `parse_set_fs_body`: every length is bounds-checked, the volume path is
+/// absolute with no `..`, and the alias obeys the one-component rule. The
+/// device worker still re-validates the volume dir against the share root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetFsOverlayRequest {
+    pub tag: String,
+    pub id: String,
+    pub volume_dir: String,
+    pub alias: String,
+}
+
+/// Parse the `OP_SET_FS_OVERLAY` body:
+///
+///   [u8 tag_len][tag][u8 id_len][id]
+///   [u16 volume_dir_len][volume_dir][u8 alias_len][alias]
+pub fn parse_set_fs_overlay_body(body: &[u8]) -> Result<SetFsOverlayRequest, String> {
+    let mut off = 0usize;
+
+    let tag_len = *body.get(off).ok_or("truncated body: missing tag_len")? as usize;
+    off += 1;
+    if tag_len == 0 || tag_len > MAX_TAG_LEN {
+        return Err(format!("invalid tag_len {tag_len}"));
+    }
+    let tag = body
+        .get(off..off + tag_len)
+        .ok_or("truncated body: tag")?
+        .to_vec();
+    let tag = String::from_utf8(tag).map_err(|_| "tag is not valid UTF-8")?;
+    off += tag_len;
+
+    let id_len = *body.get(off).ok_or("truncated body: missing id_len")? as usize;
+    off += 1;
+    if id_len == 0 || id_len > MAX_ID_LEN {
+        return Err(format!("invalid id_len {id_len}"));
+    }
+    let id = body
+        .get(off..off + id_len)
+        .ok_or("truncated body: id")?
+        .to_vec();
+    let id = String::from_utf8(id).map_err(|_| "id is not valid UTF-8")?;
+    off += id_len;
+
+    let len_hi = *body.get(off).ok_or("truncated body: volume_dir len")?;
+    let len_lo = *body.get(off + 1).ok_or("truncated body: volume_dir len")?;
+    let vlen = u16::from_be_bytes([len_hi, len_lo]) as usize;
+    off += 2;
+    if vlen == 0 || vlen > MAX_PATH_LEN {
+        return Err(format!("volume_dir length {vlen} out of 1..={MAX_PATH_LEN}"));
+    }
+    let volume_dir = body
+        .get(off..off + vlen)
+        .ok_or("truncated body: volume_dir")?
+        .to_vec();
+    let volume_dir = String::from_utf8(volume_dir).map_err(|_| "volume_dir is not valid UTF-8")?;
+    off += vlen;
+    if !volume_dir.starts_with('/') {
+        return Err("volume_dir is not absolute".into());
+    }
+    if volume_dir
+        .split('/')
+        .any(|c| c == "..")
+    {
+        return Err("volume_dir contains a '..' component".into());
+    }
+
+    let alias_len = *body
+        .get(off)
+        .ok_or("truncated body: missing alias_len")? as usize;
+    off += 1;
+    if alias_len == 0 || alias_len > MAX_ALIAS_LEN {
+        return Err(format!("invalid alias_len {alias_len}"));
+    }
+    let alias = body
+        .get(off..off + alias_len)
+        .ok_or("truncated body: alias")?
+        .to_vec();
+    let alias = String::from_utf8(alias).map_err(|_| "alias is not valid UTF-8")?;
+    off += alias_len;
+    if !virtiofsd::server::validate_alias(&alias) {
+        return Err(format!("invalid export alias {alias:?}"));
+    }
+
+    if off != body.len() {
+        return Err(format!(
+            "{} trailing bytes after alias",
+            body.len() - off
+        ));
+    }
+    Ok(SetFsOverlayRequest {
+        tag,
+        id,
+        volume_dir,
+        alias,
+    })
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    fn body(tag: &str, id: &str, vol: &str, alias: &str) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.push(tag.len() as u8);
+        b.extend_from_slice(tag.as_bytes());
+        b.push(id.len() as u8);
+        b.extend_from_slice(id.as_bytes());
+        b.extend_from_slice(&(vol.len() as u16).to_be_bytes());
+        b.extend_from_slice(vol.as_bytes());
+        b.push(alias.len() as u8);
+        b.extend_from_slice(alias.as_bytes());
+        b
+    }
+
+    #[test]
+    fn roundtrip() {
+        let b = body("sandswap", "fs0", "/var/sandswap/volumes/sf-a", "gen0");
+        let req = parse_set_fs_overlay_body(&b).expect("valid body");
+        assert_eq!(req.tag, "sandswap");
+        assert_eq!(req.id, "fs0");
+        assert_eq!(req.volume_dir, "/var/sandswap/volumes/sf-a");
+        assert_eq!(req.alias, "gen0");
+    }
+
+    #[test]
+    fn relative_or_dotdot_volume_is_refused() {
+        for vol in ["volumes/sf-a", "/var/../etc", "/v/../w"] {
+            let b = body("sandswap", "fs0", vol, "gen0");
+            assert!(
+                parse_set_fs_overlay_body(&b).is_err(),
+                "volume {vol:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_is_required_and_validated() {
+        for alias in ["", "..", "../x", "a/b", "bad name", &"x".repeat(65)] {
+            let b = body("sandswap", "fs0", "/v/a", alias);
+            assert!(
+                parse_set_fs_overlay_body(&b).is_err(),
+                "alias {alias:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn truncation_and_trailing_bytes_are_refused() {
+        let b = body("sandswap", "fs0", "/v/a", "gen0");
+        for cut in 0..b.len() {
+            assert!(
+                parse_set_fs_overlay_body(&b[..cut]).is_err(),
+                "truncated at {cut} must be refused"
+            );
+        }
+        let mut trailing = b;
+        trailing.push(0);
+        assert!(parse_set_fs_overlay_body(&trailing).is_err());
+    }
+
+    #[test]
+    fn fuzz_never_panics() {
+        let mut state: u64 = 0xfeed_face_cafe_beef;
+        for len in 0..2048usize {
+            let mut b = vec![0u8; len];
+            for x in b.iter_mut() {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *x = (state >> 33) as u8;
+            }
+            let _ = parse_set_fs_overlay_body(&b);
+        }
+        let base = body("sandswap", "fs0", "/v/a", "gen0");
+        for mask in 0..4096u32 {
+            let mut b = base.clone();
+            let idx = (mask as usize * 7) % b.len();
+            b[idx] ^= ((mask as u8) | 1).wrapping_add(7);
+            let _ = parse_set_fs_overlay_body(&b);
+        }
+    }
+}

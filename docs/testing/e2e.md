@@ -462,7 +462,20 @@ enforced read-only rootfs (writes blocked), `/workspace` and
 `/home/agent` writable, virtio-fs `allowed_dirs` confinement,
 cross-agent workspace isolation, environment variables.
 
-### 6.2 `cross-tenant-residue.sh` — residue channels across a switch
+### 6.2 `overlay-rw.sh` — writable upper (`overlay-rw`) battery
+
+Run `sudo bash e2e/overlay-rw.sh` · KVM. Validates the metadata-only create
+(`rootfs-upper/` + template stamp), system-path writes landing in the
+per-SandFS upper (the template lower stays untouched), `/workspace` and
+`/home/agent` semantics, cross-instance isolation and cold-remount
+persistence, workspace-only template swap (root upper and `/home/agent`
+reset, `/workspace` kept, including a same-ref re-attach), `freeze`/
+`save-template` refusals, base-template pinning, and — when
+`output/rootfs-ubuntu` exists — real `apt` install, reinstall over template
+lower files, remove/reinstall, and a larger `build-essential` install that
+survive a cold remount.
+
+### 6.3 `cross-tenant-residue.sh` — residue channels across a switch
 
 Run `sudo bash e2e/cross-tenant-residue.sh` · KVM. One tinyVM (pool
 forced to 1) serves agent A then agent B; kernel objects and tmpfs/proc/
@@ -473,7 +486,7 @@ uid-0 user keyring, `/dev/shm` tmpfs files, and the masked /proc +
 minimal /dev layout (kcore/kallsyms/keys read empty; mem/kmem/port never
 created).
 
-### 6.3 `share-root-gate.sh` — the share-root namespace gate
+### 6.4 `share-root-gate.sh` — the share-root namespace gate
 
 Run `sudo bash e2e/share-root-gate.sh` · KVM. The virtio-fs allow-list
 is a namespace control at the share root, not just a visibility filter:
@@ -483,7 +496,7 @@ path answers a real ENOENT (EIO would tell a guest a hidden name EXISTS
 — a cross-tenant name-existence oracle). The executable companion of
 [isolation §5.2](../how-it-works/isolation-and-swap.md#52-layer-2-sandvmm-and-the-virtio-fs-filter).
 
-### 6.4 `mount-identity-race.sh` — generation-bound mount identity
+### 6.5 `mount-identity-race.sh` — generation-bound mount identity
 
 Run `sudo bash e2e/mount-identity-race.sh` · KVM. A single-VM pool (every
 scenario must hit the SAME VM), driven directly through the VMM API
@@ -612,6 +625,10 @@ in-process virtio-fs shape (`chmod`/`chown`, `umask(0)`, `getrandom`/
 `tgkill`, `readlinkat`) is covered by pin tests in
 `virtio_fs_thread_rules` (`vmm/virtio-devices/src/seccomp_filters.rs`);
 the credential guard's `getresuid`/`getresgid` are on both filter layers.
+The `overlay-rw` copy-up fallback adds `pread64`/`pwrite64` (also pinned
+there and exercised by the enforce-mode `e2e/overlay-rw.sh` apt phase): the
+smoke battery does not copy up a lower file, so its audit window alone
+would not surface those calls.
 
 `log` remains the audit mode (a missed rule is logged and allowed);
 `false` is the explicit escape hatch. `process` (KillProcess) is rejected

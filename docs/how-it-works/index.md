@@ -14,7 +14,7 @@ each page also stands alone.
 2. **[Architecture](architecture.md)** — the components and their communication paths.
 3. **[Design Principles](design-principles.md)** — the invariants every change must preserve.
 4. **[Topologies](topologies.md)** — the deployment shapes: single-node to distributed, embedded vs boxout.
-5. **[SandFS](sandfs.md)** — the core abstraction: a persistent per-agent volume and its two modes (flat writable rootfs vs read-only overlay + writable workspace).
+5. **[SandFS](sandfs.md)** — the core abstraction: a persistent per-agent volume and its three modes (flat writable rootfs; read-only overlay + writable workspace; overlay-rw writable upper for in-SandFS package installs).
 6. **[Templates](templates.md)** — where rootfs templates live (local store + OCI registry) and how each mode consumes them.
 7. **[tinyVM Lifecycle](vm-lifecycle.md)** — tinyVM states, verified creation, recycle, re-adopt, crash teardown, and the warden countdown.
 8. **[Isolation and Swap](isolation-and-swap.md)** — time-sharing one tinyVM across SandFS: the swap machinery and the strong-isolation guarantees behind it.

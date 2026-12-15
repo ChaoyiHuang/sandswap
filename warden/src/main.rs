@@ -213,6 +213,16 @@ async fn real_main(predropped: bool) -> std::result::Result<(), Box<dyn std::err
             e
         })?;
 
+        // Guest-local ping carve-out (gid 0, ICMP echo datagrams only): the
+        // Install exec profile deliberately withholds CAP_NET_RAW, so without
+        // this the agent cannot use ping even as guest root. This does not
+        // grant raw sockets and does not bypass the host's bridge INPUT
+        // allowlist. Best-effort: a kernel without ping sockets has no
+        // sysctl and package installation is unaffected.
+        if let Err(e) = mount::enable_ping_group_range() {
+            warn!(logger, "guest ping group range not enabled: {}", e);
+        }
+
         // Pin the warden out of the OOM killer's victim set. PID 1 is already
         // exempt from selection (is_global_init), so this is belt-and-braces:
         // it makes the guarantee explicit and survives any future non-init

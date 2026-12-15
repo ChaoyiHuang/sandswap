@@ -402,8 +402,8 @@ func (p *Provisioner) EnsureVolume(ctx context.Context, sandfsID, mode, template
 	if err := ValidateSandfsID(sandfsID); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
-	if mode != "flat" && mode != "overlay" {
-		return nil, fmt.Errorf("%w: mode must be \"flat\" or \"overlay\" (got %q)", ErrInvalidArgument, mode)
+	if mode != "flat" && mode != "overlay" && mode != "overlay-rw" {
+		return nil, fmt.Errorf("%w: mode must be \"flat\", \"overlay\" or \"overlay-rw\" (got %q)", ErrInvalidArgument, mode)
 	}
 	if err := ValidateTemplateRef(templateRef); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
@@ -488,6 +488,20 @@ func (p *Provisioner) EnsureVolume(ctx context.Context, sandfsID, mode, template
 				slog.Warn("provision: cleared a provisioning marker beside a valid identity stamp (tenant-planted or interrupted finalize)",
 					"sandfsID", sandfsID, "volume", volumeLogRef(volPath))
 			}
+			// overlay-rw: heal a missing or stale writable upper before
+			// declaring the volume complete. The upper is stamped with the
+			// volume's ACTUAL .template marker (not this call's requested
+			// ref): a create retry must never re-seed, and a mismatched upper
+			// is reset by ensureRootUpper.
+			if st.Mode == "overlay-rw" {
+				refData, ok, merr := sandfs.ReadMarkerFile(filepath.Join(volPath, ".template"))
+				if merr != nil || !ok {
+					return nil, fmt.Errorf("%w: overlay-rw volume %s has no readable .template marker: %v", ErrVolumeIdentityMismatch, volPath, merr)
+				}
+				if err := p.ensureRootUpper(ctx, volPath, strings.TrimSpace(string(refData))); err != nil {
+					return nil, err
+				}
+			}
 			// An existing complete volume is never re-seeded, whatever ref
 			// this call names: a create retry is a true no-op, and a
 			// different-ref re-ensure cannot mix a second template's content
@@ -545,13 +559,21 @@ func (p *Provisioner) EnsureVolume(ctx context.Context, sandfsID, mode, template
 	switch mode {
 	case "flat":
 		rootfsPath, pulled, err = p.createFromFlatTemplate(ctx, volPath, templateRef)
-	case "overlay":
+	case "overlay", "overlay-rw":
 		rootfsPath, pulled, err = p.createFromOverlayTemplate(ctx, volPath, templateRef)
 	}
 	if err != nil {
 		// Leave the partial tree (marker present) so a retry self-heals; the
 		// CALLER's failure path may also RemoveAll — both are safe.
 		return nil, fmt.Errorf("create sandfs: %w", err)
+	}
+	// overlay-rw adds a per-SandFS writable upper on top of the read-only
+	// overlay lower. It is created (and stamped with the template ref) here so
+	// a crash/retry converges before the volume is stamped complete.
+	if mode == "overlay-rw" {
+		if err := p.ensureRootUpper(ctx, volPath, templateRef); err != nil {
+			return nil, fmt.Errorf("create sandfs: %w", err)
+		}
 	}
 
 	if p.testHookEnsureVolumeSeeded != nil {
@@ -928,9 +950,34 @@ func (p *Provisioner) SwapTemplate(ctx context.Context, sandfsID, templateRef, h
 		return nil, err
 	}
 	// Content-rewriting op: the same ownership proof as deletion (a swap on a
-	// mis-renamed directory would move another tenant's /home aside).
-	if err := p.requireStampOwnership(volPath, sandfsID, "swap template", "overlay"); err != nil {
+	// mis-renamed directory would move another tenant's /home aside). The
+	// stamp's mode is checked immediately below: both read-only overlay and
+	// writable overlay-rw volumes carry a .template marker, but only
+	// overlay-rw carries the per-generation root upper that must be reset.
+	if err := p.requireStampOwnership(volPath, sandfsID, "swap template", ""); err != nil {
 		return nil, err
+	}
+	st, ok, serr := readVolumeStamp(volPath)
+	if serr != nil {
+		return nil, fmt.Errorf("%w: read volume stamp under %s: %v", ErrVolumeIdentityMismatch, volPath, serr)
+	}
+	if !ok || (st.Mode != "overlay" && st.Mode != "overlay-rw") {
+		// Keep the layout-binding class: a swap steered at a flat (or
+		// unstamped) volume is exactly the mis-attach requireStampOwnership
+		// refuses, and callers classify on this sentinel.
+		return nil, fmt.Errorf("%w: %s is not an overlay or overlay-rw volume (stamped mode %q)", ErrVolumeIdentityMismatch, sandfsID, st.Mode)
+	}
+	isOverlayRW := st.Mode == "overlay-rw"
+	if isOverlayRW {
+		// Workspace-only retention: the root upper and /home/agent are
+		// discarded, only /workspace survives. The gateway forces this; the
+		// provisioner enforces it again on its own side.
+		if homePolicy == "" {
+			homePolicy = HomeReset
+		}
+		if homePolicy != HomeReset {
+			return nil, fmt.Errorf("%w: overlay-rw requires home policy %q (workspace-only retention; got %q)", ErrInvalidArgument, HomeReset, homePolicy)
+		}
 	}
 
 	// Overlay volumes only: the .template marker is the swap target (a flat
@@ -945,7 +992,29 @@ func (p *Provisioner) SwapTemplate(ctx context.Context, sandfsID, templateRef, h
 		return nil, fmt.Errorf("%w: %s has a non-regular .template marker — refusing to treat it as an overlay volume", ErrInvalidArgument, sandfsID)
 	}
 	if strings.TrimSpace(string(cur)) == templateRef {
-		// Idempotent re-issue of the same ref: nothing to move.
+		// Same ref: the marker does not move, but the retention policy still
+		// applies. overlay-rw is workspace-only on EVERY attach: discard the
+		// writable upper and /home/agent. The record is detached here, so no
+		// exec can be using them; a crash-retry simply resets the already-empty
+		// generation again. Read-only overlay honors an explicit home=reset;
+		// keep/archive stay no-ops so a retry of an interrupted attach cannot
+		// drop a previously archived home.
+		if isOverlayRW {
+			if _, err := p.stashRootUpper(ctx, volPath); err != nil {
+				return nil, err
+			}
+			if err := p.applyHomePolicy(ctx, volPath, homePolicy); err != nil {
+				return nil, err
+			}
+			if err := p.ensureRootUpper(ctx, volPath, templateRef); err != nil {
+				return nil, fmt.Errorf("reset root upper for %s: %w", templateRef, err)
+			}
+			p.cleanupRootUpperStashes(ctx, volPath)
+		} else if homePolicy == HomeReset {
+			if err := p.applyHomePolicy(ctx, volPath, homePolicy); err != nil {
+				return nil, err
+			}
+		}
 		reply, rerr := p.replyRootfsPath(volPath)
 		if rerr != nil {
 			return nil, rerr
@@ -978,6 +1047,16 @@ func (p *Provisioner) SwapTemplate(ctx context.Context, sandfsID, templateRef, h
 		return nil, fmt.Errorf("%w: overlay %s source missing (template deleted?)", ErrTemplateNotFound, templateRef)
 	}
 
+	// overlay-rw: stash the old generation's writable upper before the marker
+	// moves. Stashes are removed only after the new marker and a fresh,
+	// correctly stamped upper are in place; a crash in between leaves an
+	// obvious recovery state instead of serving old packages on a new template.
+	if isOverlayRW {
+		if _, err := p.stashRootUpper(ctx, volPath); err != nil {
+			return nil, err
+		}
+	}
+
 	// /home policy: keep (nothing), archive (rename + fresh home, keep only
 	// the newest archive), reset (wipe + fresh home).
 	if err := p.applyHomePolicy(ctx, volPath, homePolicy); err != nil {
@@ -989,6 +1068,15 @@ func (p *Provisioner) SwapTemplate(ctx context.Context, sandfsID, templateRef, h
 	// the volume serves the new template.
 	if err := writeTemplateMarker(volPath, templateRef); err != nil {
 		return nil, err
+	}
+	if isOverlayRW {
+		if err := p.ensureRootUpper(ctx, volPath, templateRef); err != nil {
+			return nil, fmt.Errorf("recreate root upper for %s: %w", templateRef, err)
+		}
+		// The swap is committed at this point: stale stashes (including this
+		// attempt's) are garbage, but a cleanup failure must not turn a
+		// successful attach into an error. The next swap/delete retries.
+		p.cleanupRootUpperStashes(ctx, volPath)
 	}
 
 	reply, err := p.replyRootfsPath(volPath)
@@ -1236,13 +1324,14 @@ func (p *Provisioner) scanTemplateInUse(ctx context.Context, templateRef string)
 			// or not its signature verifies. A verified claim is the storage plane's
 			// own record. An unverified one is attacker-chosen — but it can
 			// only unpin THIS volume: every other volume is classified on its
-			// own stamp, so a live overlay volume anywhere else still pins the
-			// ref, and a volume whose stamp fails verification cannot be
-			// mounted as an overlay anyway. Treating it conservatively instead
-			// let one planted stamp (and, after a guest-kernel rewrite, even an
-			// authentic flat volume) block the template's deletion forever.
+			// own stamp, so a live overlay/overlay-rw volume anywhere else
+			// still pins the ref, and a volume whose stamp fails verification
+			// cannot be mounted as an overlay anyway. Treating it
+			// conservatively instead let one planted stamp (and, after a
+			// guest-kernel rewrite, even an authentic flat volume) block the
+			// template's deletion forever.
 			volPath := filepath.Join(p.VolRoot, id)
-			if st, ok, serr := readVolumeStamp(volPath); serr == nil && ok && st.Mode != "" && st.Mode != "overlay" {
+			if st, ok, serr := readVolumeStamp(volPath); serr == nil && ok && st.Mode != "" && st.Mode != "overlay" && st.Mode != "overlay-rw" {
 				return
 			}
 			mu.Lock()
@@ -1391,4 +1480,116 @@ func (p *Provisioner) createFromOverlayTemplate(ctx context.Context, volPath, te
 		return "", false, fmt.Errorf("chmod .template marker: %w", err)
 	}
 	return volPath, pulled, nil
+}
+
+// Root-upper layout for overlay-rw. The directory is the per-SandFS writable
+// delta; the stamp binds it to the template generation currently named by
+// .template. The VMM refuses to activate an upper whose stamp disagrees with
+// the volume marker, so a crash between the marker rewrite and the upper
+// recreation can never serve old packages on a new template.
+const (
+	rootUpperDirName   = "rootfs-upper"
+	rootUpperStampName = ".sandswap-template"
+)
+
+// ensureRootUpper creates (or heals) <vol>/rootfs-upper for templateRef:
+//   - absent: create with the volume's setgid shared-group shape and stamp it;
+//   - present with the matching stamp: leave it untouched;
+//   - present with a missing/mismatched stamp (crash or tampering): reset it.
+func (p *Provisioner) ensureRootUpper(ctx context.Context, volPath, templateRef string) error {
+	upper := filepath.Join(volPath, rootUpperDirName)
+	stampPath := filepath.Join(upper, rootUpperStampName)
+	fi, err := os.Lstat(upper)
+	switch {
+	case err == nil:
+		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("root upper %s is not a real directory", upper)
+		}
+		data, ok, rerr := sandfs.ReadMarkerFile(stampPath)
+		if rerr == nil && ok && strings.TrimSpace(string(data)) == templateRef {
+			if cerr := os.Chmod(upper, 0o2770|os.ModeSetgid); cerr != nil {
+				return fmt.Errorf("chmod root upper %s: %w", upper, cerr)
+			}
+			return nil
+		}
+		slog.Warn("provision: resetting root upper with a missing or mismatched template stamp",
+			"volume", volumeLogRef(volPath), "template", templateRef)
+		if _, rerr := removeAllOrRename(ctx, upper); rerr != nil {
+			return fmt.Errorf("reset root upper %s: %w", upper, rerr)
+		}
+	case !os.IsNotExist(err):
+		return fmt.Errorf("lstat root upper %s: %w", upper, err)
+	}
+	if err := os.MkdirAll(upper, 0o770); err != nil {
+		return fmt.Errorf("mkdir root upper %s: %w", upper, err)
+	}
+	if err := os.Chmod(upper, 0o2770|os.ModeSetgid); err != nil {
+		return fmt.Errorf("chmod root upper %s: %w", upper, err)
+	}
+	// Publish the stamp atomically: the VMM must never read a half-written
+	// template ref. 0644 matches .template and is readable by sandvmm's
+	// shared group; the upper itself stays group-writable for the FUSE
+	// daemon.
+	tmp := filepath.Join(upper, fmt.Sprintf(".stamp.tmp-%d", os.Getpid()))
+	if err := os.WriteFile(tmp, []byte(templateRef), 0o644); err != nil {
+		return fmt.Errorf("write root upper stamp: %w", err)
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("chmod root upper stamp: %w", err)
+	}
+	if err := os.Rename(tmp, stampPath); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("publish root upper stamp: %w", err)
+	}
+	return nil
+}
+
+// rootUpperStashPrefix names a swapped-out root upper. A failed swap leaves
+// the directory behind (the old installs are recoverable only by an operator;
+// the contract itself discards them), so successful swaps sweep every stash,
+// not just the one this attempt created.
+const rootUpperStashPrefix = ".rootfs-upper.pre-swap-"
+
+// cleanupRootUpperStashes removes every stashed pre-swap upper for the volume.
+// Best-effort by design: it runs after the swap has committed, so a removal
+// failure must not report the attach as failed; the next swap or the volume
+// delete retries it.
+func (p *Provisioner) cleanupRootUpperStashes(ctx context.Context, volPath string) {
+	entries, err := os.ReadDir(volPath)
+	if err != nil {
+		slog.Warn("provision: list volume for stale root upper stashes", "volume", volumeLogRef(volPath), "error", err)
+		return
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), rootUpperStashPrefix) {
+			continue
+		}
+		if _, err := removeAllOrRename(ctx, filepath.Join(volPath, e.Name())); err != nil {
+			slog.Warn("provision: stale root upper stash left behind", "volume", volumeLogRef(volPath), "stash", e.Name(), "error", err)
+		}
+	}
+}
+
+// stashRootUpper moves the current upper aside for a template swap. The
+// caller recreates the upper only after .template moves; every stash is
+// deleted after that. Returns "" when the volume has no upper (a retry of an
+// interrupted swap).
+func (p *Provisioner) stashRootUpper(ctx context.Context, volPath string) (string, error) {
+	upper := filepath.Join(volPath, rootUpperDirName)
+	fi, err := os.Lstat(upper)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("lstat root upper %s: %w", upper, err)
+	}
+	if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("root upper %s is not a real directory", upper)
+	}
+	aside := filepath.Join(volPath, fmt.Sprintf("%s%d", rootUpperStashPrefix, time.Now().UnixNano()))
+	if err := os.Rename(upper, aside); err != nil {
+		return "", fmt.Errorf("stash root upper %s: %w", upper, err)
+	}
+	return aside, nil
 }

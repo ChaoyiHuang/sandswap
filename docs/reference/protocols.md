@@ -176,7 +176,8 @@ Field semantics:
   `-max-background-lease-sec` cap before sending. Ignored for sync execs,
   which use the default sticky window.
 - `install_packages` — retained on the wire for compatibility; the gateway
-  fills it from the sandfs mode (flat → true, overlay → false).
+  fills it from the sandfs mode (flat or overlay-rw → true, overlay →
+  false).
 - `argv` / `env` / `cwd` — optional exec extras. `argv` and `command` are
   mutually exclusive; the node re-validates and encodes them into the warden
   frame's appended fields (field-layout table below). API semantics:
@@ -195,9 +196,10 @@ Field semantics:
   anything at the marker path (in flat mode the volume root is the agent's
   chroot root, so a marker there is agent-written data, not storage
   truth).
-- `volume_mode` — the identity record's volume mode (`flat`/`overlay`). The
-  node and the warden mount by THIS value; neither probes the volume's
-  layout. A flat record with a template ref, an overlay record without one,
+- `volume_mode` — the identity record's volume mode
+  (`flat`/`overlay`/`overlay-rw`). The node and the warden mount by THIS
+  value; neither probes the volume's layout. A flat record with a template
+  ref, an overlay or overlay-rw record without one,
   an empty mode, or an unknown value is refused before any mount or filter
   swap. Flat volumes are agent-writable, so the probe is exactly the class
   this field removes: a planted `rootfs/` directory must not be able to
@@ -224,7 +226,7 @@ re-signs it).
 
 | Action | Fields | Purpose |
 |--------|--------|---------|
-| `EnsureVolume` | `sandfs_id`, `mode` (`flat`/`overlay`), `template_ref` | Idempotently materialize a volume (mkdir + shared-group layout; seed by mode; auto-pull a missing ref when a registry is configured). A `.provisioning` marker with no signed identity stamp makes a killed run self-healing on retry; a marker beside a valid signed stamp is tenant debris and is cleared without wiping the volume. Returns the volume path and the template's declared min resources. |
+| `EnsureVolume` | `sandfs_id`, `mode` (`flat`/`overlay`/`overlay-rw`), `template_ref` | Idempotently materialize a volume (mkdir + shared-group layout; seed by mode; auto-pull a missing ref when a registry is configured). A `.provisioning` marker with no signed identity stamp makes a killed run self-healing on retry; a marker beside a valid signed stamp is tenant debris and is cleared without wiping the volume. Returns the volume path and the template's declared min resources. |
 | `DeleteVolume` | `sandfs_id` | Remove the volume directory. ENOENT = success. The gateway orchestrates the unmount sweep + overlay cleanup over exec-role connections first. |
 | `PullTemplate` | `template_ref`, `mode` (empty = overlay) | Registry → local template store. |
 | `PushTemplate` | `template_ref`, `mode` (empty = auto-detect overlay-then-flat) | Local store → registry. |
@@ -338,12 +340,12 @@ op's ABI:
 
 | Op | Fields (index order) |
 |----|----------------------|
-| `OP_MOUNT_AND_EXEC` | 0 `mount_identity` (this generation's export alias, one component `[A-Za-z0-9._-]{1,64}`), 1 `mount_point` (must be exactly `/mnt/rootfs`), 2 `fs_type` (ignored), 3 `command` (empty = mount-only only when 7–9 are also empty), 4 `timeout_ms` (ASCII), 5 `install_packages` (`"1"` = true), 6 `volume_mode` (`flat`/`overlay`, from the identity record; empty/unknown is refused), 7 `env`, 8 `cwd`, 9 `argv` |
+| `OP_MOUNT_AND_EXEC` | 0 `mount_identity` (this generation's export alias, one component `[A-Za-z0-9._-]{1,64}`), 1 `mount_point` (must be exactly `/mnt/rootfs`), 2 `fs_type` (ignored), 3 `command` (empty = mount-only only when 7–9 are also empty), 4 `timeout_ms` (ASCII), 5 `install_packages` (`"1"` = true), 6 `volume_mode` (`flat`/`overlay`/`overlay-rw`, from the identity record; empty/unknown is refused), 7 `env`, 8 `cwd`, 9 `argv` |
 | `OP_UNMOUNT` | 0 `mount_point` (must be exactly `/mnt/rootfs`), 1 `mount_identity` (empty only with `forced`), 2 `forced` (`"1"` = tear down without an identity match; reserved for re-adopt/dirty cleanup of a non-selectable VM) |
 | `OP_EXEC` | 0 `command`, 1 `timeout_ms` (ASCII), 2 `install_packages`, 3 mounted-volume identity, 4 `env`, 5 `cwd`, 6 `argv` |
 | `OP_MEM_STATS` | none |
 | `OP_ASYNC_EXEC` | 0 `command`, 1 `install_packages`, 2 mounted-volume identity, 3 `env`, 4 `cwd`, 5 `argv` |
-| `OP_MOUNT_AND_ASYNC_EXEC` | 0 `mount_identity` (alias, as above), 1 `mount_point`, 2 `fs_type`, 3 `command`, 4 `install_packages`, 5 `volume_mode` (`flat`/`overlay`), 6 `env`, 7 `cwd`, 8 `argv` |
+| `OP_MOUNT_AND_ASYNC_EXEC` | 0 `mount_identity` (alias, as above), 1 `mount_point`, 2 `fs_type`, 3 `command`, 4 `install_packages`, 5 `volume_mode` (`flat`/`overlay`/`overlay-rw`), 6 `env`, 7 `cwd`, 8 `argv` |
 | `OP_STATUS_EXEC` | 0 `exec_id` |
 | `OP_KILL_EXEC` | 0 `exec_id` |
 | `OP_FILE` | 0 `sub_op` (one byte), 1 `path`, then sub-op fields; 5 mounted-volume identity |
@@ -656,9 +658,10 @@ response: [u8 version][u8 op][u8 status][u8 reserved=0][u32 body_len] body...
 ```
 
 - Version: `1` (`RAW_PROTO_VERSION`). Ops: `0 = PING` (empty body),
-  `1 = SET_FS`. The alias field is part of the version-1 layout; sandlot
-  and sandvmm are deployed together and there is no constant-alias
-  fallback.
+  `1 = SET_FS`, `2 = SET_FS_OVERLAY` (SET_FS plus the writable upper
+  backend for an `overlay-rw` volume). The alias field is part of the
+  version-1 layout; sandlot and sandvmm are deployed together and there is
+  no constant-alias fallback.
 - `SET_FS` body: `[u8 tag_len][tag][u8 id_len][id][u16 n_paths]` + per
   path `[u16 len][bytes]` + `[u8 alias_len][alias]`. `n_paths = 0` is the
   clear-whitelist request and carries an empty alias; a non-empty list
@@ -666,6 +669,17 @@ response: [u8 version][u8 op][u8 status][u8 reserved=0][u32 body_len] body...
   becomes the guest-visible root name for that generation. The VMM refuses
   an alias equal to the previous non-empty generation's. Every path must
   be absolute.
+- `SET_FS_OVERLAY` body: `[u8 tag_len][tag][u8 id_len][id]` +
+  `[u16 volume_dir_len][volume_dir][u8 alias_len][alias]`. The volume dir is
+  the tenant volume (absolute, no `..`); the VMM derives
+  `<volume_dir>/rootfs` (read-only lower) and `<volume_dir>/rootfs-upper`
+  (writable upper). It opens the upper and checks its `.sandswap-template`
+  stamp against `<volume_dir>/.template` before taking the root-filter lock.
+  Under that lock, activation re-reads the marker (a stamp that changed
+  since preparation is refused), revokes the previous tenant's handles and
+  node ids, and publishes the backend and the allow-list swap as one
+  change. The device worker requires `volume_dir` to equal the single
+  `allowed_dirs` entry.
 - Caps: `tag` 1..32 bytes, `id` 1..64 bytes, `n_paths ≤ 8`, per-path
   1..4,095 bytes (`PATH_MAX−1`), request body **51,200** bytes (== the
   HTTP path's payload cap), response body **1,024** bytes (the error

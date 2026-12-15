@@ -41,6 +41,7 @@ use virtiofsd::{
         self, read_only::PassthroughFsRo, xattrmap::XattrMap, CachePolicy, MigrationOnError,
         PassthroughFs,
     },
+    sandswapfs::SandswapFs,
     server::Server,
     Error as VhostUserFsError,
 };
@@ -738,19 +739,49 @@ impl EpollHelperHandler for FsEpollHandler {
                         continue;
                     }
                     let alias = event.backendfs_config.alias.as_deref();
-                    let ret = self
-                        .server
-                        .update_filter_cancellable(&allowed_dirs, alias, Some(&event.cancel))
-                        .map_err(|e| {
-                            // A failed whitelist swap means the previous
-                            // filter stays in place — the caller gets an
-                            // error carrying this Display (the reuse
-                            // tripwire refusal is a NAMED outcome, not a
-                            // generic failure). This is the isolation
-                            // boundary, so log at error level.
-                            error!("Failed to update filter: {:?}", e);
-                            e.to_string()
-                        });
+                    // The writable upper backend and the filter must name the
+                    // SAME volume: a mismatch would export one volume while
+                    // merging another volume's upper onto its rootfs.
+                    if let Some(ov) = event.backendfs_config.overlay.as_ref() {
+                        if allowed_dirs.len() != 1 || allowed_dirs[0] != ov.volume_dir {
+                            let _ = event.tx.send(Err(
+                                "overlay volume_dir must equal the single allowed_dirs entry"
+                                    .into(),
+                            ));
+                            continue;
+                        }
+                    }
+                    let ret = match event.backendfs_config.overlay.as_ref() {
+                        Some(ov) => self
+                            .server
+                            .update_filter_with_overlay_cancellable(
+                                &allowed_dirs,
+                                alias,
+                                std::path::Path::new(&ov.volume_dir),
+                                Some(&event.cancel),
+                            )
+                            .map_err(|e| {
+                                error!("Failed to update filter with overlay: {:?}", e);
+                                e.to_string()
+                            }),
+                        None => self
+                            .server
+                            .update_filter_cancellable(
+                                &allowed_dirs,
+                                alias,
+                                Some(&event.cancel),
+                            )
+                            .map_err(|e| {
+                                // A failed whitelist swap means the previous
+                                // filter stays in place — the caller gets an
+                                // error carrying this Display (the reuse
+                                // tripwire refusal is a NAMED outcome, not a
+                                // generic failure). This is the isolation
+                                // boundary, so log at error level.
+                                error!("Failed to update filter: {:?}", e);
+                                e.to_string()
+                            }),
+                    };
                     let _ = event.tx.send(ret);
                 }
             }
@@ -765,7 +796,19 @@ impl EpollHelperHandler for FsEpollHandler {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Per-attach activation of the Sandswap writable upper overlay. The volume
+/// directory is the tenant volume (a direct child of the share root); the VMM
+/// derives `<volume_dir>/rootfs` (read-only lower) and
+/// `<volume_dir>/rootfs-upper` (writable upper), verifies the upper's template
+/// stamp against `<volume_dir>/.template`, and activates the two-layer merge
+/// atomically with the allow-list swap.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OverlayFsConfig {
+    #[serde(default)]
+    pub volume_dir: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct BackendFsConfig {
     #[serde(default)]
     pub shared_dir: String,
@@ -811,6 +854,15 @@ pub struct BackendFsConfig {
     /// absent/empty means the deny-all (cleared) state.
     #[serde(default)]
     pub alias: Option<String>,
+    /// Non-None activates the Sandswap writable upper (`overlay-rw`) backend
+    /// for this set-fs generation. Same-release components only.
+    ///
+    /// Raw-protocol-only: a plain JSON `vm.set-fs` must never be able to
+    /// enable the overlay path (which would expose the private upper instead
+    /// of the merged view). Only the `OP_SET_FS_OVERLAY` handler sets this
+    /// field after decoding the dedicated raw body.
+    #[serde(skip)]
+    pub overlay: Option<OverlayFsConfig>,
 }
 
 impl Default for BackendFsConfig {
@@ -832,6 +884,7 @@ impl Default for BackendFsConfig {
             security_label: false,
             allowed_dirs: default_fsconfig_allowed_dirs(),
             alias: None,
+            overlay: None,
         }
     }
 }
@@ -842,6 +895,10 @@ unsafe impl ByteValued for VirtioFsConfig {}
 enum ServerType {
     PassthroughFs(Server<PassthroughFs>),
     PassthroughFsRo(Server<PassthroughFsRo>),
+    /// Writeable volumes use the Sandswap router: read-only overlay/flat
+    /// tenants pass straight through; `overlay-rw` activates the two-layer
+    /// writable upper backend per attach.
+    SandswapFs(Server<SandswapFs>),
 }
 
 #[must_use]
@@ -869,6 +926,7 @@ macro_rules! forward_to_server {
         match $self {
             ServerType::PassthroughFs(server) => server.$method($($args),*),
             ServerType::PassthroughFsRo(server) => server.$method($($args),*),
+            ServerType::SandswapFs(server) => server.$method($($args),*),
         }
     };
 }
@@ -926,6 +984,30 @@ impl ServerType {
             alias: Option<&str>,
             cancel: Option<&AtomicBool>
         ) -> virtiofsd::Result<()>
+    }
+
+    /// Install the allow-list AND activate the writable upper backend in one
+    /// critical section. Only the SandswapFs router implements the backend;
+    /// any other variant (a read-only device) fails closed.
+    fn update_filter_with_overlay_cancellable(
+        &self,
+        whitelist: &[String],
+        alias: Option<&str>,
+        overlay_dir: &std::path::Path,
+        cancel: Option<&AtomicBool>,
+    ) -> virtiofsd::Result<()> {
+        match self {
+            ServerType::SandswapFs(server) => server
+                .update_filter_with_overlay_cancellable(
+                    whitelist,
+                    alias,
+                    overlay_dir,
+                    cancel,
+                ),
+            _ => Err(virtiofsd::Error::InvalidFilter(anyhow!(
+                "overlay activation requires the sandswapfs backend"
+            ))),
+        }
     }
 
     impl_forward_method! {
@@ -1175,17 +1257,18 @@ impl Fs {
             }
             Ok(Arc::new(ServerType::PassthroughFsRo(server)))
         } else {
-            let fs = PassthroughFs::new(fs_cfg).map_err(|e| {
+            let inner = PassthroughFs::new(fs_cfg).map_err(|e| {
                 ActivateError::ActivateVirtioFs(io::Error::other(format!(
                     "Failed to create internal filesystem representation: {e:?}",
                 )))
             })?;
+            let fs = SandswapFs::new(inner);
             let mut server = Server::new(fs, &allowed_dirs, alias.as_deref())
                 .map_err(ActivateError::InvalidServerConfig)?;
             if let Some(hook) = destroy_hook {
                 server.set_destroy_hook(hook);
             }
-            Ok(Arc::new(ServerType::PassthroughFs(server)))
+            Ok(Arc::new(ServerType::SandswapFs(server)))
         }
     }
 
@@ -1658,5 +1741,30 @@ mod tests {
         assert!(!fs_event_cancelled(&cancel));
         cancel.store(true, Ordering::Relaxed);
         assert!(fs_event_cancelled(&cancel));
+    }
+
+    #[test]
+    fn json_config_cannot_enable_the_overlay_backend() {
+        // A plain vm.set-fs JSON body must not be able to activate the
+        // private upper; only the raw OP_SET_FS_OVERLAY handler sets this
+        // field programmatically (it is #[serde(skip)]).
+        let cfg: BackendFsConfig = serde_json::from_str(
+            r#"{"allowed_dirs":["/v/a"],"alias":"g","overlay":{"volume_dir":"/v/a"}}"#,
+        )
+        .unwrap();
+        assert!(
+            cfg.overlay.is_none(),
+            "JSON deserialization must ignore the overlay field"
+        );
+
+        let mut cfg = BackendFsConfig::default();
+        cfg.overlay = Some(OverlayFsConfig {
+            volume_dir: "/v/a".to_owned(),
+        });
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            !serialized.contains("\"overlay\""),
+            "serialization must not expose the raw-only overlay field: {serialized}"
+        );
     }
 }

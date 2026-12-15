@@ -91,15 +91,18 @@ template ref that is not in the local store reports `"pull_status":"pulled"`
 |---|---|
 | `agent_id` | required — the owner. Every subsequent agent call against this SandFS is authorized against this binding. |
 | `template` | a template ref (`base:v1`, `sqlite:v1`, `ubuntu:24.04`, …). See [Templates](../how-it-works/templates.md) and [building your own](../building/templates.md). |
-| `mode` | `flat` (writable copy, OS package managers work) or `overlay` (read-only shared base + writable `workspace/`, least privilege, no OS packages). Required — not auto-detected. |
+| `mode` | `flat` (writable copy, OS package managers work), `overlay` (read-only shared base + writable `workspace/`, least privilege, no OS packages), or `overlay-rw` (shared read-only base + per-SandFS writable upper; OS packages install in place and live only in that SandFS). Required — not auto-detected. |
 | `name`, `description` | optional; the description (≤ 200 chars) is what the agent sees in `GET /agent/sandfs` / `list_sandfs` — write it for the LLM that will pick the sandbox. |
 | `vcpus`, `memory_mb` | optional minimum resources; `0` inherits the template default. |
 
 **Mode choice is also the security posture**: overlay drops all
 capabilities in-guest (language packages still install to `/home/agent`
-and persist); flat keeps ambient capabilities so `apt` works. The common
-pattern: build in a flat SandFS, `freeze` then `save-template`, run production
-instances in overlay (the freeze is the point-in-time capture contract).
+and persist); flat keeps ambient capabilities so `apt` works. `overlay-rw`
+keeps the same install profile for the life of the SandFS, but its writable
+root is private and disposable: `save-template` is refused, and a template
+swap keeps `/workspace` only. The common pattern: build in a flat SandFS,
+`freeze` then `save-template`, run production instances in overlay (the freeze
+is the point-in-time capture contract).
 
 ## 5. How ids stay unique
 

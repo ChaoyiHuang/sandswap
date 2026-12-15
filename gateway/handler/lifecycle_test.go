@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -200,6 +201,112 @@ func TestDetachAttachTemplateFlow(t *testing.T) {
 	}
 }
 
+// blockingSwapOps holds the first attach inside the storage swap so a second
+// attach can be driven concurrently. entered fires when SwapTemplate is
+// reached; release lets the call finish.
+type blockingSwapOps struct {
+	storage.Ops
+	mu      sync.Mutex
+	calls   int
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (o *blockingSwapOps) SwapTemplate(ctx context.Context, sandfsID, templateRef, homePolicy string) (*storage.EnsureResult, error) {
+	o.mu.Lock()
+	o.calls++
+	o.mu.Unlock()
+	select {
+	case o.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-o.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return o.Ops.SwapTemplate(ctx, sandfsID, templateRef, homePolicy)
+}
+
+func (o *blockingSwapOps) callCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.calls
+}
+
+// A second attach must not reach the storage plane while the first holds the
+// per-sandfs lifecycle lock: the old window let both pass the detached check
+// and swap different refs, leaving the record and the volume marker disagreeing.
+func TestConcurrentAttachSerializedByLifecycleLock(t *testing.T) {
+	gw := setupTestGateway(t)
+	rec, _, err := gw.reg.CreateSandFS(t.Context(), gw.agentID, identity.CreateSandFSRequest{
+		Name: "race-attach", Template: "test:v1", Mode: "overlay",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vol := filepath.Join(gw.reg.VolRoot(), rec.ID)
+	setSandfsStatus(t, gw, rec.ID, identity.SandfsStatusDetached)
+
+	blocking := &blockingSwapOps{
+		Ops:     gw.storage,
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	gw.reg.SetStorageOps(blocking)
+
+	type attachResult struct {
+		code int
+		body string
+	}
+	attach := func(ref string) <-chan attachResult {
+		ch := make(chan attachResult, 1)
+		go func() {
+			w := doHumanRequest(gw.humanHandler, "POST", "/human/sandfs/"+rec.ID+"/attach-template", `{"template_ref":"`+ref+`"}`)
+			ch <- attachResult{code: w.Code, body: w.Body.String()}
+		}()
+		return ch
+	}
+
+	first := attach("test:v2")
+	select {
+	case <-blocking.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first attach never reached the storage swap")
+	}
+	second := attach("test:v3")
+	time.Sleep(150 * time.Millisecond)
+	if got := blocking.callCount(); got != 1 {
+		t.Fatalf("second attach entered the storage swap before the first finished: calls=%d", got)
+	}
+	close(blocking.release)
+	r1 := <-first
+	r2 := <-second
+	if r1.code != http.StatusOK {
+		t.Fatalf("first attach: %d %s", r1.code, r1.body)
+	}
+	if r2.code != http.StatusConflict {
+		t.Fatalf("second attach after the record went active: want 409, got %d %s", r2.code, r2.body)
+	}
+	if got := blocking.callCount(); got != 1 {
+		t.Fatalf("second attach reached storage after the lock was released: calls=%d", got)
+	}
+	fresh, err := gw.reg.Store().GetSandFS(rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.Template != "test:v2" || fresh.Status != "" {
+		t.Fatalf("record after serialized attach: %+v", fresh)
+	}
+	marker, err := os.ReadFile(filepath.Join(vol, ".template"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(marker)) != "test:v2" {
+		t.Fatalf("volume marker = %q, want test:v2", marker)
+	}
+}
+
 // TestDeleteTemplateRefusesWhileInUse pins layer 1 of the in-use check: the
 // gateway's own records refuse the delete before the storage plane is touched.
 func TestDeleteTemplateRefusesWhileInUse(t *testing.T) {
@@ -301,6 +408,91 @@ func TestSwapRefusesAMovedRootfsPath(t *testing.T) {
 
 // TestStorageDoubleSwapTemplate pins the storagetest double's SwapTemplate
 // behavior used by the flow tests above (marker rewrite + home policy).
+// TestOverlayRWRetentionIsWorkspaceOnly pins the overlay-rw swap policy at
+// the human API: keep/archive are refused, reset is forced, and the storage
+// swap resets /home while /workspace carries over.
+func TestOverlayRWRetentionIsWorkspaceOnly(t *testing.T) {
+	gw := setupTestGateway(t)
+	gw.humanHandler.SetDrainer(&lease.Drainer{Pool: gw.pm, Lease: gw.lm, Logger: nil})
+
+	rec, _, err := gw.reg.CreateSandFS(t.Context(), gw.agentID, identity.CreateSandFSRequest{
+		Name: "rw-swap", Template: "test:v1", Mode: "overlay-rw",
+	})
+	if err != nil {
+		t.Fatalf("create overlay-rw sandfs: %v", err)
+	}
+	vol := filepath.Join(gw.reg.VolRoot(), rec.ID)
+	ws := filepath.Join(vol, "workspace", "work.txt")
+	if err := os.MkdirAll(filepath.Dir(ws), 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ws, []byte("agent work"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(vol, "home", ".profile")
+	if err := os.WriteFile(home, []byte("dotfile"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if w := doHumanRequest(gw.humanHandler, "POST", "/human/sandfs/"+rec.ID+"/detach-template", "{}"); w.Code != http.StatusOK {
+		t.Fatalf("detach: %d %s", w.Code, w.Body.String())
+	}
+	// keep/archive are not part of the workspace-only contract.
+	for _, policy := range []string{`"keep"`, `"archive"`} {
+		w := doHumanRequest(gw.humanHandler, "POST", "/human/sandfs/"+rec.ID+"/attach-template", `{"template_ref":"test:v2","home":`+policy+`}`)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("attach home=%s: expected 400, got %d (%s)", policy, w.Code, w.Body.String())
+		}
+	}
+	// Empty home is forced to reset.
+	if w := doHumanRequest(gw.humanHandler, "POST", "/human/sandfs/"+rec.ID+"/attach-template", `{"template_ref":"test:v2"}`); w.Code != http.StatusOK {
+		t.Fatalf("attach reset: %d %s", w.Code, w.Body.String())
+	}
+	if b, err := os.ReadFile(ws); err != nil || string(b) != "agent work" {
+		t.Fatalf("workspace lost across the swap: %q %v", b, err)
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatalf("home survived the workspace-only swap (err=%v)", err)
+	}
+
+	// Same-ref attach is still an attach: the upper and /home/agent are
+	// discarded even though the marker does not move.
+	home2 := filepath.Join(vol, "home", ".profile2")
+	if err := os.WriteFile(home2, []byte("dotfile2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	upperTool := filepath.Join(vol, "rootfs-upper", "usr", "bin", "tool")
+	if err := os.MkdirAll(filepath.Dir(upperTool), 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(upperTool, []byte("installed"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if w := doHumanRequest(gw.humanHandler, "POST", "/human/sandfs/"+rec.ID+"/detach-template", "{}"); w.Code != http.StatusOK {
+		t.Fatalf("detach before same-ref attach: %d %s", w.Code, w.Body.String())
+	}
+	if w := doHumanRequest(gw.humanHandler, "POST", "/human/sandfs/"+rec.ID+"/attach-template", `{"template_ref":"test:v2"}`); w.Code != http.StatusOK {
+		t.Fatalf("same-ref attach: %d %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(home2); !os.IsNotExist(err) {
+		t.Fatalf("home survived a same-ref attach (err=%v)", err)
+	}
+	if _, err := os.Stat(upperTool); !os.IsNotExist(err) {
+		t.Fatalf("upper tool survived a same-ref attach (err=%v)", err)
+	}
+	if b, err := os.ReadFile(ws); err != nil || string(b) != "agent work" {
+		t.Fatalf("workspace lost across a same-ref attach: %q %v", b, err)
+	}
+
+	// The one-shot swap endpoint enforces the same policy.
+	if w := doHumanRequest(gw.humanHandler, "POST", "/human/sandfs/"+rec.ID+"/swap-template", `{"template_ref":"test:v1","home":"keep"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("swap keep: expected 400, got %d (%s)", w.Code, w.Body.String())
+	}
+	if w := doHumanRequest(gw.humanHandler, "POST", "/human/sandfs/"+rec.ID+"/swap-template", `{"template_ref":"test:v1"}`); w.Code != http.StatusOK {
+		t.Fatalf("swap reset: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestStorageDoubleSwapTemplate(t *testing.T) {
 	double := storagetest.New(t.TempDir())
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

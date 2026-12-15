@@ -203,12 +203,50 @@ pub(crate) fn open_volume_anchor(logger: &Logger, alias: &str) -> Result<RootAnc
 /// This is called after the VMM has set `allowed_dirs` to only include this
 /// generation's directory, so the virtio-fs layer only exposes one agent at a
 /// time.
+/// (overlay view, rootfs bind read-only) for an identity-record volume mode.
+/// Unknown modes fail closed: the mount mode is a control-plane decision, and
+/// a typo must never silently pick one of the layouts.
+fn volume_mode_shape(mode: &str) -> Result<(bool, bool)> {
+    match mode {
+        "flat" => Ok((false, false)),
+        "overlay" => Ok((true, true)),
+        "overlay-rw" => Ok((true, false)),
+        other => Err(anyhow!(
+            "invalid volume mode {:?}: the mount mode must come from the identity record (flat/overlay/overlay-rw)",
+            other
+        )),
+    }
+}
+
+#[cfg(test)]
+mod volume_mode_shape_tests {
+    use super::volume_mode_shape;
+
+    #[test]
+    fn flat_and_overlay_keep_their_existing_shape() {
+        assert_eq!(volume_mode_shape("flat").unwrap(), (false, false));
+        assert_eq!(volume_mode_shape("overlay").unwrap(), (true, true));
+    }
+
+    #[test]
+    fn overlay_rw_is_writable_overlay() {
+        assert_eq!(volume_mode_shape("overlay-rw").unwrap(), (true, false));
+    }
+
+    #[test]
+    fn unknown_mode_fails_closed() {
+        assert!(volume_mode_shape("overlay-rw ").is_err());
+        assert!(volume_mode_shape("").is_err());
+        assert!(volume_mode_shape("writable").is_err());
+    }
+}
+
 pub async fn mount_workspace(
     logger: &Logger,
     vol: RootAnchor,
     alias: &str,
     mount_point: &str,
-    volume_mode: &str, // identity record's mode: "flat" | "overlay"
+    volume_mode: &str, // identity record's mode: "flat" | "overlay" | "overlay-rw"
     known_clean: bool, // /mnt/rootfs provably carries no leftover child mounts
 ) -> Result<()> {
     // debug level: printed at op START, so its console drain runs concurrently
@@ -252,23 +290,14 @@ pub async fn mount_workspace(
     // be able to flip the mount into overlay semantics (which would drop the
     // bind's read-only intent and skip the flat-mode stamp cover). Unknown
     // modes fail closed.
-    let overlay_mode = match volume_mode {
-        "overlay" => true,
-        "flat" => false,
-        other => {
-            return Err(anyhow!(
-                "invalid volume mode {:?}: the mount mode must come from the identity record (flat/overlay)",
-                other
-            ))
-        }
-    };
+    let (overlay_mode, rootfs_read_only) = volume_mode_shape(volume_mode)?;
     step!("mode_record");
 
     std::fs::create_dir_all(mount_point).context("create mount point")?;
     step!("mkdir_mp");
 
     if overlay_mode {
-        // ── Overlay mode: read-only overlay + writable workspace/home ──
+        // ── Overlay and overlay-rw: overlay view + writable workspace/home ──
 
         // 1. Bind mount the overlay rootfs → /mnt/rootfs. The read-only-ness
         //    comes from the HOST-side overlay mount (MS_RDONLY there; writes
@@ -277,15 +306,22 @@ pub async fn mount_workspace(
         //    mountinfo pins that). The source fd pins the inode: mount(2) sees
         //    /proc/self/fd/N and cannot re-resolve a swapped path.
         let rootfs_src = vol.open_dir_strict("rootfs", logger)?;
+        let mut rootfs_flags = MsFlags::MS_BIND | share_harden_flags();
+        if rootfs_read_only {
+            // overlay: the host-side read-only overlay mount enforces EROFS.
+            // overlay-rw: the writable view is served by sandvmm; bind it rw
+            // so system-path writes reach the per-SandFS upper.
+            rootfs_flags |= MsFlags::MS_RDONLY;
+        }
         baremount(
             Path::new(&format!("/proc/self/fd/{}", rootfs_src.as_raw_fd())),
             Path::new(mount_point),
             "none",
-            MsFlags::MS_BIND | MsFlags::MS_RDONLY | share_harden_flags(),
+            rootfs_flags,
             "",
             logger,
         )
-        .context("bind mount read-only overlay")?;
+        .context("bind mount overlay rootfs")?;
         drop(rootfs_src);
         step!("bind_rootfs");
 
@@ -348,7 +384,7 @@ pub async fn mount_workspace(
         step!("masked_proc");
         setup_minimal_dev(&root, logger, known_clean)?;
         step!("minimal_dev");
-        inject_guest_resolv_conf(&root, logger).await;
+        inject_guest_resolv_conf(&root, logger, !rootfs_read_only).await;
         step!("resolv");
     } else {
         // ── Bind-mount mode: whole directory is the rootfs ──
@@ -377,7 +413,7 @@ pub async fn mount_workspace(
         step!("minimal_dev");
         mask_volume_stamp(&root, logger, known_clean)?;
         step!("stamp_mask");
-        inject_guest_resolv_conf(&root, logger).await;
+        inject_guest_resolv_conf(&root, logger, false).await;
         step!("resolv");
     }
 

@@ -75,9 +75,10 @@ One line each; the linked page is where each is actually explained.
 - **Template** — a rootfs image stored as an OCI artifact that a SandFS is
   seeded from (flat) or layered under (overlay). See [Templates](templates.md)
   and [SandFS](sandfs.md).
-- **Flat / Overlay** — the two SandFS volume modes: a fully writable copy
-  versus a read-only shared base with a writable `workspace/`. See
-  [SandFS](sandfs.md).
+- **Flat / Overlay / Overlay-rw** — the three SandFS volume modes: a fully
+  writable copy; a read-only shared base with a writable `workspace/`; or
+  that shared base plus a per-SandFS writable upper for OS package installs.
+  See [SandFS](sandfs.md).
 - **etcd** — the distributed key-value store that Gateways and sandns share in
   multi-gateway deployments. Ownership, health, and routing records
   live here. See [Ownership & DNS](ownership-and-dns.md).

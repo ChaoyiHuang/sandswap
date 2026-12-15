@@ -125,8 +125,10 @@ visible to every prov instance on a shared templates tree; `vcpus` /
 Commands, authentication, status codes and response shapes:
 [Ops API](../reference/ops-api.md#3-freeze-endpoint-template-capture) and
 [Human API](../reference/human-api.md#post-humansandfssandfs_idsave-template--save-as-local-template).
-The capture policy — flat-only, `home/`/`workspace/` contents excluded,
-credential denylist, fail-closed unreadable entries — is the
+The capture policy — flat-only (an `overlay-rw` SandFS is refused too: its
+writable upper is per-generation internal state, not an exportable OCI layer),
+`home/`/`workspace/` contents excluded, credential denylist, fail-closed
+unreadable entries — is the
 [Template Contract §2.2](../operations/template-contract.md#22-template-capture-freeze--save).
 `freeze off` is required to resume; there is no automatic thaw.
 
@@ -168,7 +170,7 @@ that names a ref not yet in the local store (the create response's
 ### 1.5 Pull by creating: a registry-only ref
 
 A registry ref does not need an explicit `template pull` first — the first
-SandFS creation that names it **pulls it on demand**, in either mode:
+SandFS creation that names it **pulls it on demand**, in any mode:
 
 ```bash
 # The ref exists only in the registry (nothing was pulled locally):
@@ -178,13 +180,15 @@ sandctl api sandfs create --agent agent-1 --name build \
     --template ubuntu:24.04 --mode flat
 ```
 
-What the create does, per mode (the two differ because the volumes differ):
+What the create does, per mode:
 
 - **overlay** — the whole template is downloaded and extracted into the
   shared content-addressed `layers/` cache once; every later create from
   that ref (any sandfs, any node sharing the store) reuses that single
   extraction. The first create therefore moves GBs; those after it move
   nothing.
+- **overlay-rw** — identical to overlay: the cached extraction is the
+  read-only lower, and the per-SandFS writable upper is created empty.
 - **flat** — only the manifest is fetched; the layer blobs stream straight
   into that one volume. Nothing is cached, because a flat volume is a
   private writable copy — the next flat create streams again.
@@ -388,7 +392,8 @@ digest, the tree passes the full template contract
 (normalize + validate) before anything is published, and the publish is
 an atomic no-replace install — version directories are immutable, the
 tool writes no ref files (discovery owns registration). The pushed
-artifact is mode-agnostic: the same tag pulls as flat or overlay.
+artifact is mode-agnostic: the same tag pulls as a flat or overlay template;
+an `overlay-rw` SandFS consumes the overlay form.
 
 Commands, accepted formats, refusals (zstd, legacy docker-save) and
 credential handling: [Building Templates §2.1](../building/templates.md#21-automated-template-tool-import).

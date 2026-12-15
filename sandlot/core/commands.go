@@ -257,7 +257,7 @@ func (h *Handler) checkVolumePathContained(volumePath string) error {
 // warden mounts according to this value and never probes the volume's layout,
 // so an empty/unknown mode is refused (fail closed) rather than defaulted.
 // The (mode, template_ref) PAIR is validated together: a flat record must not
-// carry a template and an overlay record must carry one, so a corrupt or
+// carry a template and an overlay or overlay-rw record must carry one, so a corrupt or
 // inconsistent record cannot drive the flat whole-volume bind through the
 // overlay path (or mount an overlay volume without its host overlay).
 func validateVolumeMode(volumeMode, templateRef string) error {
@@ -266,12 +266,12 @@ func validateVolumeMode(volumeMode, templateRef string) error {
 		if templateRef != "" {
 			return fmt.Errorf("volume mode flat carries template_ref %q — refusing an inconsistent mount record", templateRef)
 		}
-	case "overlay":
+	case "overlay", "overlay-rw":
 		if templateRef == "" {
-			return fmt.Errorf("volume mode overlay requires a template_ref — refusing the mount")
+			return fmt.Errorf("volume mode %s requires a template_ref — refusing the mount", volumeMode)
 		}
 	default:
-		return fmt.Errorf("volume mode %q is not flat/overlay — refusing the mount", volumeMode)
+		return fmt.Errorf("volume mode %q is not flat/overlay/overlay-rw — refusing the mount", volumeMode)
 	}
 	return nil
 }
@@ -696,7 +696,7 @@ func (h *Handler) ensureSwitchReady(ctx context.Context, state *VMState, agentID
 	state.pendingMount = &pendingMount{sandfsID: sandfsID, volumePath: volumePath, alias: alias, gen: gen, agentID: agentID, templateRef: templateRef, volumeMode: volumeMode, volumeEpoch: volumeEpoch}
 
 	setFsStart := time.Now()
-	if err := setFsAllowedDirs(ctx, state.VM.Client, []string{volumePath}, alias); err != nil {
+	if err := setFsForVolume(ctx, state.VM.Client, volumePath, alias, volumeMode); err != nil {
 		// a failed filter swap leaves the VMM's exported set
 		// uncertain — the queued event may still apply late. Never reuse this
 		// VM; destroy it, exactly like the unmount clear path.
@@ -923,7 +923,7 @@ func (h *Handler) ensureMounted(ctx context.Context, state *VMState, agentID, sa
 		gen = state.mountGen.Load()
 		state.pendingMount = &pendingMount{sandfsID: sandfsID, volumePath: volumePath, alias: alias, gen: gen, agentID: agentID, templateRef: templateRef, volumeMode: volumeMode, volumeEpoch: volumeEpoch}
 		setFsStart := time.Now()
-		if err := setFsAllowedDirs(ctx, state.VM.Client, []string{volumePath}, alias); err != nil {
+		if err := setFsForVolume(ctx, state.VM.Client, volumePath, alias, volumeMode); err != nil {
 			// same fail-closed rule as ensureSwitchReady — the VMM's
 			// exported set is uncertain, so the VM must not be reused.
 			state.pendingMount = nil

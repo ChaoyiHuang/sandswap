@@ -66,6 +66,18 @@ fn test_dir(name: &str) -> std::path::PathBuf {
 // out). A "cleanup" that drops the knob would silently re-open the namespace
 // and mount-API classes the seccomp deny-list closes by policy.
 #[test]
+fn ping_group_range_helper_writes_the_range() {
+    let dir = test_dir("warden_test_ping_group_range");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ping_group_range");
+    std::fs::write(&path, b"1 0\n").unwrap();
+    crate::mount::enable_ping_group_range_at(&path).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "0 0");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn kernel_sysctl_hardening_disables_user_namespaces() {
     let has = |path: &str, val: &str| {
         KERNEL_SYSCTL_HARDENING

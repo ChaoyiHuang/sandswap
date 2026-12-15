@@ -184,6 +184,7 @@ func TestAllowsPackageInstall(t *testing.T) {
 	}{
 		{"flat", true},
 		{"overlay", false},
+		{"overlay-rw", true},
 		{"", false},
 		{"Flat", false},
 	}

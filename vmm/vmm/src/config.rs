@@ -1591,6 +1591,7 @@ impl FsConfig {
             security_label,
             allowed_dirs,
             alias,
+            overlay: None,
         })
     }
 
