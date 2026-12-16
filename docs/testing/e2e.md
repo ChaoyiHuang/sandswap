@@ -625,10 +625,10 @@ in-process virtio-fs shape (`chmod`/`chown`, `umask(0)`, `getrandom`/
 `tgkill`, `readlinkat`) is covered by pin tests in
 `virtio_fs_thread_rules` (`vmm/virtio-devices/src/seccomp_filters.rs`);
 the credential guard's `getresuid`/`getresgid` are on both filter layers.
-The `overlay-rw` copy-up fallback adds `pread64`/`pwrite64` (also pinned
-there and exercised by the enforce-mode `e2e/overlay-rw.sh` apt phase): the
-smoke battery does not copy up a lower file, so its audit window alone
-would not surface those calls.
+The `overlay-rw` copy-up fallback uses plain read/write; `pread64`/`pwrite64`
+are deliberately excluded from `virtio_fs_thread_rules` and pinned by
+`virtio_fs_rules_do_not_need_pread64_pwrite64`. The enforce-mode
+`e2e/overlay-rw.sh` apt phase exercises the copy-up path.
 
 `log` remains the audit mode (a missed rule is logged and allowed);
 `false` is the explicit escape hatch. `process` (KillProcess) is rejected

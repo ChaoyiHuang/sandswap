@@ -99,10 +99,8 @@ untouched and exec resumes. `drained` is only meaningful on `on:true` (for
 Semantics:
 
 - `on` requires an **active flat** sandfs (`409 SANDFS_FREEZE_FLAT_ONLY`
-  otherwise; an `overlay-rw` sandfs answers
-  `409 SANDFS_FREEZE_UNSUPPORTED` because its writable upper is per-SandFS
-  internal state and is never captured) and no active background exec unless
-  `force`
+  otherwise; an `overlay-rw` sandfs answers `409 SANDFS_FREEZE_UNSUPPORTED`)
+  and no active background exec unless `force`
   (`409 FREEZE_BUSY`). Requests already admitted just before the gate closed
   are tracked and waited out, as are in-flight sync execs; the volume is then
   unmounted on every connected node (the warden's unmount kills the agent's

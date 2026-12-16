@@ -268,14 +268,10 @@ func (c *Client) rawPing(ctx context.Context) error {
 	return c.rawRoundTrip(ctx, rawOpPing, nil)
 }
 
-// encodeSetFsOverlayBody builds the OP_SET_FS_OVERLAY request body:
+// encodeSetFsOverlayBody builds the OP_SET_FS_OVERLAY body:
 //
 //	[u8 tag_len][tag][u8 id_len][id]
 //	[u16 volume_dir_len][volume_dir][u8 alias_len][alias]
-//
-// The volume dir is the tenant volume (a direct child of the share root); the
-// VMM derives <volume_dir>/rootfs and <volume_dir>/rootfs-upper and activates
-// the two-layer writable upper backend atomically with the allow-list swap.
 func encodeSetFsOverlayBody(id, tag, volumeDir, alias string) ([]byte, error) {
 	if l := len(tag); l == 0 || l > rawMaxTag {
 		return nil, fmt.Errorf("set-fs-overlay tag length %d out of 1..=%d", l, rawMaxTag)

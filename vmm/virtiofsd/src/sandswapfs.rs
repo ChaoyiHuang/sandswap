@@ -11,28 +11,20 @@
 
 //! Sandswap two-layer writable upper overlay (`overlay-rw`).
 //!
-//! The read-only lower view is the host's existing read-only OverlayFS mount
-//! at `<volume>/rootfs`; the upper is the per-SandFS `<volume>/rootfs-upper`
-//! directory. This module implements the merged view in the FUSE server:
-//!
-//! * `SandswapFs` is the FUSE entry point. It routes everything except the
-//!   virtual `rootfs` subtree to the existing hardened `PassthroughFs` (the
-//!   volume share), and routes the `rootfs` subtree to `Overlay`.
-//! * `Overlay` keeps its own inode/handle tables over the two host
-//!   directories and implements copy-up, whiteouts, opaque directories and
-//!   the virtual metadata overrides that let `apt`/`dpkg` run as guest root
-//!   while the FUSE daemon stays at zero capabilities.
+//! `Overlay` merges the host read-only OverlayFS lower at `<volume>/rootfs`
+//! with the per-SandFS writable upper at `<volume>/rootfs-upper`;
+//! `SandswapFs` routes the virtual `rootfs` subtree to it and everything else
+//! to `PassthroughFs`.
 //!
 //! Security notes:
-//! * Every host path is resolved with `oslib::do_open_relative_to`
-//!   (`openat2(RESOLVE_IN_ROOT)`) from a pinned root descriptor, so absolute
-//!   symlinks and `..` stay inside the lower/upper tree.
-//! * Names reaching this module are `Name` values (one validated component).
-//! * The upper tree is parsed as untrusted input: internal names are hidden,
-//!   the metadata store ignores only a torn final WAL frame, and no host file
-//!   is ever chowned or gets a host setuid bit from a guest request.
-//! * Ownership/mode are presented virtually (uid/gid 0:0 by default, with
-//!   per-path overrides). Host files stay owned by the FUSE daemon.
+//! * Host paths resolve through `oslib::do_open_relative_to`
+//!   (`openat2(RESOLVE_IN_ROOT)`) from pinned root fds; `..` and absolute
+//!   symlinks cannot escape lower/upper.
+//! * Names are validated `Name` components; internal names are hidden.
+//! * Upper metadata is untrusted input; metadata CRC/format errors fail
+//!   closed (only a torn final WAL frame is ignored).
+//! * Ownership/mode/xattrs are virtual (0:0 default); host files stay owned
+//!   by the FUSE daemon and never receive guest SUID/SGID bits.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
@@ -238,14 +230,9 @@ fn ino_for_path(rel: &[u8]) -> u64 {
 }
 
 fn host_mode(requested: u32, is_dir: bool) -> u32 {
-    // Host-side mode inside the volume tree. The storage contract (template
-    // normalization, volume seeding) gives the shared service group rwx on
-    // directories and rw on files, so the provision identity can traverse
-    // and reclaim the tree — including the workspace-only swap's removal of
-    // the old root upper, whose entries the FUSE daemon (sandlot) created.
-    // Never grant SUID/SGID to a regular file; directories keep setgid so
-    // children inherit the shared group. The guest still sees exactly
-    // `requested` through the virtual mode override.
+    // Host-side shared-group access for template/provision identities; never
+    // give regular files SUID/SGID, and keep setgid on directories. The guest
+    // still sees `requested` through the virtual mode override.
     let base = requested & 0o1777 & !0o002;
     if is_dir {
         base | 0o770 | 0o2000
@@ -254,12 +241,9 @@ fn host_mode(requested: u32, is_dir: bool) -> u32 {
     }
 }
 
-/// `linux/fs.h` `FMODE_EXEC` (`1 << 5`), which the kernel carries in the
-/// open request's flags for a `execve()` open (see `do_open_execat`:
-/// `O_LARGEFILE | O_RDONLY | __FMODE_EXEC`). It is an internal `f_mode`
-/// bit, not an open(2) flag: the legacy `openat(2)` path drops bits
-/// outside `VALID_OPEN_FLAGS`, but `openat2(2)` — used below to pin
-/// resolution with `RESOLVE_IN_ROOT` — rejects them with `EINVAL`.
+/// Kernel-internal `FMODE_EXEC` bit carried by execve() opens; `openat2`
+/// rejects it with `EINVAL`, unlike legacy `openat`, so strip it before
+/// pinning resolution.
 const FMODE_EXEC_FLAG: i32 = 1 << 5;
 
 fn open_in_root(root: &File, rel: &[u8], flags: i32, mode: Option<u32>) -> io::Result<File> {
@@ -644,12 +628,9 @@ impl SandswapFs {
         h & !OVL_BIT
     }
 
-    /// Control names at the volume root are the storage plane's state (the
-    /// template marker, the writable upper and its stamp/meta) plus the three
-    /// paths the warden mounts. With the writable upper backend active the
-    /// guest view is only reachable through the chroot, but a chroot escape
-    /// must still not be able to rename/delete the state the next activation
-    /// parses. Non-control names keep their existing behavior.
+    /// Deny mutations of volume-root control names while the overlay backend
+    /// is active, so a chroot escape cannot corrupt state the next activation
+    /// parses.
     fn volume_control_denied(&self, parent: u64, name: &Name<'_>) -> bool {
         let st = match self.state.lock() {
             Ok(s) => s,
@@ -705,12 +686,9 @@ fn verify_lower_ro_overlay(lower: &File) -> io::Result<()> {
 
 impl Overlay {
     fn from_volume_dir(volume_dir: &Path) -> io::Result<Overlay> {
-        // The volume directory path is bound by the filter's pinned
-        // `openat(O_PATH|O_NOFOLLOW)` before this runs (a symlink final
-        // component is refused there), and the lower/upper opens below are
-        // `O_NOFOLLOW`. Do NOT canonicalize here: this runs on the virtio-fs
-        // thread under seccomp, whose allow-list deliberately omits the
-        // path-resolution syscalls canonicalize issues.
+        // The volume path is pinned by the filter before this runs. Do NOT
+        // canonicalize: this executes on the seccomp-restricted virtio-fs
+        // thread, whose allow-list omits the path-resolution syscalls.
         let open_root = |p: &Path| -> io::Result<File> {
             let c = CString::new(p.as_os_str().as_bytes()).map_err(|_| einval())?;
             let fd = unsafe {

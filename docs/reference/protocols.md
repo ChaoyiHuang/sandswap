@@ -629,9 +629,10 @@ exempt (dev/e2e run the whole stack as root) — a documented known limit.
   (write frame, read response). Selected by sandlot's `-setfs-transport
   raw` (the default).
 - **HTTP/JSON** (VM lifecycle — each once per VM, never per request; also
-  the `-setfs-transport http` fallback for the hot ops): the endpoint
-  table below, byte-pumped by the front dispatcher to an internal
-  micro_http listener bound at `sandvmm.sock.http`. That listener is
+  the `-setfs-transport http` fallback for the hot ops, except `overlay-rw`
+  activation, which requires raw): the endpoint table below, byte-pumped by
+  the front dispatcher to an internal micro_http listener bound at
+  `sandvmm.sock.http`. That listener is
   created owner-only (0600) and then **unlinked** — the dispatcher reaches
   it only through the O_PATH anchor the VMM keeps open
   (`/proc/self/fd/<anchor>`), so the socket name is not connectable and
@@ -673,13 +674,10 @@ response: [u8 version][u8 op][u8 status][u8 reserved=0][u32 body_len] body...
   `[u16 volume_dir_len][volume_dir][u8 alias_len][alias]`. The volume dir is
   the tenant volume (absolute, no `..`); the VMM derives
   `<volume_dir>/rootfs` (read-only lower) and `<volume_dir>/rootfs-upper`
-  (writable upper). It opens the upper and checks its `.sandswap-template`
-  stamp against `<volume_dir>/.template` before taking the root-filter lock.
-  Under that lock, activation re-reads the marker (a stamp that changed
-  since preparation is refused), revokes the previous tenant's handles and
-  node ids, and publishes the backend and the allow-list swap as one
-  change. The device worker requires `volume_dir` to equal the single
-  `allowed_dirs` entry.
+  (writable upper), validates the upper's `.sandswap-template` stamp against
+  `<volume_dir>/.template`, and requires `volume_dir` to equal the single
+  `allowed_dirs` entry. Activation revokes the previous tenant's state and
+  publishes the backend with the allow-list swap as one change.
 - Caps: `tag` 1..32 bytes, `id` 1..64 bytes, `n_paths ≤ 8`, per-path
   1..4,095 bytes (`PATH_MAX−1`), request body **51,200** bytes (== the
   HTTP path's payload cap), response body **1,024** bytes (the error

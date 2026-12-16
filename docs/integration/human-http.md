@@ -99,7 +99,7 @@ template ref that is not in the local store reports `"pull_status":"pulled"`
 capabilities in-guest (language packages still install to `/home/agent`
 and persist); flat keeps ambient capabilities so `apt` works. `overlay-rw`
 keeps the same install profile for the life of the SandFS, but its writable
-root is private and disposable: `save-template` is refused, and a template
+upper is private and disposable: `save-template` is refused, and a template
 swap keeps `/workspace` only. The common pattern: build in a flat SandFS,
 `freeze` then `save-template`, run production instances in overlay (the freeze
 is the point-in-time capture contract).

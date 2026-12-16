@@ -1640,19 +1640,12 @@ func (s *EtcdStore) UpdateSandfsTemplate(sandfsID, templateRef string, vcpus uin
 	})
 }
 
-// LockSandfsLifecycle serializes volume-mutating lifecycle operations for one
-// sandfs across every gateway. It uses a dedicated etcd mutex key, separate
-// from the record-write lock: the attach flow holds this lock across the
-// storage swap and then calls UpdateSandfsTemplate, which takes the record
-// lock internally; using the same non-reentrant key here would deadlock. The
-// session's keepalive holds the lock through a long auto-pull, and the lease
-// expires if the holder dies, so a crashed attach cannot wedge the sandfs.
+// LockSandfsLifecycle serializes lifecycle operations for one sandfs via a
+// dedicated etcd mutex (never the record-write lock, which the attach flow
+// takes while holding this one). The lease expires if the holder dies.
 func (s *EtcdStore) LockSandfsLifecycle(ctx context.Context, sandfsID string) (func(), error) {
-	// Keep the session/lease alive independently of ctx: ctx only bounds the
-	// wait to acquire the lock. If cancellation killed the keepalive while the
-	// holder's storage swap was still running, the lease would expire and a
-	// second lifecycle operation could enter concurrently. unlock() closes the
-	// session explicitly; a crashed holder still loses its lease after TTL.
+	// Session lifetime is independent of the acquire ctx (which only bounds
+	// the wait); unlock closes it explicitly.
 	session, err := concurrency.NewSession(s.client)
 	if err != nil {
 		return nil, fmt.Errorf("etcd session: %w", err)

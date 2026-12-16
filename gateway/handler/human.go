@@ -1061,10 +1061,8 @@ func (h *HumanHandler) ensureDeletingGate(sandfsID string, refuseActive bool) (*
 //     mounts mid-delete is refused at its own gate (409), so the ordering is
 //     safe even under the deadline-elapsed shortcut.
 func (h *HumanHandler) teardownSandfs(sandfsID string, drainWaitSec int) error {
-	// Serialize with attach/swap: without this, a delete that starts from
-	// "detached" can remove the volume while a concurrent attach is swapping it.
-	// A bounded wait keeps one stuck lifecycle op from pinning the delete
-	// handler; the caller gets a retryable 503 instead.
+	// Serialize with attach/swap; bounded wait so a stuck lifecycle op cannot
+	// pin the delete handler.
 	lockCtx, lockCancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer lockCancel()
 	unlock, lockErr := h.identityStore.LockSandfsLifecycle(lockCtx, sandfsID)
@@ -1072,10 +1070,8 @@ func (h *HumanHandler) teardownSandfs(sandfsID string, drainWaitSec int) error {
 		return fmt.Errorf("delete %s: acquire lifecycle lock: %w", sandfsID, lockErr)
 	}
 	defer unlock()
-	// The status decision must be linearizable AFTER the lifecycle lock:
-	// reading before the lock let a concurrent attach complete in the wait
-	// window while this delete still believed the sandfs was detached and
-	// skipped the mount drain.
+	// Read the status linearly AFTER the lock so a concurrent attach cannot
+	// complete during the wait and make delete skip the drain.
 	rec, recErr := freshRecord(h.identityStore, sandfsID)
 	if recErr != nil && !errors.Is(recErr, identity.ErrSandFSNotFound) {
 		// An unreadable record is not "absent": never remove the volume on a
@@ -1602,18 +1598,12 @@ func (h *HumanHandler) attachFlow(w http.ResponseWriter, r *http.Request, sandfs
 		writeJSONError(w, "storage plane unavailable: no template manager and no provision instance connected", http.StatusServiceUnavailable)
 		return nil, false
 	}
-	// Do not bind the storage mutation or lifecycle lock to the HTTP request
-	// context: a client disconnect must not cancel SwapTemplate while the
-	// provisioner keeps executing it, nor release the lifecycle lock early.
+	// Keep the storage swap and lifecycle lock alive after client disconnect.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Minute) // auto-pull can move GBs
 	defer cancel()
 
-	// Serialize the whole attach (record check → storage swap → record
-	// completion) per sandfs. Without this, two concurrent attaches can both
-	// pass the detached check and swap different refs; the record completion
-	// order would then disagree with the marker order. The reload below runs
-	// under the lock, so the status/mode decisions are current. swapTemplate
-	// holds the same lock across its drain and passes lifecycleLocked=true.
+	// Serialize the whole attach per sandfs. swapTemplate already holds the
+	// same lock across its drain and passes lifecycleLocked=true.
 	if !lifecycleLocked {
 		unlock, err := h.identityStore.LockSandfsLifecycle(ctx, sandfsID)
 		if err != nil {
@@ -1639,11 +1629,7 @@ func (h *HumanHandler) attachFlow(w http.ResponseWriter, r *http.Request, sandfs
 		writeJSONError(w, fmt.Sprintf("sandfs must be detached before attaching a template (current status %q — detach first)", rec.Status), http.StatusConflict)
 		return nil, false
 	}
-	// overlay-rw retention is workspace-only: the writable upper and
-	// /home/agent are reset on every attach, so only /workspace survives.
-	// Reject keep/archive instead of silently ignoring them, and force reset so
-	// the provisioner never has to infer the policy. Same-ref attaches reset
-	// too: the record is detached, so no exec can be using the upper.
+	// overlay-rw is workspace-only: force reset and reject keep/archive.
 	if rec.Mode == "overlay-rw" {
 		if req.Home != "" && req.Home != storage.HomeReset {
 			writeJSONError(w, "overlay-rw requires home=\"reset\": only /workspace is retained across a template swap", http.StatusBadRequest)
@@ -1742,9 +1728,8 @@ func (h *HumanHandler) swapTemplate(w http.ResponseWriter, r *http.Request, sand
 		return
 	}
 
-	// Hold the lifecycle lock across the drain AND the attach swap. Without
-	// it, detach/swap can answer "detached" or race an in-flight attach; the
-	// re-issued attachFlow below must not re-acquire the non-reentrant lock.
+	// Hold the lifecycle lock across drain and attach; attachFlow must not
+	// re-acquire the non-reentrant lock.
 	lockCtx, lockCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
 	defer lockCancel()
 	unlock, lockErr := h.identityStore.LockSandfsLifecycle(lockCtx, sandfsID)
@@ -1765,9 +1750,7 @@ func (h *HumanHandler) swapTemplate(w http.ResponseWriter, r *http.Request, sand
 		writeJSONError(w, "swap-template requires an overlay or overlay-rw sandfs (flat volumes have no separate template layer)", http.StatusBadRequest)
 		return
 	}
-	// overlay-rw retention is workspace-only (see attachFlow): reject
-	// keep/archive and force the reset the provisioner will apply to both
-	// /home/agent and the writable upper.
+	// overlay-rw is workspace-only: force reset and reject keep/archive.
 	if rec.Mode == "overlay-rw" {
 		if req.Home != "" && req.Home != storage.HomeReset {
 			writeJSONError(w, "overlay-rw requires home=\"reset\": only /workspace is retained across a template swap", http.StatusBadRequest)
