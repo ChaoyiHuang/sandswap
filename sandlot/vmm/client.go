@@ -169,15 +169,10 @@ func (c *Client) SetFs(ctx context.Context, id, tag string, allowedDirs []string
 	return c.rawSetFs(ctx, id, tag, allowedDirs, alias)
 }
 
-// SetFsOverlay installs the allow-list AND activates the Sandswap
-// writable upper overlay for an overlay-rw volume in one VMM generation swap.
-// The VMM derives <volumeDir>/rootfs (read-only lower) and
-// <volumeDir>/rootfs-upper (writable upper), validates the upper's template
-// stamp, and performs the swap in the same critical section as the reuse
-// tripwire/revoke. Only the raw control-frame transport can carry the
-// overlay descriptor: BackendFsConfig.overlay is deliberately #[serde(skip)]
-// so generic JSON config cannot enable the backend. Fail closed instead of
-// silently degrading an overlay-rw mount to a read-only plain passthrough.
+// SetFsOverlay installs the allow-list and activates the writable upper
+// overlay for an overlay-rw volume. Raw transport only: the overlay descriptor
+// is deliberately not representable in generic JSON config, so HTTP fails
+// closed instead of silently degrading to plain passthrough.
 func (c *Client) SetFsOverlay(ctx context.Context, id, tag, volumeDir, alias string) error {
 	if setFsUseHTTP.Load() {
 		return fmt.Errorf("overlay-rw activation requires the raw set-fs transport (setfs-transport=raw); HTTP JSON does not carry the overlay backend")

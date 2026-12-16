@@ -796,12 +796,7 @@ impl EpollHelperHandler for FsEpollHandler {
     }
 }
 
-/// Per-attach activation of the Sandswap writable upper overlay. The volume
-/// directory is the tenant volume (a direct child of the share root); the VMM
-/// derives `<volume_dir>/rootfs` (read-only lower) and
-/// `<volume_dir>/rootfs-upper` (writable upper), verifies the upper's template
-/// stamp against `<volume_dir>/.template`, and activates the two-layer merge
-/// atomically with the allow-list swap.
+/// Per-attach activation of the Sandswap writable upper overlay.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct OverlayFsConfig {
     #[serde(default)]
@@ -854,13 +849,9 @@ pub struct BackendFsConfig {
     /// absent/empty means the deny-all (cleared) state.
     #[serde(default)]
     pub alias: Option<String>,
-    /// Non-None activates the Sandswap writable upper (`overlay-rw`) backend
-    /// for this set-fs generation. Same-release components only.
-    ///
-    /// Raw-protocol-only: a plain JSON `vm.set-fs` must never be able to
-    /// enable the overlay path (which would expose the private upper instead
-    /// of the merged view). Only the `OP_SET_FS_OVERLAY` handler sets this
-    /// field after decoding the dedicated raw body.
+    /// Non-None activates the writable upper backend for this set-fs
+    /// generation. Raw-protocol-only (`#[serde(skip)]`): generic JSON config
+    /// must never enable the overlay path.
     #[serde(skip)]
     pub overlay: Option<OverlayFsConfig>,
 }
@@ -895,9 +886,8 @@ unsafe impl ByteValued for VirtioFsConfig {}
 enum ServerType {
     PassthroughFs(Server<PassthroughFs>),
     PassthroughFsRo(Server<PassthroughFsRo>),
-    /// Writeable volumes use the Sandswap router: read-only overlay/flat
-    /// tenants pass straight through; `overlay-rw` activates the two-layer
-    /// writable upper backend per attach.
+    /// Writable volumes use the Sandswap router: flat/overlay pass through;
+    /// `overlay-rw` activates the writable upper per attach.
     SandswapFs(Server<SandswapFs>),
 }
 

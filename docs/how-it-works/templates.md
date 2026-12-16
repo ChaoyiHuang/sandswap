@@ -125,8 +125,7 @@ visible to every prov instance on a shared templates tree; `vcpus` /
 Commands, authentication, status codes and response shapes:
 [Ops API](../reference/ops-api.md#3-freeze-endpoint-template-capture) and
 [Human API](../reference/human-api.md#post-humansandfssandfs_idsave-template--save-as-local-template).
-The capture policy — flat-only (an `overlay-rw` SandFS is refused too: its
-writable upper is per-generation internal state, not an exportable OCI layer),
+The capture policy — flat-only (`overlay` and `overlay-rw` are refused),
 `home/`/`workspace/` contents excluded, credential denylist, fail-closed
 unreadable entries — is the
 [Template Contract §2.2](../operations/template-contract.md#22-template-capture-freeze--save).
@@ -187,8 +186,7 @@ What the create does, per mode:
   that ref (any sandfs, any node sharing the store) reuses that single
   extraction. The first create therefore moves GBs; those after it move
   nothing.
-- **overlay-rw** — identical to overlay: the cached extraction is the
-  read-only lower, and the per-SandFS writable upper is created empty.
+- **overlay-rw** — same as overlay; its per-SandFS writable upper starts empty.
 - **flat** — only the manifest is fetched; the layer blobs stream straight
   into that one volume. Nothing is cached, because a flat volume is a
   private writable copy — the next flat create streams again.

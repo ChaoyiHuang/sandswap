@@ -488,11 +488,9 @@ func (p *Provisioner) EnsureVolume(ctx context.Context, sandfsID, mode, template
 				slog.Warn("provision: cleared a provisioning marker beside a valid identity stamp (tenant-planted or interrupted finalize)",
 					"sandfsID", sandfsID, "volume", volumeLogRef(volPath))
 			}
-			// overlay-rw: heal a missing or stale writable upper before
-			// declaring the volume complete. The upper is stamped with the
-			// volume's ACTUAL .template marker (not this call's requested
-			// ref): a create retry must never re-seed, and a mismatched upper
-			// is reset by ensureRootUpper.
+			// overlay-rw: heal the upper from the ACTUAL .template marker
+			// (not this call's requested ref); ensureRootUpper resets a
+			// mismatched stamp.
 			if st.Mode == "overlay-rw" {
 				refData, ok, merr := sandfs.ReadMarkerFile(filepath.Join(volPath, ".template"))
 				if merr != nil || !ok {
@@ -567,9 +565,8 @@ func (p *Provisioner) EnsureVolume(ctx context.Context, sandfsID, mode, template
 		// CALLER's failure path may also RemoveAll — both are safe.
 		return nil, fmt.Errorf("create sandfs: %w", err)
 	}
-	// overlay-rw adds a per-SandFS writable upper on top of the read-only
-	// overlay lower. It is created (and stamped with the template ref) here so
-	// a crash/retry converges before the volume is stamped complete.
+	// overlay-rw: create/stamp the writable upper before the volume is
+	// marked complete.
 	if mode == "overlay-rw" {
 		if err := p.ensureRootUpper(ctx, volPath, templateRef); err != nil {
 			return nil, fmt.Errorf("create sandfs: %w", err)
@@ -949,11 +946,8 @@ func (p *Provisioner) SwapTemplate(ctx context.Context, sandfsID, templateRef, h
 	if err != nil {
 		return nil, err
 	}
-	// Content-rewriting op: the same ownership proof as deletion (a swap on a
-	// mis-renamed directory would move another tenant's /home aside). The
-	// stamp's mode is checked immediately below: both read-only overlay and
-	// writable overlay-rw volumes carry a .template marker, but only
-	// overlay-rw carries the per-generation root upper that must be reset.
+	// Content-rewriting op: same ownership proof as deletion, then verify the
+	// stamped mode is overlay or overlay-rw.
 	if err := p.requireStampOwnership(volPath, sandfsID, "swap template", ""); err != nil {
 		return nil, err
 	}
@@ -969,9 +963,8 @@ func (p *Provisioner) SwapTemplate(ctx context.Context, sandfsID, templateRef, h
 	}
 	isOverlayRW := st.Mode == "overlay-rw"
 	if isOverlayRW {
-		// Workspace-only retention: the root upper and /home/agent are
-		// discarded, only /workspace survives. The gateway forces this; the
-		// provisioner enforces it again on its own side.
+		// Workspace-only retention: the writable upper and /home/agent are
+		// discarded; only /workspace survives.
 		if homePolicy == "" {
 			homePolicy = HomeReset
 		}
@@ -992,13 +985,9 @@ func (p *Provisioner) SwapTemplate(ctx context.Context, sandfsID, templateRef, h
 		return nil, fmt.Errorf("%w: %s has a non-regular .template marker — refusing to treat it as an overlay volume", ErrInvalidArgument, sandfsID)
 	}
 	if strings.TrimSpace(string(cur)) == templateRef {
-		// Same ref: the marker does not move, but the retention policy still
-		// applies. overlay-rw is workspace-only on EVERY attach: discard the
-		// writable upper and /home/agent. The record is detached here, so no
-		// exec can be using them; a crash-retry simply resets the already-empty
-		// generation again. Read-only overlay honors an explicit home=reset;
-		// keep/archive stay no-ops so a retry of an interrupted attach cannot
-		// drop a previously archived home.
+		// Same ref: the marker does not move, but retention still applies.
+		// overlay-rw resets its upper and /home/agent on every attach; overlay
+		// honors explicit home=reset and leaves keep/archive as no-ops.
 		if isOverlayRW {
 			if _, err := p.stashRootUpper(ctx, volPath); err != nil {
 				return nil, err
@@ -1047,10 +1036,8 @@ func (p *Provisioner) SwapTemplate(ctx context.Context, sandfsID, templateRef, h
 		return nil, fmt.Errorf("%w: overlay %s source missing (template deleted?)", ErrTemplateNotFound, templateRef)
 	}
 
-	// overlay-rw: stash the old generation's writable upper before the marker
-	// moves. Stashes are removed only after the new marker and a fresh,
-	// correctly stamped upper are in place; a crash in between leaves an
-	// obvious recovery state instead of serving old packages on a new template.
+	// overlay-rw: stash the old writable upper before the marker moves;
+	// remove it only after the new marker and stamped upper are in place.
 	if isOverlayRW {
 		if _, err := p.stashRootUpper(ctx, volPath); err != nil {
 			return nil, err
@@ -1482,20 +1469,15 @@ func (p *Provisioner) createFromOverlayTemplate(ctx context.Context, volPath, te
 	return volPath, pulled, nil
 }
 
-// Root-upper layout for overlay-rw. The directory is the per-SandFS writable
-// delta; the stamp binds it to the template generation currently named by
-// .template. The VMM refuses to activate an upper whose stamp disagrees with
-// the volume marker, so a crash between the marker rewrite and the upper
-// recreation can never serve old packages on a new template.
+// Root-upper layout for overlay-rw: the stamp binds the per-SandFS upper to
+// the .template generation; the VMM refuses a mismatched stamp.
 const (
 	rootUpperDirName   = "rootfs-upper"
 	rootUpperStampName = ".sandswap-template"
 )
 
-// ensureRootUpper creates (or heals) <vol>/rootfs-upper for templateRef:
-//   - absent: create with the volume's setgid shared-group shape and stamp it;
-//   - present with the matching stamp: leave it untouched;
-//   - present with a missing/mismatched stamp (crash or tampering): reset it.
+// ensureRootUpper creates or heals <vol>/rootfs-upper for templateRef:
+// create if absent, keep if the stamp matches, otherwise reset.
 func (p *Provisioner) ensureRootUpper(ctx context.Context, volPath, templateRef string) error {
 	upper := filepath.Join(volPath, rootUpperDirName)
 	stampPath := filepath.Join(upper, rootUpperStampName)

@@ -71,14 +71,9 @@ func (r *RPCOps) pick() []*stream.NodeConnection {
 	return append(conns[rot:], conns[:rot]...)
 }
 
-// roundTrip sends the command to the prov instances in order. A pure
-// transport failure (connection death before a response) may fail over to the
-// next instance for idempotent operations. Context cancellation/deadline is
-// terminal and is never retried: the first prov may already be executing the
-// command with its own node-side deadline, and SwapTemplate is destructive
-// and non-idempotent for overlay-rw (stash upper, reset home, rewrite marker),
-// so it never fails over after being sent. A node-side BUSINESS error
-// (success=false) returns immediately.
+// roundTrip tries prov instances in order. Only transport failures fail over,
+// and only for idempotent commands: context cancellation/deadline is terminal,
+// and destructive SwapTemplate is never replayed on another prov.
 func (r *RPCOps) roundTrip(ctx context.Context, build func(id string, deadline time.Duration) *pb.ProvisionCommand) (*pb.ProvisionResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -153,10 +148,8 @@ func isContextError(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// commandAllowsFailover reports whether a transport failure may be retried on
-// another prov instance. SwapTemplate is destructive for overlay-rw (even a
-// same-ref swap resets the writable upper and /home) and carries no
-// deduplication token, so failover could double-apply it.
+// commandAllowsFailover: SwapTemplate is destructive and has no dedup token,
+// so a transport failure must not replay it.
 func commandAllowsFailover(cmd *pb.ProvisionCommand) bool {
 	return cmd.GetSwapTemplate() == nil
 }

@@ -253,24 +253,19 @@ largest advertised spec is clamped to it (with a warning) before it is stored,
 so a record can never be pinned into permanent `NO_AVAILABLE_SANDBOX`.
 
 `mode` determines the sandbox's package-installation policy, derived rather than
-per-request: **flat** mode retains ambient capabilities so OS package managers
-(apt/dpkg) work; **overlay-rw** also retains them and exposes a per-SandFS
-writable upper over the host read-only overlay (`<volume>/rootfs-upper`,
-merged by sandvmm) so OS packages install in place and exist only in that
-SandFS;
-**overlay** mode drops all capabilities (least privilege, no OS package
-installation). A flat SandFS is the template-BUILD environment:
-creating flat sandboxes and saving templates is an ops/admin workflow, and a
-flat sandbox handed to a tenant carries the 10-capability install profile
-inside that tenant's guest (see
-[SandFS §6](../how-it-works/sandfs.md#6-security) — in-guest only, no host
-effect). The flat build sandbox installs OS packages, and `save-template`
-freezes the result into a template that other sandboxes consume in **overlay**
-mode. **overlay** still supports installing language-specific packages
-without modifying the read-only file sections; any newly installed packages
-will be stored under /home/agent. **overlay-rw** supports both OS and
-language packages; its writable upper is reset by a template swap (see the
-attach `home` policy below) and `save-template` does not support it.
+per-request: **flat** and **overlay-rw** retain ambient capabilities so OS
+package managers (apt/dpkg) work; **overlay** drops all capabilities (least
+privilege, no OS package installation). **overlay-rw** adds a per-SandFS
+writable upper over the read-only overlay, so OS packages install in place and
+exist only in that SandFS; `save-template` is refused and a template swap
+resets it. A flat SandFS is the template-BUILD environment: creating flat
+sandboxes and saving templates is an ops/admin workflow, and a flat sandbox
+handed to a tenant carries the 10-capability install profile inside that
+tenant's guest (see [SandFS §6](../how-it-works/sandfs.md#6-security) —
+in-guest only, no host effect). The flat build sandbox installs OS packages,
+and `save-template` freezes the result into a template that other sandboxes
+consume in **overlay** mode. **overlay** still supports language packages
+under `/home/agent`.
 
 **Response** (`201`, `HumanCreateSandFSResponse`):
 
@@ -477,11 +472,10 @@ no auto-pull is `422 TEMPLATE_NOT_FOUND`) and completes the record in one write
 - `reset` — wiped.
 
 **`overlay-rw` is workspace-only**: `home` must be empty or `reset` (`keep`/
-`archive` are a named `400`), and the per-SandFS root upper is discarded and
-recreated with the template's stamp. This reset also applies when
-`template_ref` equals the current ref (a same-ref attach is a full reset, not
-a no-op). `/workspace` is never touched. `template_ref` obeys the ref charset
-rule (single token — no `/`, `\`, NUL or `..`; ≤ 256 chars).
+`archive` → `400`), and the writable upper and `/home/agent` are reset on
+every attach, including a same-ref attach; `/workspace` is untouched.
+`template_ref` obeys the ref charset rule (single token — no `/`, `\`, NUL or
+`..`; ≤ 256 chars).
 
 **Response** (`200`, `AttachTemplateResponse`): `{sandfs_id, template,
 status: "active", min_vcpus?, min_memory_mb?}` (min resources omitted when 0).
@@ -530,8 +524,7 @@ curl -sS -X POST "$GW/human/sandfs/$SF/swap-template" "${AUTH[@]}" \
 
 Flat-mode SandFS only. An `overlay` volume is rejected by the storage plane
 because its rootfs is read-only; an `overlay-rw` sandfs is refused by the
-gateway with `409` (its writable upper is an internal per-generation format
-that is never exported as an OCI layer). **Request** (`SaveAsTemplateRequest`,
+gateway with `409` before the freeze check. **Request** (`SaveAsTemplateRequest`,
 body limit 1 MB):
 
 | Field | Type | Required | Description |
@@ -543,8 +536,7 @@ body limit 1 MB):
 
 **Response** (`200`, `SaveAsTemplateResponse`): `{template_ref, path, size_kb}`.
 
-An `overlay-rw` sandfs is refused with HTTP `409` before the freeze check
-(`freeze` itself returns `409 SANDFS_FREEZE_UNSUPPORTED`). **The SandFS must be frozen first** (exec-plane ops:
+**The SandFS must be frozen first** (exec-plane ops:
 [freeze endpoint](ops-api.md#3-freeze-endpoint-template-capture)); an unfrozen
 save is refused with `409 FREEZE_REQUIRED`. The capture policy (private
 content never copied, credential denylist, readability) is the

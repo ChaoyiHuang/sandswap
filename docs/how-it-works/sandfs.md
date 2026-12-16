@@ -78,31 +78,24 @@ each keeps its own private, persistent writable area.
 
 ### 1.3 overlay-rw — read-only shared base + per-SandFS writable upper
 
-`mode=overlay-rw` is the serve mode for sandboxes that must install OS
-packages. Creation is metadata-only: the same overlay layout plus a
-per-SandFS `rootfs-upper/` delta and its template stamp. The host read-only
-overlay at `rootfs/` remains the lower; sandvmm merges the upper over it in
-userspace, so the guest sees one merged, writable rootfs. System-path writes
-become upper copy-ups; `/workspace` and `/home/agent` keep their overlay-mode
-binds.
-Execs use the Install profile, so `apt`/`dpkg` work, and the installed state
-lives only in this SandFS: `save-template`/`freeze` are refused and a template
-swap is workspace-only (`/workspace` survives; the root upper and
-`/home/agent` are reset). Guest metadata (ownership, modes, xattrs) is
-virtualized in the per-SandFS delta; POSIX ACL xattrs are stored and returned
-but FUSE POSIX ACL negotiation is not enabled, so guest permission checks stay
-uid/gid/mode-based (`setfacl`/`getfacl` round-trip without ACL enforcement).
-The implementation contract and its limits are in the
-[overlay-rw SEP](../../sep/sep-overlay-rw-2026-12-12.md).
-`flat` remains the template-build mode.
+`mode=overlay-rw` combines overlay's shared read-only base with a per-SandFS
+writable upper (`rootfs-upper/` plus its template stamp, created
+metadata-only). System-path writes stay in that upper, so OS package installs
+persist only in this SandFS while `/workspace` and `/home/agent` keep their
+overlay-mode binds. Execs use the Install profile, so `apt`/`dpkg` work;
+`save-template`/`freeze` are refused, and a template swap is workspace-only
+(`/workspace` survives; the writable upper and `/home/agent` are reset).
+Guest ownership/modes/xattrs are virtualized in the upper; POSIX ACL xattrs
+round-trip but ACL enforcement is not enabled (permission checks remain
+uid/gid/mode-based). `flat` remains the template-build mode.
 
 ## 2. What persists where
 
 | Path (guest) | Flat | Overlay | overlay-rw |
 |---|---|---|---|
-| template files (`/usr`, `/etc`, …) | writable, persists | **read-only** (kernel-enforced) | writable, persists in `rootfs-upper/`; **reset on template swap** |
-| `/workspace` | persists (in the volume) | persists (bind to the volume) | persists (bind to the volume); kept on swap |
-| `/home/agent` | persists (in the volume) | persists (bind to the volume) | persists (bind to the volume); **reset on swap** |
+| template files (`/usr`, `/etc`, …) | writable, persists | **read-only** (kernel-enforced) | writable, persists; **reset on swap** |
+| `/workspace` | persists (in the volume) | persists (bind to the volume) | persists; kept on swap |
+| `/home/agent` | persists (in the volume) | persists (bind to the volume) | persists; **reset on swap** |
 | `/tmp` | persists (plain dir in the volume) | tmpfs — node-local, lost on switch | tmpfs — node-local, lost on switch |
 
 In all modes the persistent paths live on the volume's own storage, so
@@ -136,15 +129,11 @@ derived server-side from the SandFS record — agents cannot request it:
 | `apk` / `apt` / `dpkg` / `yum` / `dnf` | work | fail (by design) | work; the result lives only in this SandFS |
 | seccomp / `NO_NEW_PRIVS` | same 82-syscall deny list, enforced in all | same | same |
 
-The intended workflow follows directly: **build in flat** (install OS
-packages, configure the environment), **freeze with save-as-template**,
-**serve many overlay SandFS from the result** — each instance getting a
-read-only, tamper-proof copy of what flat produced, with full language-level
-extensibility in `/home/agent`. **overlay-rw** is the alternative when the
-install must happen inside the serving SandFS: the writable upper is private
-to that SandFS, and a template swap deliberately discards it (only
-`/workspace` survives), so installed packages never have to be reconciled
-with a new template.
+The intended workflow: **build in flat**, **freeze with save-as-template**,
+then **serve many overlay SandFS from the result** — each with a read-only,
+tamper-proof copy of what flat produced and full language-level extensibility
+in `/home/agent`. Use **overlay-rw** instead when the install must happen
+inside the serving SandFS.
 
 ## 4. Why the overlay is read-only
 
@@ -213,14 +202,12 @@ Three properties make it safe under concurrent execution:
   with a linearizable read before refusing).
 
 `/home/agent` carries over by default (`keep`); `archive` renames it aside
-(recoverable), `reset` starts fresh. `overlay-rw` is workspace-only: the
-request must use `reset` (or omit it), the root upper and `/home/agent` are
-discarded on every attach — including a same-ref re-attach — and only
-`/workspace` survives.
-`/tmp` is tmpfs and never survives a swap — the same rule as an agent
-switch. Background execs do not survive a
-swap either: the drain's unmount clears them, and their status polls
-resolve to `expired`.
+(recoverable), `reset` starts fresh. `overlay-rw` is workspace-only: every
+attach, including a same-ref re-attach, resets the writable upper and
+`/home/agent`; only `/workspace` survives. `/tmp` is tmpfs and never survives
+a swap — the same rule as an agent switch. Background execs do not survive a
+swap either: the drain's unmount clears them, and their status polls resolve
+to `expired`.
 
 ## 6. Security
 
@@ -232,9 +219,9 @@ All modes share the same layer stack (full model in
    even from a guest escape.
 2. **chroot** (guest level) — the command is confined to `/mnt/rootfs`.
 3. **Read-only base** (overlay mode: the whole rootfs; overlay-rw: the
-   lower half, with writes confined to the per-SandFS `rootfs-upper/` and
-   the upper's control state hidden from the guest) — kernel-enforced for
-   the overlay base, on top of the above.
+   lower half, with writes confined to the per-SandFS writable upper and its
+   control state hidden from the guest) — kernel-enforced for the overlay
+   base, on top of the above.
 
 Capability policy is per [mode](#3-packages-os-vs-language): flat and
 overlay-rw execs run with the 10-capability install profile, overlay execs
@@ -252,9 +239,7 @@ the capabilities are in-guest only (no host effect; `CAP_KILL` cannot signal
 PID 1, `DAC_*` is bounded by the chroot and the virtio-fs allow-list), and
 the guest-kernel attack surface is the accepted cost of the build workflow.
 Teams that do not need package installation should use overlay. An
-overlay-rw SandFS carries the same in-guest install profile for its whole
-lifetime; its writable upper is per-SandFS, `save-template` is refused, and a
-template swap resets the root upper and `/home/agent`.
+overlay-rw SandFS uses the same in-guest install profile for its lifetime.
 
 ## 7. Choosing a mode
 

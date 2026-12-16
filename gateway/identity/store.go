@@ -286,12 +286,8 @@ func (r *Record) UsesOverlayFS() bool {
 	return r.Template != "" && r.Mode != "flat"
 }
 
-// AllowsPackageInstall reports whether OS package installation is permitted in
-// this sandfs. Derived from mode: flat mode retains ambient caps so apt/dpkg
-// work; overlay-rw mode also retains them because its per-SandFS writable
-// upper is what package installation targets; read-only overlay mode drops all
-// caps
-// (maximum isolation). Not stored per-record.
+// AllowsPackageInstall reports whether OS package installs are permitted:
+// flat and overlay-rw keep the install profile; overlay drops all caps.
 func (r *Record) AllowsPackageInstall() bool {
 	return r.Mode == "flat" || r.Mode == "overlay-rw"
 }
@@ -374,9 +370,8 @@ type Store interface {
 	// never taken on the exec hot path.
 	LockSandfsLifecycle(ctx context.Context, sandfsID string) (unlock func(), err error)
 
-	// CountSandFSByTemplate counts records whose Template equals templateRef
-	// and Mode is overlay (overlay volumes carry a runtime dependency on the
-	// template's layers; flat volumes copied content at creation and do not).
+	// CountSandFSByTemplate counts overlay/overlay-rw records naming
+	// templateRef (they carry a runtime dependency on the template layers).
 	// Returns the count plus a bounded sample of sandfs ids (the
 	// TEMPLATE_IN_USE refusal payload). Scans the local cache — no etcd reads.
 	CountSandFSByTemplate(templateRef string) (count int, sample []string)
