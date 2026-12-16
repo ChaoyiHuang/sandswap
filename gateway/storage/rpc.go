@@ -71,11 +71,18 @@ func (r *RPCOps) pick() []*stream.NodeConnection {
 	return append(conns[rot:], conns[:rot]...)
 }
 
-// roundTrip sends the command to the prov instances in order: a TRANSPORT
-// failure (send error, connection death, deadline without response) retries
-// the next instance — ops are idempotent, so a retry can never double-apply.
-// A node-side BUSINESS error (success=false) returns immediately.
+// roundTrip sends the command to the prov instances in order. A pure
+// transport failure (connection death before a response) may fail over to the
+// next instance for idempotent operations. Context cancellation/deadline is
+// terminal and is never retried: the first prov may already be executing the
+// command with its own node-side deadline, and SwapTemplate is destructive
+// and non-idempotent for overlay-rw (stash upper, reset home, rewrite marker),
+// so it never fails over after being sent. A node-side BUSINESS error
+// (success=false) returns immediately.
 func (r *RPCOps) roundTrip(ctx context.Context, build func(id string, deadline time.Duration) *pb.ProvisionCommand) (*pb.ProvisionResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	conns := r.pick()
 	if len(conns) == 0 {
 		return nil, ErrNoProvisioner
@@ -83,28 +90,75 @@ func (r *RPCOps) roundTrip(ctx context.Context, build func(id string, deadline t
 
 	dl := r.defaultDeadline
 	if d, ok := ctx.Deadline(); ok {
-		if rem := time.Until(d); rem < dl {
+		rem := time.Until(d)
+		if rem <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		if rem < dl {
 			dl = rem
 		}
 	}
+	if dl <= 0 {
+		return nil, context.DeadlineExceeded
+	}
 
 	var lastErr error
-	for _, nc := range conns {
-		cmdCtx, cancel := context.WithTimeout(ctx, dl)
-		cmd := build(newCommandID(), dl)
+	for i, nc := range conns {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		attemptDL := dl
+		if d, ok := ctx.Deadline(); ok {
+			rem := time.Until(d)
+			if rem <= 0 {
+				return nil, context.DeadlineExceeded
+			}
+			if rem < attemptDL {
+				attemptDL = rem
+			}
+		}
+		if attemptDL <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		cmdCtx, cancel := context.WithTimeout(ctx, attemptDL)
+		cmd := build(newCommandID(), attemptDL)
 		resp, err := r.sendOne(cmdCtx, nc, cmd)
 		cancel()
 		if err == nil {
 			return resp, nil
 		}
 		lastErr = err
-		// Business errors are final; transport errors fall through to the
-		// next instance.
+		if isContextError(err) {
+			return nil, err
+		}
+		// Business errors are final.
 		if !isTransportError(err) {
 			return nil, err
 		}
+		// A destructive operation may already have run on this prov; never
+		// replay it automatically on another instance.
+		if !commandAllowsFailover(cmd) {
+			return nil, err
+		}
+		if i+1 < len(conns) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return nil, lastErr
+}
+
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// commandAllowsFailover reports whether a transport failure may be retried on
+// another prov instance. SwapTemplate is destructive for overlay-rw (even a
+// same-ref swap resets the writable upper and /home) and carries no
+// deduplication token, so failover could double-apply it.
+func commandAllowsFailover(cmd *pb.ProvisionCommand) bool {
+	return cmd.GetSwapTemplate() == nil
 }
 
 // nodeError carries a node-side business failure (success=false) so callers
@@ -140,6 +194,9 @@ func isTransportError(err error) bool {
 }
 
 func (r *RPCOps) sendOne(ctx context.Context, nc *stream.NodeConnection, cmd *pb.ProvisionCommand) (*pb.ProvisionResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("provision op on %s: %w", nc.NodeID, err)
+	}
 	ch, err := nc.SendProvisionCommand(cmd)
 	if err != nil {
 		return nil, fmt.Errorf("send to %s: %w", nc.NodeID, err)

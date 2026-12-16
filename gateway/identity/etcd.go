@@ -1648,7 +1648,12 @@ func (s *EtcdStore) UpdateSandfsTemplate(sandfsID, templateRef string, vcpus uin
 // session's keepalive holds the lock through a long auto-pull, and the lease
 // expires if the holder dies, so a crashed attach cannot wedge the sandfs.
 func (s *EtcdStore) LockSandfsLifecycle(ctx context.Context, sandfsID string) (func(), error) {
-	session, err := concurrency.NewSession(s.client, concurrency.WithContext(ctx))
+	// Keep the session/lease alive independently of ctx: ctx only bounds the
+	// wait to acquire the lock. If cancellation killed the keepalive while the
+	// holder's storage swap was still running, the lease would expire and a
+	// second lifecycle operation could enter concurrently. unlock() closes the
+	// session explicitly; a crashed holder still loses its lease after TTL.
+	session, err := concurrency.NewSession(s.client)
 	if err != nil {
 		return nil, fmt.Errorf("etcd session: %w", err)
 	}

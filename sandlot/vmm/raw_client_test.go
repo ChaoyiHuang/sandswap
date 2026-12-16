@@ -400,6 +400,18 @@ func TestConfigureSetFsTransport(t *testing.T) {
 	}
 }
 
+func TestSetFsOverlayRefusesHTTPTransport(t *testing.T) {
+	if err := ConfigureSetFsTransport("http"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ConfigureSetFsTransport("raw") }()
+	c := &Client{}
+	err := c.SetFsOverlay(context.Background(), "fs0", "sandswap", "/var/sandswap/volumes/sf-a", "gen0")
+	if err == nil || !strings.Contains(err.Error(), "raw") {
+		t.Fatalf("HTTP SetFsOverlay must fail closed requiring raw transport, got %v", err)
+	}
+}
+
 // IsPreviousTenantRefs classifies by the stable message token the VMM's
 // PreviousTenantRefs Display carries on both set-fs transports; everything
 // else (including a same-family InvalidFilter failure) must NOT classify.

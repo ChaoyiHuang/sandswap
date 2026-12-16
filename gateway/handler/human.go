@@ -1016,21 +1016,9 @@ var errDeleteBecameActive = fmt.Errorf("sandfs became active during delete — r
 // lazy negative cache may lag a create by one watch event, and "absent"
 // licenses the terminal volume deletion — it must be a linearizable answer.
 func (h *HumanHandler) ensureDeletingGate(sandfsID string, refuseActive bool) (*identity.Record, error) {
-	rec, err := h.identityStore.GetSandFS(sandfsID)
-	if errors.Is(err, identity.ErrSandFSNotFound) {
-		if fr, ok := h.identityStore.(identity.FreshReader); ok {
-			fresh, ferr := fr.GetSandFSFresh(sandfsID)
-			switch {
-			case errors.Is(ferr, identity.ErrSandFSNotFound):
-				return nil, nil
-			case ferr != nil:
-				return nil, fmt.Errorf("delete gate: confirm absent sandfs %s: %w", sandfsID, ferr)
-			default:
-				rec, err = fresh, nil
-			}
-		} else {
-			return nil, nil
-		}
+	rec, err := freshRecord(h.identityStore, sandfsID)
+	if errors.Is(err, identity.ErrSandFSNotFound) || (err == nil && rec == nil) {
+		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("delete gate: read sandfs %s: %w", sandfsID, err)
@@ -1073,13 +1061,6 @@ func (h *HumanHandler) ensureDeletingGate(sandfsID string, refuseActive bool) (*
 //     mounts mid-delete is refused at its own gate (409), so the ordering is
 //     safe even under the deadline-elapsed shortcut.
 func (h *HumanHandler) teardownSandfs(sandfsID string, drainWaitSec int) error {
-	rec, recErr := h.identityStore.GetSandFS(sandfsID)
-	if recErr != nil && !errors.Is(recErr, identity.ErrSandFSNotFound) {
-		// An unreadable record is not "absent": never remove the volume on a
-		// store outage. ensureDeletingGate's fresh-read fallback only licenses
-		// a provable miss.
-		return fmt.Errorf("delete %s: read record: %w", sandfsID, recErr)
-	}
 	// Serialize with attach/swap: without this, a delete that starts from
 	// "detached" can remove the volume while a concurrent attach is swapping it.
 	// A bounded wait keeps one stuck lifecycle op from pinning the delete
@@ -1091,7 +1072,17 @@ func (h *HumanHandler) teardownSandfs(sandfsID string, drainWaitSec int) error {
 		return fmt.Errorf("delete %s: acquire lifecycle lock: %w", sandfsID, lockErr)
 	}
 	defer unlock()
-	initialDetached := recErr == nil && rec.Status == identity.SandfsStatusDetached
+	// The status decision must be linearizable AFTER the lifecycle lock:
+	// reading before the lock let a concurrent attach complete in the wait
+	// window while this delete still believed the sandfs was detached and
+	// skipped the mount drain.
+	rec, recErr := freshRecord(h.identityStore, sandfsID)
+	if recErr != nil && !errors.Is(recErr, identity.ErrSandFSNotFound) {
+		// An unreadable record is not "absent": never remove the volume on a
+		// store outage.
+		return fmt.Errorf("delete %s: read record: %w", sandfsID, recErr)
+	}
+	initialDetached := recErr == nil && rec != nil && rec.Status == identity.SandfsStatusDetached
 	// The delete gate is a PRECONDITION, not a best-effort write: if the
 	// record cannot be moved to deleting (or proven gone), nothing is removed.
 	// The gate returns the record it verified (including one recovered through
@@ -1485,6 +1476,15 @@ func (h *HumanHandler) settleDetached(sandfsID, trigger string) (bool, string) {
 // drain every mount, settle to "detached". Idempotent; re-issue resumes a
 // drain that outlived its budget (202).
 func (h *HumanHandler) detachTemplate(w http.ResponseWriter, r *http.Request, sandfsID string) {
+	lockCtx, lockCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+	defer lockCancel()
+	unlock, lockErr := h.identityStore.LockSandfsLifecycle(lockCtx, sandfsID)
+	if lockErr != nil {
+		h.logger.Warn("detach: acquire lifecycle lock failed", "sandfsID", sandfsID, "error", lockErr)
+		writeJSONError(w, "sandfs lifecycle operation in progress or identity store unavailable; retry", http.StatusServiceUnavailable)
+		return
+	}
+	defer unlock()
 	rec, ok := freshRecordOrError(w, h.identityStore, sandfsID)
 	if !ok {
 		return
@@ -1552,7 +1552,7 @@ type AttachTemplateResponse struct {
 // home policy), then complete the record in one write. The next exec takes
 // the normal cold path and mounts the new template's overlay.
 func (h *HumanHandler) attachTemplate(w http.ResponseWriter, r *http.Request, sandfsID string) {
-	res, ok := h.attachFlow(w, r, sandfsID)
+	res, ok := h.attachFlow(w, r, sandfsID, false)
 	if !ok {
 		return
 	}
@@ -1576,7 +1576,7 @@ type attachResult struct {
 // attachFlow is the attach implementation (no HTTP writing): validation,
 // SwapTemplate on the storage plane, record completion. Returns ok=false
 // after writing the HTTP error when validation or the op fails.
-func (h *HumanHandler) attachFlow(w http.ResponseWriter, r *http.Request, sandfsID string) (*attachResult, bool) {
+func (h *HumanHandler) attachFlow(w http.ResponseWriter, r *http.Request, sandfsID string, lifecycleLocked bool) (*attachResult, bool) {
 	var req AttachTemplateRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, smallJSONBodyLimit)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeJSONError(w, "invalid json", http.StatusBadRequest)
@@ -1602,21 +1602,27 @@ func (h *HumanHandler) attachFlow(w http.ResponseWriter, r *http.Request, sandfs
 		writeJSONError(w, "storage plane unavailable: no template manager and no provision instance connected", http.StatusServiceUnavailable)
 		return nil, false
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute) // auto-pull can move GBs
+	// Do not bind the storage mutation or lifecycle lock to the HTTP request
+	// context: a client disconnect must not cancel SwapTemplate while the
+	// provisioner keeps executing it, nor release the lifecycle lock early.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Minute) // auto-pull can move GBs
 	defer cancel()
 
 	// Serialize the whole attach (record check → storage swap → record
 	// completion) per sandfs. Without this, two concurrent attaches can both
 	// pass the detached check and swap different refs; the record completion
 	// order would then disagree with the marker order. The reload below runs
-	// under the lock, so the status/mode decisions are current.
-	unlock, err := h.identityStore.LockSandfsLifecycle(ctx, sandfsID)
-	if err != nil {
-		h.logger.Warn("attach: acquire lifecycle lock failed", "sandfsID", sandfsID, "error", err)
-		writeJSONError(w, "sandfs lifecycle operation in progress or identity store unavailable; retry", http.StatusServiceUnavailable)
-		return nil, false
+	// under the lock, so the status/mode decisions are current. swapTemplate
+	// holds the same lock across its drain and passes lifecycleLocked=true.
+	if !lifecycleLocked {
+		unlock, err := h.identityStore.LockSandfsLifecycle(ctx, sandfsID)
+		if err != nil {
+			h.logger.Warn("attach: acquire lifecycle lock failed", "sandfsID", sandfsID, "error", err)
+			writeJSONError(w, "sandfs lifecycle operation in progress or identity store unavailable; retry", http.StatusServiceUnavailable)
+			return nil, false
+		}
+		defer unlock()
 	}
-	defer unlock()
 
 	rec, ok := freshRecordOrError(w, h.identityStore, sandfsID)
 	if !ok {
@@ -1736,6 +1742,18 @@ func (h *HumanHandler) swapTemplate(w http.ResponseWriter, r *http.Request, sand
 		return
 	}
 
+	// Hold the lifecycle lock across the drain AND the attach swap. Without
+	// it, detach/swap can answer "detached" or race an in-flight attach; the
+	// re-issued attachFlow below must not re-acquire the non-reentrant lock.
+	lockCtx, lockCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+	defer lockCancel()
+	unlock, lockErr := h.identityStore.LockSandfsLifecycle(lockCtx, sandfsID)
+	if lockErr != nil {
+		h.logger.Warn("swap: acquire lifecycle lock failed", "sandfsID", sandfsID, "error", lockErr)
+		writeJSONError(w, "sandfs lifecycle operation in progress or identity store unavailable; retry", http.StatusServiceUnavailable)
+		return
+	}
+	defer unlock()
 	rec, ok := freshRecordOrError(w, h.identityStore, sandfsID)
 	if !ok {
 		return
@@ -1784,7 +1802,7 @@ func (h *HumanHandler) swapTemplate(w http.ResponseWriter, r *http.Request, sand
 	}
 	attachBody, _ := json.Marshal(attachReq)
 	r.Body = io.NopCloser(bytes.NewReader(attachBody))
-	res, ok := h.attachFlow(w, r, sandfsID)
+	res, ok := h.attachFlow(w, r, sandfsID, true)
 	if !ok {
 		return
 	}

@@ -252,6 +252,74 @@ func TestRPCOpsFailoverOnConnectionDeath(t *testing.T) {
 	}
 }
 
+// A canceled context must not send any provision command at all.
+func TestRPCOpsCanceledContextDoesNotSend(t *testing.T) {
+	var calls atomic.Int32
+	srv := startStreamWithNode(t, func(cmd *pb.ProvisionCommand) *pb.ProvisionResponse {
+		calls.Add(1)
+		return &pb.ProvisionResponse{CommandId: cmd.GetCommandId(), Success: true}
+	})
+	ops := NewRPC(srv, 2*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ops.EnsureVolume(ctx, "sandfs-x", "overlay", "ubuntu:24.04"); err == nil {
+		t.Fatal("canceled EnsureVolume must fail")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("canceled op reached a provisioner: calls=%d", got)
+	}
+}
+
+// SwapTemplate is destructive/non-idempotent for overlay-rw: a transport
+// failure after it was sent must not replay it on another prov instance.
+func TestRPCOpsSwapTemplateDoesNotFailOver(t *testing.T) {
+	srv, lis := startStreamServer(t)
+	var calls atomic.Int32
+	responder := func(cmd *pb.ProvisionCommand, hangup func()) *pb.ProvisionResponse {
+		calls.Add(1)
+		hangup()
+		return nil
+	}
+	dialProvNode(t, lis, "prov-a", responder)
+	dialProvNode(t, lis, "prov-b", responder)
+	ops := NewRPC(srv, 2*time.Second)
+	if _, err := ops.SwapTemplate(context.Background(), "sandfs-x", "test:v2", "reset"); err == nil {
+		t.Fatal("SwapTemplate with a dying prov must return an error")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("SwapTemplate was replayed after transport failure: calls=%d", got)
+	}
+}
+
+// A context deadline while a destructive SwapTemplate is in flight must not
+// fan the command out to another prov instance.
+func TestRPCOpsSwapTemplateTimeoutDoesNotFailOver(t *testing.T) {
+	srv, lis := startStreamServer(t)
+	var calls atomic.Int32
+	release := make(chan struct{})
+	responder := func(cmd *pb.ProvisionCommand, hangup func()) *pb.ProvisionResponse {
+		calls.Add(1)
+		<-release
+		return nil
+	}
+	dialProvNode(t, lis, "prov-a", responder)
+	dialProvNode(t, lis, "prov-b", responder)
+	ops := NewRPC(srv, 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := ops.SwapTemplate(ctx, "sandfs-x", "test:v2", "reset"); err == nil {
+		close(release)
+		t.Fatal("timed-out SwapTemplate must fail")
+	}
+	close(release)
+	time.Sleep(50 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("timed-out SwapTemplate was sent to %d provisioners, want 1", got)
+	}
+}
+
 // The full round trip: a storage op crosses the stream, reaches the prov
 // node, and the response's fields land on the caller's result — plus the
 // named-503 path when no prov instance is connected.

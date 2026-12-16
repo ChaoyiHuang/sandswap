@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -304,6 +305,184 @@ func TestConcurrentAttachSerializedByLifecycleLock(t *testing.T) {
 	}
 	if strings.TrimSpace(string(marker)) != "test:v2" {
 		t.Fatalf("volume marker = %q, want test:v2", marker)
+	}
+}
+
+func doHumanRequestWithContext(h *handler.HumanHandler, ctx context.Context, method, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+type recordingDrainer struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (d *recordingDrainer) Drain(string, string, string, time.Duration) bool {
+	d.mu.Lock()
+	d.calls++
+	d.mu.Unlock()
+	return true
+}
+
+func (d *recordingDrainer) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.calls
+}
+
+// The attach storage op and lifecycle lock must survive HTTP client
+// cancellation: a canceled request must not release the lock while SwapTemplate
+// is still running on the provisioner.
+func TestAttachIgnoresRequestCancellationUntilSwapCompletes(t *testing.T) {
+	gw := setupTestGateway(t)
+	rec, _, err := gw.reg.CreateSandFS(t.Context(), gw.agentID, identity.CreateSandFSRequest{
+		Name: "cancel-attach", Template: "test:v1", Mode: "overlay-rw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setSandfsStatus(t, gw, rec.ID, identity.SandfsStatusDetached)
+	blocking := &blockingSwapOps{
+		Ops:     gw.storage,
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	gw.reg.SetStorageOps(blocking)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	firstCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstCh <- doHumanRequestWithContext(gw.humanHandler, ctx, "POST", "/human/sandfs/"+rec.ID+"/attach-template", `{"template_ref":"test:v2"}`)
+	}()
+	select {
+	case <-blocking.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first attach never reached the storage swap")
+	}
+	cancel()
+	time.Sleep(150 * time.Millisecond)
+
+	secondCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		secondCh <- doHumanRequest(gw.humanHandler, "POST", "/human/sandfs/"+rec.ID+"/attach-template", `{"template_ref":"test:v3"}`)
+	}()
+	time.Sleep(150 * time.Millisecond)
+	if callCount := blocking.callCount(); callCount != 1 {
+		t.Fatalf("second attach entered storage after request cancellation: calls=%d", callCount)
+	}
+	close(blocking.release)
+	r1 := <-firstCh
+	if r1.Code != http.StatusOK {
+		t.Fatalf("canceled request must still finish its storage swap: %d %s", r1.Code, r1.Body.String())
+	}
+	r2 := <-secondCh
+	if r2.Code != http.StatusConflict {
+		t.Fatalf("second attach after first completed: want 409, got %d %s", r2.Code, r2.Body.String())
+	}
+	fresh, _ := gw.reg.Store().GetSandFS(rec.ID)
+	if fresh.Template != "test:v2" || fresh.Status != "" {
+		t.Fatalf("record after canceled attach: %+v", fresh)
+	}
+}
+
+// A delete waiting on the lifecycle lock must read the record AFTER acquiring
+// it. If an attach completes during the wait, the active mount must be drained
+// rather than skipped as "detached".
+func TestDeleteAfterConcurrentAttachDrainsActiveMount(t *testing.T) {
+	gw := setupTestGateway(t)
+	rec, _, err := gw.reg.CreateSandFS(t.Context(), gw.agentID, identity.CreateSandFSRequest{
+		Name: "delete-after-attach", Template: "test:v1", Mode: "overlay-rw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setSandfsStatus(t, gw, rec.ID, identity.SandfsStatusDetached)
+	dr := &recordingDrainer{}
+	gw.humanHandler.SetDrainer(dr)
+	blocking := &blockingSwapOps{
+		Ops:     gw.storage,
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	gw.reg.SetStorageOps(blocking)
+
+	attachCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		attachCh <- doHumanRequest(gw.humanHandler, "POST", "/human/sandfs/"+rec.ID+"/attach-template", `{"template_ref":"test:v2"}`)
+	}()
+	select {
+	case <-blocking.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("attach never reached the storage swap")
+	}
+	deleteCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		deleteCh <- doHumanRequest(gw.humanHandler, "DELETE", "/human/sandfs/"+rec.ID, "")
+	}()
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case r := <-deleteCh:
+		t.Fatalf("delete returned before the attach released the lifecycle lock: %d %s", r.Code, r.Body.String())
+	default:
+	}
+	close(blocking.release)
+	if r := <-attachCh; r.Code != http.StatusOK {
+		t.Fatalf("attach: %d %s", r.Code, r.Body.String())
+	}
+	if r := <-deleteCh; r.Code != http.StatusNoContent {
+		t.Fatalf("delete after attach: %d %s", r.Code, r.Body.String())
+	}
+	if dr.count() == 0 {
+		t.Fatal("delete skipped lifecycleDrain after an attach became active during its lock wait")
+	}
+}
+
+// Detach must serialize with an in-flight attach too: it must not answer
+// "detached" while the attach still holds the lifecycle lock.
+func TestDetachWaitsForInFlightAttach(t *testing.T) {
+	gw := setupTestGateway(t)
+	rec, _, err := gw.reg.CreateSandFS(t.Context(), gw.agentID, identity.CreateSandFSRequest{
+		Name: "detach-after-attach", Template: "test:v1", Mode: "overlay-rw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setSandfsStatus(t, gw, rec.ID, identity.SandfsStatusDetached)
+	gw.humanHandler.SetDrainer(&recordingDrainer{})
+	blocking := &blockingSwapOps{
+		Ops:     gw.storage,
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	gw.reg.SetStorageOps(blocking)
+	attachCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		attachCh <- doHumanRequest(gw.humanHandler, "POST", "/human/sandfs/"+rec.ID+"/attach-template", `{"template_ref":"test:v2"}`)
+	}()
+	select {
+	case <-blocking.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("attach never reached the storage swap")
+	}
+	detachCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		detachCh <- doHumanRequest(gw.humanHandler, "POST", "/human/sandfs/"+rec.ID+"/detach-template", `{"wait_sec":1}`)
+	}()
+	select {
+	case r := <-detachCh:
+		t.Fatalf("detach returned while attach held the lifecycle lock: %d %s", r.Code, r.Body.String())
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(blocking.release)
+	if r := <-attachCh; r.Code != http.StatusOK {
+		t.Fatalf("attach: %d %s", r.Code, r.Body.String())
+	}
+	if r := <-detachCh; r.Code != http.StatusOK {
+		t.Fatalf("detach after attach: %d %s", r.Code, r.Body.String())
 	}
 }
 

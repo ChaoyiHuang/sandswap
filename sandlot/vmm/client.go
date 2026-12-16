@@ -174,19 +174,13 @@ func (c *Client) SetFs(ctx context.Context, id, tag string, allowedDirs []string
 // The VMM derives <volumeDir>/rootfs (read-only lower) and
 // <volumeDir>/rootfs-upper (writable upper), validates the upper's template
 // stamp, and performs the swap in the same critical section as the reuse
-// tripwire/revoke. Both raw and HTTP transports carry it (same-release
-// components only).
+// tripwire/revoke. Only the raw control-frame transport can carry the
+// overlay descriptor: BackendFsConfig.overlay is deliberately #[serde(skip)]
+// so generic JSON config cannot enable the backend. Fail closed instead of
+// silently degrading an overlay-rw mount to a read-only plain passthrough.
 func (c *Client) SetFsOverlay(ctx context.Context, id, tag, volumeDir, alias string) error {
 	if setFsUseHTTP.Load() {
-		return c.do(ctx, http.MethodPut, "/api/v1/vm.set-fs", map[string]interface{}{
-			"id":  id,
-			"tag": tag,
-			"backendfs_config": map[string]interface{}{
-				"allowed_dirs": []string{volumeDir},
-				"alias":        alias,
-				"overlay":      map[string]interface{}{"volume_dir": volumeDir},
-			},
-		}, nil)
+		return fmt.Errorf("overlay-rw activation requires the raw set-fs transport (setfs-transport=raw); HTTP JSON does not carry the overlay backend")
 	}
 	return c.rawSetFsOverlay(ctx, id, tag, volumeDir, alias)
 }
