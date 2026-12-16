@@ -82,27 +82,26 @@ fn synthetic_statfs() -> libc::statvfs64 {
 }
 const META_NAME: &[u8] = b".sandswap-meta";
 const META_TMP_NAME: &[u8] = b".sandswap-meta.tmp";
-/// The one binary metadata format (pre-production, so no migration path is
-/// kept): a fixed header, a compacted snapshot of the live override table,
-/// then CRC-framed append WAL records. Cold activation reads and replays the
-/// file without compacting it; compaction is only a write-path operation.
+#[path = "sandswapfs_meta.rs"]
+mod metadata;
+use metadata::{load_meta, OverrideTable, MAX_INDEX_BYTES, MAX_REPLAY_WORK, WAL_LINK, WAL_MOVE};
+
+/// SSWMETA1 is still readable. Compaction writes checksummed, indexed
+/// SSWMETA2 pages. Both formats use the same bounded, CRC-framed WAL.
 const META_MAGIC: &[u8; 8] = b"SSWMETA1";
 const META_HEADER_LEN: usize = 28;
 const STAMP_NAME: &[u8] = b".sandswap-template";
 const OPAQUE_NAME: &[u8] = b".sandswap-opaque";
 const WH_PREFIX: &[u8] = b".wh.";
 const TMP_PREFIX: &[u8] = b".sandswap-tmp-";
-/// Hard cap on the live snapshot region. The cold load cost is bounded by
-/// this plus `MAX_WAL_BYTES` plus at most one WAL frame.
-const MAX_SNAPSHOT_BYTES: u64 = 8 << 20;
-/// Compact once the WAL has grown by this many bytes since the snapshot.
-/// WAL growth alone triggers compaction; a large snapshot never does.
+/// A toolchain, SDK, two Linux trees and build output measured 222,062
+/// live paths and 14.46 MiB of encoded entries. Bound both independently.
+/// The small page directory is accounted for separately.
+const MAX_SNAPSHOT_BYTES: u64 = 64 << 20;
+const MAX_META_ENTRIES: usize = 524_288;
 const MAX_WAL_BYTES: u64 = 2 << 20;
-/// Hard bound on the live override table (paths). Beyond it the overlay stops
-/// persisting new metadata (xattr sets fail ENOSPC, mode/owner records are
-/// skipped) so a hostile create/chmod storm cannot grow the daemon heap
-/// without bound. The tenant's storage quota remains the primary limit.
-const MAX_META_ENTRIES: usize = 65_536;
+/// Avoid replaying a bulk install on each subsequent short lease.
+const CHECKPOINT_WAL_BYTES: u64 = 128 << 10;
 const MAX_XATTR_NAME: usize = 255;
 const MAX_XATTR_VALUE: usize = 64 << 10;
 /// Aggregate cap over virtual xattrs and masked-lower-xattr names, including
@@ -112,9 +111,10 @@ const MAX_PATH_LEN: usize = 4096;
 /// Upper bound for one binary WAL payload (largest legal xattr value plus
 /// path/name/length overhead).
 const MAX_META_RECORD_BYTES: usize = 256 << 10;
-/// Bounded cold-read cap for the whole metadata file.
+/// Bound the entire file before reading the index or the WAL.
 const MAX_META_FILE_BYTES: u64 = (META_HEADER_LEN as u64)
     + MAX_SNAPSHOT_BYTES
+    + MAX_INDEX_BYTES as u64
     + MAX_WAL_BYTES
     + MAX_META_RECORD_BYTES as u64
     + 64;
@@ -559,7 +559,7 @@ struct Overlay {
     by_path: HashMap<Vec<u8>, u64>,
     root_id: u64,
     handles: HashMap<u64, OHandle>,
-    overrides: HashMap<Vec<u8>, Override>,
+    overrides: OverrideTable,
     meta: File,
     /// Valid WAL bytes following the snapshot region.
     meta_appended: u64,
@@ -570,11 +570,11 @@ struct Overlay {
     /// Whether the file currently begins with a valid format header. An empty
     /// file gets its header lazily on the first append.
     meta_initialized: bool,
-    /// Set false after a metadata persistence failure so a failed compaction or
-    /// unwritable file is not retried on every subsequent mutation.
-    meta_writable: bool,
-    /// Aggregate virtual xattr bytes currently held in the override table.
-    xattr_bytes: usize,
+    meta_legacy: bool,
+    /// Return the first persistence failure until this activation ends.
+    meta_error: Option<i32>,
+    meta_dirty: bool,
+    replay_work: usize,
 }
 
 struct State {
@@ -762,8 +762,10 @@ impl Overlay {
             meta_appended: loaded.appended,
             meta_truncate_to: loaded.truncate_to,
             meta_initialized: loaded.initialized,
-            meta_writable: true,
-            xattr_bytes: loaded.xattr_bytes,
+            meta_legacy: loaded.legacy,
+            meta_error: None,
+            meta_dirty: false,
+            replay_work: loaded.replay_work,
         };
         // Activation is read-only for metadata: a valid snapshot+WAL is
         // served as-is, a torn tail is truncated lazily before the next
@@ -781,7 +783,7 @@ impl Overlay {
         let id = self.root_id;
         self.bump_lookup(id)?;
         let mut attr = stat_at(&self.lower, b"")?;
-        self.present(&mut attr, b"");
+        self.present(&mut attr, b"")?;
         Ok(Entry {
             inode: id,
             generation: 0,
@@ -864,11 +866,7 @@ impl Overlay {
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))
     }
 
-    fn override_for(&self, rel: &[u8]) -> Option<&Override> {
-        self.overrides.get(rel)
-    }
-
-    fn present(&self, st: &mut libc::stat64, rel: &[u8]) {
+    fn present(&self, st: &mut libc::stat64, rel: &[u8]) -> io::Result<()> {
         st.st_uid = 0;
         st.st_gid = 0;
         st.st_dev = VIRTUAL_DEV;
@@ -876,7 +874,7 @@ impl Overlay {
         // between lookup and readdir. Hardlink identity is a documented v1
         // limitation (see the SEP).
         st.st_ino = ino_for_path(rel);
-        if let Some(ov) = self.override_for(rel) {
+        if let Some(ov) = self.overrides.get(rel)? {
             if let Some(uid) = ov.uid {
                 st.st_uid = uid;
             }
@@ -887,12 +885,13 @@ impl Overlay {
                 st.st_mode = (st.st_mode & libc::S_IFMT) | (mode & 0o7777);
             }
         }
+        Ok(())
     }
 
     /// Presentation for an inode, including a deleted (open-but-unlinked)
     /// inode's frozen snapshot. The snapshot keeps the old owner/mode/st_ino
     /// visible on the surviving file descriptor after a same-name recreate.
-    fn present_inode(&self, st: &mut libc::stat64, ino: &OInode) {
+    fn present_inode(&self, st: &mut libc::stat64, ino: &OInode) -> io::Result<()> {
         st.st_uid = 0;
         st.st_gid = 0;
         st.st_dev = VIRTUAL_DEV;
@@ -903,7 +902,7 @@ impl Overlay {
         let ov = if ino.deleted {
             ino.saved.as_ref().map(|(o, _)| o)
         } else {
-            self.overrides.get(&ino.rel)
+            self.overrides.get(&ino.rel)?
         };
         if let Some(ov) = ov {
             if let Some(uid) = ov.uid {
@@ -916,42 +915,28 @@ impl Overlay {
                 st.st_mode = (st.st_mode & libc::S_IFMT) | (mode & 0o7777);
             }
         }
-    }
-
-    /// Record the creating process's uid/gid as the virtual owner of a newly
-    /// created inode. Presenting every new object as 0:0 makes the creating
-    /// non-root process (apt's `_apt`, uid 42) a non-owner of its own file, so
-    /// the kernel rejects its later fchmod/fchown with EPERM even though the
-    /// overlay would happily record the metadata.
-    fn record_owner(&mut self, rel: &[u8], uid: u32, gid: u32) -> io::Result<()> {
-        if uid == 0 && gid == 0 {
-            return Ok(());
-        }
-        self.record_override(rel, |o| {
-            o.uid = Some(uid);
-            o.gid = Some(gid);
-        })
+        Ok(())
     }
 
     /// Resolve the lower-layer path backing a logical path, following the
     /// longest ancestor origin redirect (if any).
-    fn lower_path(&self, rel: &[u8]) -> Vec<u8> {
+    fn lower_path(&self, rel: &[u8]) -> io::Result<Vec<u8>> {
         if rel.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut end = rel.len();
         loop {
             if let Some(redir) = self
                 .overrides
-                .get(&rel[..end])
+                .get(&rel[..end])?
                 .and_then(|o| o.redirect.as_ref())
             {
                 if end == rel.len() {
-                    return redir.clone();
+                    return Ok(redir.clone());
                 }
                 let mut out = redir.clone();
                 out.extend_from_slice(&rel[end..]);
-                return out;
+                return Ok(out);
             }
             let Some(i) = rel[..end].iter().rposition(|&b| b == b'/') else {
                 break;
@@ -961,190 +946,117 @@ impl Overlay {
             }
             end = i;
         }
-        rel.to_vec()
+        Ok(rel.to_vec())
     }
 
-    /// Persist an origin redirect for a renamed lower-backed directory.
-    fn record_redirect(&mut self, rel: &[u8], lower: &[u8]) -> io::Result<()> {
-        if !valid_redirect_target(lower) {
-            return Err(einval());
-        }
-        if !self.overrides.contains_key(rel) && self.overrides.len() >= MAX_META_ENTRIES {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
-        }
-        let payload = wal_redirect(rel, lower);
-        let mut ov = self.overrides.get(rel).cloned().unwrap_or_default();
-        ov.redirect = Some(lower.to_vec());
-        self.overrides.insert(rel.to_vec(), ov);
-        self.append_meta(&payload);
-        Ok(())
-    }
-
-    /// Carry a path's metadata overrides (including virtual xattrs) to a new
-    /// hard link name.
-    fn copy_override(&mut self, src: &[u8], dst: &[u8]) -> io::Result<()> {
-        if let Some(ov) = self.overrides.get(src).cloned() {
-            if !self.overrides.contains_key(dst) && self.overrides.len() >= MAX_META_ENTRIES {
-                return Ok(());
-            }
-            let old_bytes = self
-                .overrides
-                .get(dst)
-                .map(override_xattr_bytes)
-                .unwrap_or(0);
-            let new_bytes = override_xattr_bytes(&ov);
-            let new_total = self
-                .xattr_bytes
-                .saturating_sub(old_bytes)
-                .saturating_add(new_bytes);
-            if new_total > MAX_XATTR_BYTES {
-                return Ok(());
-            }
-            self.xattr_bytes = new_total;
-            self.overrides.insert(dst.to_vec(), ov.clone());
-            self.append_meta(&wal_meta(dst, &ov));
-            for (name, value) in &ov.xattrs {
-                self.append_meta(&wal_xattr_set(dst, name, value));
-            }
-            for name in &ov.xattr_removed {
-                self.append_meta(&wal_xattr_remove(dst, name));
-            }
-        }
-        Ok(())
-    }
-
-    /// Record a mode/owner override. The operation that requested it has
-    /// already succeeded; if the table is full the record is skipped and the
-    /// presentation falls back to the host stat (bounded-memory policy).
+    #[cfg(test)]
     fn record_override(&mut self, rel: &[u8], f: impl FnOnce(&mut Override)) -> io::Result<()> {
-        if !self.overrides.contains_key(rel) && self.overrides.len() >= MAX_META_ENTRIES {
-            debug!("overlay: override table full; skipping metadata record");
-            return Ok(());
-        }
-        let mut ov = self.overrides.get(rel).cloned().unwrap_or_default();
+        let mut ov = self.overrides.get(rel)?.cloned().unwrap_or_default();
         f(&mut ov);
-        let payload = wal_meta(rel, &ov);
-        self.overrides.insert(rel.to_vec(), ov);
-        self.append_meta(&payload);
-        Ok(())
+        self.with_meta(&wal_meta(rel, &ov), |_| Ok(()))
     }
 
-    /// Store a virtual xattr. Values never reach the host filesystem, so the
-    /// daemon needs no capability, the host volume never carries guest
-    /// capabilities, and a shared backend without xattr support still works.
     fn record_xattr_set(&mut self, rel: &[u8], name: &[u8], value: &[u8]) -> io::Result<()> {
         if !valid_meta_xattr_name(name) || value.len() > MAX_XATTR_VALUE {
             return Err(io::Error::from_raw_os_error(libc::E2BIG));
         }
-        if !self.overrides.contains_key(rel) && self.overrides.len() >= MAX_META_ENTRIES {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
-        }
-        let mut ov = self.overrides.get(rel).cloned().unwrap_or_default();
-        let old_bytes = override_xattr_bytes(&ov);
-        ov.xattrs.insert(name.to_vec(), value.to_vec());
-        ov.xattr_removed.remove(name);
-        let new_total = self
-            .xattr_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(override_xattr_bytes(&ov));
-        if new_total > MAX_XATTR_BYTES {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
-        }
-        self.xattr_bytes = new_total;
-        let payload = wal_xattr_set(rel, name, value);
-        self.overrides.insert(rel.to_vec(), ov);
-        self.append_meta(&payload);
-        Ok(())
+        self.with_meta(&wal_xattr_set(rel, name, value), |_| Ok(()))
     }
 
-    /// Mask a lower xattr (the guest's removexattr), or drop a virtual one.
     fn record_xattr_removed(&mut self, rel: &[u8], name: &[u8]) -> io::Result<()> {
         if !valid_meta_xattr_name(name) {
             return Err(io::Error::from_raw_os_error(libc::E2BIG));
         }
-        if !self.overrides.contains_key(rel) && self.overrides.len() >= MAX_META_ENTRIES {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
-        }
-        let mut ov = self.overrides.get(rel).cloned().unwrap_or_default();
-        let old_bytes = override_xattr_bytes(&ov);
-        ov.xattrs.remove(name);
-        ov.xattr_removed.insert(name.to_vec());
-        let new_total = self
-            .xattr_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(override_xattr_bytes(&ov));
-        if new_total > MAX_XATTR_BYTES {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
-        }
-        self.xattr_bytes = new_total;
-        let payload = wal_xattr_remove(rel, name);
-        self.overrides.insert(rel.to_vec(), ov);
-        self.append_meta(&payload);
-        Ok(())
+        self.with_meta(&wal_xattr_remove(rel, name), |_| Ok(()))
     }
 
-    /// Drop every override for a path and its descendants (unlink/rmdir and
-    /// rename-over-a-target). A tombstone record makes the deletion survive a
-    /// reload; recreating the path then starts from clean metadata.
-    fn remove_overrides(&mut self, rel: &[u8]) {
-        let mut prefix = rel.to_vec();
-        prefix.push(b'/');
-        let keys: Vec<Vec<u8>> = self
-            .overrides
-            .keys()
-            .filter(|k| k.as_slice() == rel || k.starts_with(&prefix))
-            .cloned()
-            .collect();
-        let mut removed = false;
-        for k in keys {
-            if let Some(ov) = self.overrides.remove(&k) {
-                removed = true;
-                self.xattr_bytes = self
-                    .xattr_bytes
-                    .saturating_sub(override_xattr_bytes(&ov));
-            }
-        }
-        if removed {
-            self.append_meta(&wal_delete(rel));
+    fn check_meta(&self) -> io::Result<()> {
+        match self.meta_error {
+            Some(errno) => Err(io::Error::from_raw_os_error(errno)),
+            None => Ok(()),
         }
     }
 
-    fn append_meta(&mut self, payload: &[u8]) {
-        if !self.meta_writable {
-            return;
+    /// Reserve the full change and append it before publishing a name or
+    /// changing the live view. No other writer can interleave under the
+    /// overlay lock. A refused namespace operation rolls back its WAL frame.
+    fn with_meta<T>(
+        &mut self,
+        payload: &[u8],
+        op: impl FnOnce(&File) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.check_meta()?;
+        if payload.is_empty() {
+            return op(&self.upper);
         }
         if payload.len() > MAX_META_RECORD_BYTES {
-            debug!("overlay: metadata record exceeds the record cap; disabling appends");
-            self.meta_writable = false;
-            return;
+            return Err(io::Error::from_raw_os_error(libc::E2BIG));
         }
-        if self.meta_appended >= MAX_WAL_BYTES {
-            if let Err(e) = self.compact_meta() {
-                debug!("overlay: meta compaction failed: {e}");
-                self.meta_writable = false;
-                return;
-            }
+        let change = self.overrides.prepare(payload)?;
+        if change.is_empty() {
+            return op(&self.upper);
         }
         let frame = encode_meta_frame(payload);
-        if let Err(e) = self.prepare_meta_append() {
-            debug!("overlay: meta append preparation failed: {e}");
-            self.meta_writable = false;
-            return;
-        }
-        self.meta_appended = self.meta_appended.saturating_add(frame.len() as u64);
-        if let Err(e) = self.meta.write_all(&frame) {
-            // Persistence is best-effort: the in-memory view stays
-            // authoritative for this generation.
-            debug!("overlay: meta append failed: {e}");
-            self.meta_writable = false;
-            return;
-        }
-        if self.meta_appended >= MAX_WAL_BYTES {
-            if let Err(e) = self.compact_meta() {
-                debug!("overlay: meta compaction failed: {e}");
-                self.meta_writable = false;
+        let result = (|| -> io::Result<u64> {
+            if self.meta_legacy
+                || self.meta_appended + frame.len() as u64 > MAX_WAL_BYTES
+                || self.replay_work + change.work > MAX_REPLAY_WORK
+            {
+                self.compact_meta()?;
             }
+            self.prepare_meta_append()?;
+            let before = self.meta.metadata()?.len();
+            if let Err(e) = self.meta.write_all(&frame) {
+                // Remove any partial frame. Even if truncation fails, an
+                // incomplete final frame is ignored on the next activation.
+                let _ = self.meta.set_len(before);
+                return Err(e);
+            }
+            Ok(before)
+        })();
+        let before = result.map_err(|e| {
+            self.meta_error = Some(e.raw_os_error().unwrap_or(libc::EIO));
+            e
+        })?;
+        let value = match op(&self.upper) {
+            Ok(value) => value,
+            Err(e) => {
+                if let Err(rollback) = self.meta.set_len(before) {
+                    self.meta_error = Some(rollback.raw_os_error().unwrap_or(libc::EIO));
+                    return Err(rollback);
+                }
+                return Err(e);
+            }
+        };
+        self.meta_appended += frame.len() as u64;
+        self.replay_work += change.work;
+        self.overrides.commit(change);
+        self.meta_dirty = true;
+        Ok(value)
+    }
+
+    /// Set the creator and the guest-visible mode together, including when
+    /// host group access must be wider than the guest requested.
+    fn create_meta(rel: &[u8], mode: Option<u32>, uid: u32, gid: u32) -> Vec<u8> {
+        if mode.is_none() && uid == 0 && gid == 0 {
+            return Vec::new();
         }
+        let mut ov = Override {
+            mode,
+            ..Default::default()
+        };
+        if uid != 0 || gid != 0 {
+            ov.uid = Some(uid);
+            ov.gid = Some(gid);
+        }
+        wal_meta(rel, &ov)
+    }
+
+    fn copy_mode(&self, rel: &[u8], shown: u32, host: u32) -> io::Result<Vec<u8>> {
+        let mode = (shown != host & 0o7777
+            && !self.overrides.get(rel)?.is_some_and(|o| o.mode.is_some()))
+        .then_some(shown);
+        Ok(Self::create_meta(rel, mode, 0, 0))
     }
 
     /// Repairs ignored by activation are deferred to the first append: cold
@@ -1160,7 +1072,7 @@ impl Overlay {
             self.meta_truncate_to = None;
         }
         if !self.meta_initialized {
-            let header = encode_meta_header(0, 0, &[]);
+            let header = metadata::indexed_header(0, 0, &[]);
             self.meta.write_all(&header)?;
             self.meta_initialized = true;
             self.meta_appended = 0;
@@ -1168,72 +1080,66 @@ impl Overlay {
         Ok(())
     }
 
-    /// Rewrite the snapshot as a compact binary image (tmp file + rename),
-    /// fsync it, and reopen the append handle.
     fn compact_meta(&mut self) -> io::Result<()> {
-        if self.overrides.len() > MAX_META_ENTRIES {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
-        }
-        let mut body = Vec::with_capacity(4096);
-        let mut entries: Vec<(&Vec<u8>, &Override)> = self.overrides.iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        for (rel, ov) in entries {
-            encode_snapshot_entry(&mut body, rel, ov);
-            if body.len() as u64 > MAX_SNAPSHOT_BYTES {
-                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
-            }
-        }
-        let header = encode_meta_header(
-            body.len() as u64,
-            self.overrides.len() as u32,
-            &body,
-        );
-        {
-            let tmp = open_in_root(
-                &self.upper,
-                META_TMP_NAME,
-                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW,
-                Some(0o660),
-            )?;
-            let mut tmp = tmp;
-            tmp.write_all(&header)?;
-            tmp.write_all(&body)?;
-            tmp.flush()?;
-            if unsafe { libc::fdatasync(tmp.as_raw_fd()) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        rename_at(&self.upper, META_TMP_NAME, META_NAME, 0)?;
-        // fsync the directory so the rename survives a crash.
-        if let Ok(dir) = open_in_root(
+        let (header, index, body) = self.overrides.snapshot()?;
+        let dir = open_in_root(
             &self.upper,
             b"",
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
             None,
-        ) {
-            let _ = unsafe { libc::fsync(dir.as_raw_fd()) };
+        )?;
+        match unlink_at(&self.upper, META_TMP_NAME, 0) {
+            Err(e) if !err_is(&e, libc::ENOENT) => return Err(e),
+            _ => {}
         }
-        let c = cpath(META_NAME)?;
-        let fd = unsafe {
-            libc::openat(
-                self.upper.as_raw_fd(),
-                c.as_ptr(),
-                libc::O_RDWR | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+        // Keep the new append handle open across rename. A failed reopen
+        // must never leave a writer appending to the unlinked old inode.
+        let mut tmp = open_in_root(
+            &self.upper,
+            META_TMP_NAME,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_APPEND | libc::O_NOFOLLOW,
+            Some(0o660),
+        )?;
+        let publish = (|| {
+            tmp.write_all(&header)?;
+            tmp.write_all(&index)?;
+            tmp.write_all(&body)?;
+            tmp.sync_data()?;
+            rename_at(&self.upper, META_TMP_NAME, META_NAME, 0)
+        })();
+        if let Err(e) = publish {
+            let _ = unlink_at(&self.upper, META_TMP_NAME, 0);
+            return Err(e);
         }
-        self.meta = unsafe { File::from_raw_fd(fd) };
+        self.meta = tmp;
+        self.meta_legacy = false;
+        self.overrides.release_snapshot();
         self.meta_appended = 0;
+        self.replay_work = 0;
         self.meta_truncate_to = None;
         self.meta_initialized = true;
-        self.meta_writable = true;
-        Ok(())
+        dir.sync_all()
     }
 
-    fn sync_meta(&mut self) {
-        let _ = unsafe { libc::fdatasync(self.meta.as_raw_fd()) };
+    fn sync_meta(&self) -> io::Result<()> {
+        self.meta.sync_data()?;
+        self.check_meta()
+    }
+
+    fn finish_meta(&mut self) {
+        // The revoke/destroy trait hooks cannot return an error. Sync the
+        // actual WAL even if the optional checkpoint cannot be published.
+        if self.meta_dirty
+            && self.meta_appended >= CHECKPOINT_WAL_BYTES
+            && self.meta_error.is_none()
+        {
+            if let Err(e) = self.compact_meta() {
+                error!("overlay metadata checkpoint failed: {e}");
+            }
+        }
+        if let Err(e) = self.sync_meta() {
+            error!("overlay metadata sync failed: {e}");
+        }
     }
 
     /// Directory fsync: persist the upper directory's entries (creates,
@@ -1246,33 +1152,33 @@ impl Overlay {
         if ino.kind != libc::S_IFDIR {
             return Err(enotdir());
         }
-        if let Ok(dir) = open_in_root(
+        match open_in_root(
             &self.upper,
             &ino.rel,
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
             None,
         ) {
-            let r = unsafe {
-                if datasync {
-                    libc::fdatasync(dir.as_raw_fd())
-                } else {
-                    libc::fsync(dir.as_raw_fd())
-                }
-            };
-            if r < 0 {
-                return Err(io::Error::last_os_error());
-            }
+            Ok(dir) if datasync => dir.sync_data()?,
+            Ok(dir) => dir.sync_all()?,
+            Err(e) if err_is(&e, libc::ENOENT) && !ino.in_upper => {}
+            Err(e) => return Err(e),
         }
-        self.sync_meta();
-        Ok(())
+        self.sync_meta()
     }
 
-    fn lower_xattr_exists(&self, rel: &[u8], name: &[u8]) -> bool {
-        let lower_rel = self.lower_path(rel);
-        match open_in_root(&self.lower, &lower_rel, libc::O_RDONLY | libc::O_NONBLOCK, None) {
-            Ok(f) => xattr_len(f.as_raw_fd(), name).is_some(),
-            Err(_) => false,
-        }
+    fn lower_xattr_exists(&self, rel: &[u8], name: &[u8]) -> io::Result<bool> {
+        let lower_rel = self.lower_path(rel)?;
+        Ok(
+            match open_in_root(
+                &self.lower,
+                &lower_rel,
+                libc::O_RDONLY | libc::O_NONBLOCK,
+                None,
+            ) {
+                Ok(f) => xattr_len(f.as_raw_fd(), name).is_some(),
+                Err(_) => false,
+            },
+        )
     }
 
     fn xattr_get(&mut self, inode: u64, name: &[u8], size: u32) -> io::Result<GetxattrReply> {
@@ -1283,7 +1189,7 @@ impl Overlay {
         if ino.kind == libc::S_IFLNK {
             return Err(eopnotsupp());
         }
-        if let Some(ov) = self.overrides.get(&ino.rel) {
+        if let Some(ov) = self.overrides.get(&ino.rel)? {
             if let Some(v) = ov.xattrs.get(name) {
                 return reply_xattr(v, size);
             }
@@ -1292,10 +1198,13 @@ impl Overlay {
             }
         }
         if ino.in_lower {
-            let lower_rel = self.lower_path(&ino.rel);
-            if let Ok(f) =
-                open_in_root(&self.lower, &lower_rel, libc::O_RDONLY | libc::O_NONBLOCK, None)
-            {
+            let lower_rel = self.lower_path(&ino.rel)?;
+            if let Ok(f) = open_in_root(
+                &self.lower,
+                &lower_rel,
+                libc::O_RDONLY | libc::O_NONBLOCK,
+                None,
+            ) {
                 match fd_get_xattr(f.as_raw_fd(), name, size) {
                     Ok(r) => return Ok(r),
                     Err(e) if err_is(&e, libc::ENODATA) => {}
@@ -1320,16 +1229,19 @@ impl Overlay {
         }
         let mut names: HashSet<Vec<u8>> = HashSet::new();
         if ino.in_lower {
-            let lower_rel = self.lower_path(&ino.rel);
-            if let Ok(f) =
-                open_in_root(&self.lower, &lower_rel, libc::O_RDONLY | libc::O_NONBLOCK, None)
-            {
+            let lower_rel = self.lower_path(&ino.rel)?;
+            if let Ok(f) = open_in_root(
+                &self.lower,
+                &lower_rel,
+                libc::O_RDONLY | libc::O_NONBLOCK,
+                None,
+            ) {
                 if let Ok(list) = fd_list_xattrs(f.as_raw_fd()) {
                     names.extend(list);
                 }
             }
         }
-        if let Some(ov) = self.overrides.get(&ino.rel) {
+        if let Some(ov) = self.overrides.get(&ino.rel)? {
             names.extend(ov.xattrs.keys().cloned());
             for n in &ov.xattr_removed {
                 names.remove(n);
@@ -1368,17 +1280,11 @@ impl Overlay {
         if ino.kind == libc::S_IFLNK {
             return Err(eopnotsupp());
         }
-        let masked = self
-            .overrides
-            .get(&ino.rel)
-            .map(|o| o.xattr_removed.contains(name))
-            .unwrap_or(false);
-        let virt = self
-            .overrides
-            .get(&ino.rel)
-            .map(|o| o.xattrs.contains_key(name))
-            .unwrap_or(false);
-        let exists = virt || (!masked && ino.in_lower && self.lower_xattr_exists(&ino.rel, name));
+        let fields = self.overrides.get(&ino.rel)?;
+        let masked = fields.is_some_and(|o| o.xattr_removed.contains(name));
+        let virt = fields.is_some_and(|o| o.xattrs.contains_key(name));
+        let exists =
+            virt || (!masked && ino.in_lower && self.lower_xattr_exists(&ino.rel, name)?);
         if flags & XATTR_CREATE != 0 && exists {
             return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
@@ -1396,17 +1302,10 @@ impl Overlay {
         if ino.kind == libc::S_IFLNK {
             return Err(eopnotsupp());
         }
-        let masked = self
-            .overrides
-            .get(&ino.rel)
-            .map(|o| o.xattr_removed.contains(name))
-            .unwrap_or(false);
-        let virt = self
-            .overrides
-            .get(&ino.rel)
-            .map(|o| o.xattrs.contains_key(name))
-            .unwrap_or(false);
-        let lower = !masked && ino.in_lower && self.lower_xattr_exists(&ino.rel, name);
+        let fields = self.overrides.get(&ino.rel)?;
+        let masked = fields.is_some_and(|o| o.xattr_removed.contains(name));
+        let virt = fields.is_some_and(|o| o.xattrs.contains_key(name));
+        let lower = !masked && ino.in_lower && self.lower_xattr_exists(&ino.rel, name)?;
         if !virt && !lower {
             return Err(enodata());
         }
@@ -1423,16 +1322,16 @@ impl Overlay {
 
     /// Merged-view existence check that does NOT allocate/increment an
     /// inode: used by the create/mkdir/symlink/mknod/link/rename refusals.
-    fn exists_merged(&self, parent_rel: &[u8], name: &[u8]) -> bool {
+    fn exists_merged(&self, parent_rel: &[u8], name: &[u8]) -> io::Result<bool> {
         let rel = join_rel(parent_rel, name);
         if stat_at(&self.upper, &rel).is_ok() {
-            return true;
+            return Ok(true);
         }
         if self.is_opaque(parent_rel) || self.has_whiteout(parent_rel, name) {
-            return false;
+            return Ok(false);
         }
-        let lower_rel = self.lower_path(&rel);
-        stat_at(&self.lower, &lower_rel).is_ok()
+        let lower_rel = self.lower_path(&rel)?;
+        Ok(stat_at(&self.lower, &lower_rel).is_ok())
     }
 
     fn remove_whiteout(&self, parent_rel: &[u8], name: &[u8]) -> io::Result<()> {
@@ -1443,24 +1342,6 @@ impl Overlay {
         match unlink_at(&self.upper, &rel, 0) {
             Ok(()) => Ok(()),
             Err(e) if err_is(&e, libc::ENOENT) => Ok(()),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn create_whiteout(&mut self, parent_rel: &[u8], name: &[u8]) -> io::Result<()> {
-        ensure_upper_dir(self, parent_rel)?;
-        let mut wh = Vec::with_capacity(WH_PREFIX.len() + name.len());
-        wh.extend_from_slice(WH_PREFIX);
-        wh.extend_from_slice(name);
-        let rel = join_rel(parent_rel, &wh);
-        match open_in_root(
-            &self.upper,
-            &rel,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-            Some(0o660),
-        ) {
-            Ok(_) => Ok(()),
-            Err(e) if err_is(&e, libc::EEXIST) => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -1496,7 +1377,7 @@ impl Overlay {
         if !up_ok && (parent_opaque || self.has_whiteout(&parent_rel, name)) {
             return Err(enoent());
         }
-        let lower_rel = self.lower_path(&rel);
+        let lower_rel = self.lower_path(&rel)?;
         let low = stat_at(&self.lower, &lower_rel).ok();
         let st = match up {
             Some(st) => st,
@@ -1509,7 +1390,7 @@ impl Overlay {
         let opaque = kind == libc::S_IFDIR && up_ok && self.is_opaque(&rel);
         let id = self.inode_for(&rel, kind, up_ok, low.is_some(), opaque)?;
         let mut attr = st;
-        self.present(&mut attr, &rel);
+        self.present(&mut attr, &rel)?;
         Ok(Entry {
             inode: id,
             generation: 0,
@@ -1530,7 +1411,7 @@ impl Overlay {
             }
         }
         if ino.in_lower {
-            let lower_rel = self.lower_path(&ino.rel);
+            let lower_rel = self.lower_path(&ino.rel)?;
             if let Ok(st) = stat_at(&self.lower, &lower_rel) {
                 return Ok(st);
             }
@@ -1559,14 +1440,14 @@ impl Overlay {
                     if r < 0 {
                         return Err(io::Error::last_os_error());
                     }
-                    self.present_inode(&mut st, &ino);
+                    self.present_inode(&mut st, &ino)?;
                     return Ok((st, ATTR_TIMEOUT));
                 }
             }
             return Err(enoent());
         }
         let mut st = self.current_stat(&ino)?;
-        self.present_inode(&mut st, &ino);
+        self.present_inode(&mut st, &ino)?;
         Ok((st, ATTR_TIMEOUT))
     }
 
@@ -1581,7 +1462,7 @@ impl Overlay {
         let (parent_rel, name) = split_rel(&ino.rel)?;
         ensure_upper_dir(self, parent_rel)?;
         self.remove_whiteout(parent_rel, name)?;
-        let lower_rel = self.lower_path(&ino.rel);
+        let lower_rel = self.lower_path(&ino.rel)?;
         let st = stat_at(&self.lower, &lower_rel)?;
         match st.st_mode & libc::S_IFMT {
             libc::S_IFLNK => {
@@ -1603,16 +1484,17 @@ impl Overlay {
                 }
                 let shown = st.st_mode as u32 & 0o7777;
                 let want = host_mode(shown, false);
-                let _ = unsafe { libc::fchmod(dst.as_raw_fd(), want) };
-                // Publish atomically and drop the whiteout.
-                rename_at(&self.upper, &tmp_rel, &ino.rel, 0)?;
-                let has_mode_override = self
-                    .overrides
-                    .get(&ino.rel)
-                    .map_or(false, |o| o.mode.is_some());
-                if !has_mode_override && want & 0o7777 != shown {
-                    self.record_override(&ino.rel, |o| o.mode = Some(shown))?;
+                let payload = self.copy_mode(&ino.rel, shown, want)?;
+                let result = self.with_meta(&payload, |upper| {
+                    if unsafe { libc::fchmod(dst.as_raw_fd(), want) } < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    rename_at(upper, &tmp_rel, &ino.rel, 0)
+                });
+                if result.is_err() {
+                    let _ = unlink_at(&self.upper, &tmp_rel, 0);
                 }
+                result?;
             }
             other => {
                 let _ = other;
@@ -1626,7 +1508,7 @@ impl Overlay {
     }
 
     fn copy_up_dir(&mut self, rel: &[u8]) -> io::Result<()> {
-        let lower_rel = self.lower_path(rel);
+        let lower_rel = self.lower_path(rel)?;
         self.copy_up_dir_from(rel, &lower_rel)
     }
 
@@ -1640,15 +1522,8 @@ impl Overlay {
         let st = stat_at(&self.lower, lower_rel)?;
         let shown = st.st_mode as u32 & 0o7777;
         let dir_host = host_mode(shown, true);
-        mkdir_at(&self.upper, rel, 0o770)?;
-        chmod_at(&self.upper, rel, dir_host)?;
-        let has_mode_override = self
-            .overrides
-            .get(rel)
-            .map_or(false, |o| o.mode.is_some());
-        if !has_mode_override && dir_host & 0o7777 != shown {
-            self.record_override(rel, |o| o.mode = Some(shown))?;
-        }
+        let payload = self.copy_mode(rel, shown, dir_host)?;
+        self.with_meta(&payload, |upper| make_upper_dir(upper, rel, dir_host))?;
         let entries = open_dir_stream(&self.lower, lower_rel)?.unwrap_or_default();
         for (child, _) in entries {
             if is_internal_name(&child) {
@@ -1675,7 +1550,7 @@ impl Overlay {
     }
 
     fn ensure_upper_for_rel(&mut self, rel: &[u8]) -> io::Result<()> {
-        let lower_rel = self.lower_path(rel);
+        let lower_rel = self.lower_path(rel)?;
         self.ensure_upper_for_rel_at(rel, &lower_rel)
     }
 
@@ -1708,15 +1583,17 @@ impl Overlay {
                 copy_fd(&src, &dst)?;
                 let shown = st.st_mode as u32 & 0o7777;
                 let want = host_mode(shown, false);
-                let _ = unsafe { libc::fchmod(dst.as_raw_fd(), want) };
-                rename_at(&self.upper, &tmp_rel, rel, 0)?;
-                let has_mode_override = self
-                    .overrides
-                    .get(rel)
-                    .map_or(false, |o| o.mode.is_some());
-                if !has_mode_override && want & 0o7777 != shown {
-                    self.record_override(rel, |o| o.mode = Some(shown))?;
+                let payload = self.copy_mode(rel, shown, want)?;
+                let result = self.with_meta(&payload, |upper| {
+                    if unsafe { libc::fchmod(dst.as_raw_fd(), want) } < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    rename_at(upper, &tmp_rel, rel, 0)
+                });
+                if result.is_err() {
+                    let _ = unlink_at(&self.upper, &tmp_rel, 0);
                 }
+                result?;
             }
             _ => return Err(eopnotsupp()),
         }
@@ -1738,57 +1615,45 @@ impl Overlay {
         {
             return Err(eopnotsupp());
         }
-        if valid.contains(SetattrValid::SIZE) {
-            // Data copy-up (O_TRUNC fast path when the target is truncated).
-            // Truncate by path: an open handle references the same inode, so
-            // this also covers the handle case without borrowing the handle
-            // table across the metadata updates below.
-            self.ensure_upper(inode, attr.st_size == 0)?;
-            let rel = ino.rel.clone();
-            let f = open_in_root(
-                &self.upper,
-                &rel,
-                libc::O_WRONLY | libc::O_NOFOLLOW,
-                None,
-            )?;
-            if unsafe { libc::ftruncate(f.as_raw_fd(), attr.st_size) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let _ = handle;
-        }
+        let mut fields = Override::default();
         if valid.contains(SetattrValid::MODE) {
-            let requested = (attr.st_mode as u32) & 0o7777;
-            let rel = ino.rel.clone();
-            self.record_override(&rel, |ov| ov.mode = Some(requested))?;
-        }
-        if valid.intersects(SetattrValid::UID | SetattrValid::GID) {
-            let rel = ino.rel.clone();
-            let uid = valid
-                .contains(SetattrValid::UID)
-                .then_some(attr.st_uid)
-                .filter(|u| *u != u32::MAX);
-            let gid = valid
-                .contains(SetattrValid::GID)
-                .then_some(attr.st_gid)
-                .filter(|g| *g != u32::MAX);
-            self.record_override(&rel, |ov| {
-                if let Some(u) = uid {
-                    ov.uid = Some(u);
-                }
-                if let Some(g) = gid {
-                    ov.gid = Some(g);
-                }
-            })?;
+            fields.mode = Some(attr.st_mode as u32 & 0o7777);
         }
         if valid.contains(SetattrValid::KILL_SUIDGID) {
-            let rel = ino.rel.clone();
-            let cur = self.overrides.get(&rel).cloned().unwrap_or_default();
-            let mode = cur.mode.unwrap_or_else(|| {
-                self.current_stat(&ino)
-                    .map(|st| (st.st_mode as u32) & 0o7777)
-                    .unwrap_or(0)
-            }) & !0o6000;
-            self.record_override(&rel, |ov| ov.mode = Some(mode))?;
+            let mode = match fields
+                .mode
+                .or(self.overrides.get(&ino.rel)?.and_then(|o| o.mode))
+            {
+                Some(mode) => mode,
+                None => self.current_stat(&ino)?.st_mode as u32 & 0o7777,
+            };
+            fields.mode = Some(mode & !0o6000);
+        }
+        if valid.contains(SetattrValid::UID) && attr.st_uid != u32::MAX {
+            fields.uid = Some(attr.st_uid);
+        }
+        if valid.contains(SetattrValid::GID) && attr.st_gid != u32::MAX {
+            fields.gid = Some(attr.st_gid);
+        }
+        let payload = if fields.uid.is_some() || fields.gid.is_some() || fields.mode.is_some() {
+            wal_meta(&ino.rel, &fields)
+        } else {
+            Vec::new()
+        };
+        if valid.contains(SetattrValid::SIZE) {
+            // Preserve the old data until both the copy-up and metadata
+            // reservation have succeeded, including O_TRUNC + chmod.
+            self.ensure_upper(inode, attr.st_size == 0 && payload.is_empty())?;
+            let _ = handle;
+            self.with_meta(&payload, |upper| {
+                let f = open_in_root(upper, &ino.rel, libc::O_WRONLY | libc::O_NOFOLLOW, None)?;
+                if unsafe { libc::ftruncate(f.as_raw_fd(), attr.st_size) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            })?;
+        } else if !payload.is_empty() {
+            self.with_meta(&payload, |_| Ok(()))?;
         }
         if valid.intersects(
             SetattrValid::ATIME | SetattrValid::MTIME
@@ -1859,7 +1724,7 @@ impl Overlay {
         let (root, path) = if ino.in_upper {
             (&self.upper, ino.rel.clone())
         } else {
-            (&self.lower, self.lower_path(&ino.rel))
+            (&self.lower, self.lower_path(&ino.rel)?)
         };
         let file = open_in_root(root, &path, flags as i32, None)?;
         let local = alloc_ovl_handle_local();
@@ -1883,7 +1748,7 @@ impl Overlay {
         let parent_rel = self.inode(parent)?.rel.clone();
         let rel = join_rel(&parent_rel, name);
         let up = stat_at(&self.upper, &rel).ok();
-        let lower_rel = self.lower_path(&rel);
+        let lower_rel = self.lower_path(&rel)?;
         let low_raw = stat_at(&self.lower, &lower_rel).ok();
         let hidden = self.is_opaque(&parent_rel) || self.has_whiteout(&parent_rel, name);
         let low = if hidden { None } else { low_raw };
@@ -1901,25 +1766,30 @@ impl Overlay {
                 // the base file's owner (POSIX: truncation does not chown).
                 let new_inode = low.is_none();
                 ensure_upper_dir(self, &parent_rel)?;
-                self.remove_whiteout(&parent_rel, name)?;
                 let requested = (mode & !umask) & 0o7777;
                 let host = host_mode(requested, false);
-                let f = open_in_root(
-                    &self.upper,
+                let (uid, gid) = if new_inode { (uid, gid) } else { (0, 0) };
+                let payload = Self::create_meta(
                     &rel,
-                    (flags as i32) | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
-                    Some(host),
-                )?;
-                // The process umask must not change the host mode the guest
-                // was promised; chmod the created fd explicitly.
-                let _ = unsafe { libc::fchmod(f.as_raw_fd(), host) };
-                drop(f);
-                if requested != host & 0o7777 {
-                    self.record_override(&rel, |ov| ov.mode = Some(requested))?;
-                }
-                if new_inode {
-                    self.record_owner(&rel, uid, gid)?;
-                }
+                    (requested != host & 0o7777).then_some(requested),
+                    uid,
+                    gid,
+                );
+                self.with_meta(&payload, |upper| {
+                    let f = open_in_root(
+                        upper,
+                        &rel,
+                        (flags as i32) | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+                        Some(host),
+                    )?;
+                    if unsafe { libc::fchmod(f.as_raw_fd(), host) } < 0 {
+                        let e = io::Error::last_os_error();
+                        unlink_at(upper, &rel, 0)?;
+                        return Err(e);
+                    }
+                    Ok(())
+                })?;
+                self.remove_whiteout(&parent_rel, name)?;
             }
         }
         let entry = self.lookup(parent, name)?;
@@ -1942,19 +1812,20 @@ impl Overlay {
         }
         let parent_rel = self.inode(parent)?.rel.clone();
         let rel = join_rel(&parent_rel, name);
-        if self.exists_merged(&parent_rel, name) {
+        if self.exists_merged(&parent_rel, name)? {
             return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
         ensure_upper_dir(self, &parent_rel)?;
-        self.remove_whiteout(&parent_rel, name)?;
         let requested = (mode & !umask) & 0o7777;
         let host = host_mode(requested, true);
-        mkdir_at(&self.upper, &rel, 0o770)?;
-        chmod_at(&self.upper, &rel, host)?;
-        if requested != host & 0o7777 {
-            self.record_override(&rel, |ov| ov.mode = Some(requested))?;
-        }
-        self.record_owner(&rel, uid, gid)?;
+        let payload = Self::create_meta(
+            &rel,
+            (requested != host & 0o7777).then_some(requested),
+            uid,
+            gid,
+        );
+        self.with_meta(&payload, |upper| make_upper_dir(upper, &rel, host))?;
+        self.remove_whiteout(&parent_rel, name)?;
         self.mark_opaque(&rel)?;
         self.lookup(parent, name)
     }
@@ -1971,14 +1842,14 @@ impl Overlay {
             return Err(enoent());
         }
         let parent_rel = self.inode(parent)?.rel.clone();
-        if self.exists_merged(&parent_rel, name) {
+        if self.exists_merged(&parent_rel, name)? {
             return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
         ensure_upper_dir(self, &parent_rel)?;
-        self.remove_whiteout(&parent_rel, name)?;
         let rel = join_rel(&parent_rel, name);
-        symlink_at(&self.upper, &rel, target)?;
-        self.record_owner(&rel, uid, gid)?;
+        let payload = Self::create_meta(&rel, None, uid, gid);
+        self.with_meta(&payload, |upper| symlink_at(upper, &rel, target))?;
+        self.remove_whiteout(&parent_rel, name)?;
         self.lookup(parent, name)
     }
 
@@ -2003,20 +1874,28 @@ impl Overlay {
             return Err(einval());
         }
         let parent_rel = self.inode(parent)?.rel.clone();
-        if self.exists_merged(&parent_rel, name) {
+        if self.exists_merged(&parent_rel, name)? {
             return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
         ensure_upper_dir(self, &parent_rel)?;
-        self.remove_whiteout(&parent_rel, name)?;
         let rel = join_rel(&parent_rel, name);
         let requested = (mode & !umask) & 0o7777;
         let host = (fmt & libc::S_IFMT) | host_mode(requested, false);
-        mknod_at(&self.upper, &rel, host, rdev)?;
-        chmod_at(&self.upper, &rel, host)?;
-        if requested != host & 0o7777 {
-            self.record_override(&rel, |ov| ov.mode = Some(requested))?;
-        }
-        self.record_owner(&rel, uid, gid)?;
+        let payload = Self::create_meta(
+            &rel,
+            (requested != host & 0o7777).then_some(requested),
+            uid,
+            gid,
+        );
+        self.with_meta(&payload, |upper| {
+            mknod_at(upper, &rel, host, rdev)?;
+            if let Err(e) = chmod_at(upper, &rel, host) {
+                unlink_at(upper, &rel, 0)?;
+                return Err(e);
+            }
+            Ok(())
+        })?;
+        self.remove_whiteout(&parent_rel, name)?;
         self.lookup(parent, name)
     }
 
@@ -2027,23 +1906,28 @@ impl Overlay {
         let parent_rel = self.inode(parent)?.rel.clone();
         let rel = join_rel(&parent_rel, name);
         let up = stat_at(&self.upper, &rel).ok();
-        let lower_rel = self.lower_path(&rel);
+        let lower_rel = self.lower_path(&rel)?;
         let low = stat_at(&self.lower, &lower_rel).ok();
         if let Some(st) = up.as_ref().or(low.as_ref()) {
             if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
                 return Err(eisdir());
             }
         }
-        if up.is_some() {
-            unlink_at(&self.upper, &rel, 0)?;
-        }
-        if low.is_some() {
-            self.create_whiteout(&parent_rel, name)?;
-        }
         if up.is_none() && low.is_none() {
             return Err(enoent());
         }
-        let saved = self.overrides.get(&rel).cloned();
+        let saved = self.overrides.get(&rel)?.cloned();
+        if low.is_some() {
+            ensure_upper_dir(self, &parent_rel)?;
+        }
+        self.with_meta(&wal_delete(&rel), |upper| {
+            with_whiteout(upper, &parent_rel, name, low.is_some(), || {
+                if up.is_some() {
+                    unlink_at(upper, &rel, 0)?;
+                }
+                Ok(())
+            })
+        })?;
         if let Some(id) = self.by_path.get(&rel).copied() {
             if let Some(ino) = self.inodes.get_mut(&id) {
                 ino.deleted = true;
@@ -2052,7 +1936,6 @@ impl Overlay {
                 ino.saved = saved.map(|o| (o, ino_for_path(&rel) ^ 0x9e37_79b9_7f4a_7c15 ^ id));
             }
         }
-        self.remove_overrides(&rel);
         Ok(())
     }
 
@@ -2063,7 +1946,7 @@ impl Overlay {
             }
         }
         if !self.is_opaque(rel) {
-            let lower_rel = self.lower_path(rel);
+            let lower_rel = self.lower_path(rel)?;
             if let Some(entries) = open_dir_stream(&self.lower, &lower_rel)? {
                 for (name, _) in entries {
                     if is_internal_name(&name) || self.has_whiteout(rel, &name) {
@@ -2083,7 +1966,7 @@ impl Overlay {
         let parent_rel = self.inode(parent)?.rel.clone();
         let rel = join_rel(&parent_rel, name);
         let up = stat_at(&self.upper, &rel).ok();
-        let lower_rel = self.lower_path(&rel);
+        let lower_rel = self.lower_path(&rel)?;
         let low = stat_at(&self.lower, &lower_rel).ok();
         if up.is_none() && low.is_none() {
             return Err(enoent());
@@ -2097,14 +1980,18 @@ impl Overlay {
         if self.merged_dir_has_visible_entries(&rel)? {
             return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
         }
-        if up.is_some() {
-            // Only internal markers remain (the visible merged view is empty).
-            remove_tree(&self.upper, &rel)?;
-        }
+        let saved = self.overrides.get(&rel)?.cloned();
         if low.is_some() {
-            self.create_whiteout(&parent_rel, name)?;
+            ensure_upper_dir(self, &parent_rel)?;
         }
-        let saved = self.overrides.get(&rel).cloned();
+        self.with_meta(&wal_delete(&rel), |upper| {
+            with_whiteout(upper, &parent_rel, name, low.is_some(), || {
+                if up.is_some() {
+                    remove_tree(upper, &rel)?;
+                }
+                Ok(())
+            })
+        })?;
         if let Some(id) = self.by_path.get(&rel).copied() {
             if let Some(ino) = self.inodes.get_mut(&id) {
                 ino.deleted = true;
@@ -2113,7 +2000,6 @@ impl Overlay {
                 ino.saved = saved.map(|o| (o, ino_for_path(&rel) ^ 0x9e37_79b9_7f4a_7c15 ^ id));
             }
         }
-        self.remove_overrides(&rel);
         Ok(())
     }
 
@@ -2138,133 +2024,101 @@ impl Overlay {
         if old_rel == new_rel {
             return Ok(());
         }
-        let old_lower = self.lower_path(&old_rel);
+        let old_lower = self.lower_path(&old_rel)?;
         let old_up = stat_at(&self.upper, &old_rel).ok();
         let old_low = stat_at(&self.lower, &old_lower).ok();
         if old_up.is_none() && old_low.is_none() {
             return Err(enoent());
         }
-        if flags & libc::RENAME_NOREPLACE != 0 && self.lookup(newdir, newname).is_ok() {
+        let dest_existed = self.exists_merged(&new_parent, newname)?;
+        if flags & libc::RENAME_NOREPLACE != 0 && dest_existed {
             return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
-        let dest_existed = self.exists_merged(&new_parent, newname);
-        let new_lower = self.lower_path(&new_rel);
+        let new_lower = self.lower_path(&new_rel)?;
         let old_is_dir = old_up
             .as_ref()
             .or(old_low.as_ref())
             .map(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR)
             .unwrap_or(false);
 
-        if old_is_dir {
-            if old_up.is_none() {
-                // Lower-only directory: create an upper directory at the
-                // destination and redirect it to the old lower subtree. This
-                // is O(1) metadata instead of copying the whole subtree.
-                ensure_upper_dir(self, &new_parent)?;
-                self.remove_whiteout(&new_parent, newname)?;
-                if let Ok(dst_up) = stat_at(&self.upper, &new_rel) {
-                    if dst_up.st_mode & libc::S_IFMT != libc::S_IFDIR {
-                        return Err(enotdir());
-                    }
-                    if open_dir_stream(&self.upper, &new_rel)?.map_or(false, |l| !l.is_empty()) {
-                        return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
-                    }
-                    unlink_at(&self.upper, &new_rel, libc::AT_REMOVEDIR)?;
-                }
-                if dest_existed {
-                    if let Ok(dst_low) = stat_at(&self.lower, &new_lower) {
-                        if dst_low.st_mode & libc::S_IFMT != libc::S_IFDIR {
-                            return Err(enotdir());
-                        }
-                        if open_dir_stream(&self.lower, &new_lower)?
-                            .map_or(false, |l| !l.is_empty())
-                        {
-                            return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
-                        }
-                    }
-                    self.remove_overrides(&new_rel);
-                    // Hide an overwritten destination lower directory if the
-                    // redirect is ever removed by a later rmdir.
-                    self.create_whiteout(&new_parent, newname)?;
-                }
-                let st = old_low.as_ref().ok_or_else(enoent)?;
-                let shown = st.st_mode as u32 & 0o7777;
-                let dir_host = host_mode(st.st_mode as u32, true);
-                mkdir_at(&self.upper, &new_rel, 0o770)?;
-                chmod_at(&self.upper, &new_rel, dir_host)?;
-                if old_low.is_some() {
-                    self.create_whiteout(&old_parent, oldname)?;
-                }
-                self.move_inode_path(&old_rel, &new_rel);
-                let has_mode_override = self
-                    .overrides
-                    .get(&new_rel)
-                    .map_or(false, |o| o.mode.is_some());
-                if !has_mode_override && dir_host & 0o7777 != shown {
-                    self.record_override(&new_rel, |o| o.mode = Some(shown))?;
-                }
-                self.record_redirect(&new_rel, &old_lower)?;
-                return Ok(());
-            }
-
-            // Upper directory (possibly with a lower half): move the upper
-            // tree and keep lower children reachable through a redirect.
-            ensure_upper_dir(self, &new_parent)?;
-            self.remove_whiteout(&new_parent, newname)?;
-            rename_at(&self.upper, &old_rel, &new_rel, flags)?;
-            if dest_existed {
-                // The destination inode is gone; its metadata must not attach
-                // to the source that now occupies the name.
-                self.remove_overrides(&new_rel);
-            }
-            if old_low.is_some() {
-                self.create_whiteout(&old_parent, oldname)?;
-            }
-            self.move_inode_path(&old_rel, &new_rel);
-            if old_low
-                .as_ref()
-                .map(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR)
-                .unwrap_or(false)
-            {
-                // Preserve lower children of a renamed merged directory via
-                // the origin redirect instead of copying them up.
-                self.record_redirect(&new_rel, &old_lower)?;
-            } else if let Ok(st) = stat_at(&self.lower, &new_lower) {
-                // If the destination has a lower half, an upper directory must
-                // not merge the old lower children into the moved tree.
-                if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
-                    let _ = self.mark_opaque(&new_rel);
-                }
-            }
-            return Ok(());
-        }
-
-        // Non-directory rename: copy the source up so the merge view owns it
-        // before the move.
-        if old_up.is_none() {
+        if !old_is_dir && old_up.is_none() {
             self.ensure_upper_for_rel(&old_rel)?;
         }
+        let lower_dir = old_low
+            .as_ref()
+            .filter(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR);
+        let redirect = if old_is_dir && lower_dir.is_some() {
+            old_lower.as_slice()
+        } else {
+            &[]
+        };
+        let lower_only = old_is_dir && old_up.is_none();
+        let shown = lower_dir.map(|st| st.st_mode as u32 & 0o7777).unwrap_or(0);
+        let dir_host = host_mode(shown, true);
+        let mode = if lower_only && shown != dir_host & 0o7777 {
+            shown
+        } else {
+            u32::MAX
+        };
+        if lower_only && dest_existed {
+            for (root, path) in [(&self.upper, &new_rel), (&self.lower, &new_lower)] {
+                if let Ok(st) = stat_at(root, path) {
+                    if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                        return Err(enotdir());
+                    }
+                    if open_dir_stream(root, path)?.is_some_and(|l| !l.is_empty()) {
+                        return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
+                    }
+                }
+            }
+        }
         ensure_upper_dir(self, &new_parent)?;
-        self.remove_whiteout(&new_parent, newname)?;
-        rename_at(&self.upper, &old_rel, &new_rel, flags)?;
-        if dest_existed {
-            // The destination inode is gone; its metadata must not attach to
-            // the source that now occupies the name.
-            self.remove_overrides(&new_rel);
-        }
         if old_low.is_some() {
-            self.create_whiteout(&old_parent, oldname)?;
+            ensure_upper_dir(self, &old_parent)?;
         }
-        self.move_inode_path(&old_rel, &new_rel);
+        let mut payload = vec![WAL_MOVE];
+        put_bytes(&mut payload, &old_rel);
+        put_bytes(&mut payload, &new_rel);
+        put_bytes(&mut payload, redirect);
+        put_u32(&mut payload, mode);
+        self.with_meta(&payload, |upper| {
+            with_whiteout(upper, &old_parent, oldname, old_low.is_some(), || {
+                if lower_only {
+                    // Stage a redirect directory so failure never removes an
+                    // existing destination directory or its permissions.
+                    let tmp = tmp_name(&new_rel);
+                    make_upper_dir(upper, &tmp, dir_host)?;
+                    if let Err(e) = rename_at(upper, &tmp, &new_rel, flags) {
+                        let _ = unlink_at(upper, &tmp, libc::AT_REMOVEDIR);
+                        return Err(e);
+                    }
+                    Ok(())
+                } else {
+                    rename_at(upper, &old_rel, &new_rel, flags)
+                }
+            })
+        })?;
+        self.move_inode_path(&old_rel, &new_rel, old_is_dir);
+        self.remove_whiteout(&new_parent, newname)?;
+        if old_is_dir
+            && redirect.is_empty()
+            && stat_at(&self.lower, &new_lower)
+                .is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR)
+        {
+            self.mark_opaque(&new_rel)?;
+        }
         Ok(())
     }
 
-    fn move_inode_path(&mut self, old_rel: &[u8], new_rel: &[u8]) {
+    fn move_inode_path(&mut self, old_rel: &[u8], new_rel: &[u8], is_dir: bool) {
         if let Some(id) = self.by_path.remove(old_rel) {
             self.by_path.insert(new_rel.to_vec(), id);
             if let Some(ino) = self.inodes.get_mut(&id) {
                 ino.rel = new_rel.to_vec();
             }
+        }
+        if !is_dir {
+            return;
         }
         let prefix = {
             let mut p = old_rel.to_vec();
@@ -2286,35 +2140,6 @@ impl Overlay {
                 ino.rel = new;
             }
         }
-        let moved: Vec<(Vec<u8>, Override)> = self
-            .overrides
-            .iter()
-            .filter(|(k, _)| k.starts_with(&prefix) || k.as_slice() == old_rel)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (old, ov) in moved {
-            self.overrides.remove(&old);
-            let mut new = new_rel.to_vec();
-            new.extend_from_slice(&old[old_rel.len()..]);
-            // Update the in-memory table before appending any WAL record:
-            // append_meta may compact synchronously, and the snapshot must
-            // already reflect the moved path.
-            self.overrides.insert(new.clone(), ov.clone());
-            // Tombstone the old path and persist the override at the new one;
-            // moving the in-memory map alone would resurrect the old metadata
-            // at the old path after reload.
-            self.append_meta(&wal_delete(&old));
-            self.append_meta(&wal_meta(&new, &ov));
-            for (name, value) in &ov.xattrs {
-                self.append_meta(&wal_xattr_set(&new, name, value));
-            }
-            for name in &ov.xattr_removed {
-                self.append_meta(&wal_xattr_remove(&new, name));
-            }
-            if let Some(lower) = &ov.redirect {
-                self.append_meta(&wal_redirect(&new, lower));
-            }
-        }
     }
 
     fn link(&mut self, inode: u64, newparent: u64, newname: &[u8]) -> io::Result<Entry> {
@@ -2329,15 +2154,16 @@ impl Overlay {
             self.ensure_upper(inode, false)?;
         }
         let new_parent = self.inode(newparent)?.rel.clone();
-        if self.exists_merged(&new_parent, newname) {
+        if self.exists_merged(&new_parent, newname)? {
             return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
         ensure_upper_dir(self, &new_parent)?;
-        self.remove_whiteout(&new_parent, newname)?;
         let new_rel = join_rel(&new_parent, newname);
-        let src_rel = ino.rel.clone();
-        link_at(&self.upper, &src_rel, &self.upper, &new_rel)?;
-        self.copy_override(&src_rel, &new_rel)?;
+        let mut payload = vec![WAL_LINK];
+        put_bytes(&mut payload, &ino.rel);
+        put_bytes(&mut payload, &new_rel);
+        self.with_meta(&payload, |upper| link_at(upper, &ino.rel, upper, &new_rel))?;
+        self.remove_whiteout(&new_parent, newname)?;
         self.lookup(newparent, newname)
     }
 
@@ -2348,7 +2174,7 @@ impl Overlay {
                 return Ok(v);
             }
         }
-        let lower_rel = self.lower_path(&ino.rel);
+        let lower_rel = self.lower_path(&ino.rel)?;
         readlink_at(&self.lower, &lower_rel)
     }
 
@@ -2395,7 +2221,7 @@ impl Overlay {
             }
         }
         if !opaque {
-            let lower_dir = self.lower_path(&ino.rel);
+            let lower_dir = self.lower_path(&ino.rel)?;
             if let Some(list) = open_dir_stream(&self.lower, &lower_dir)? {
                 for (name, dt) in list {
                     if is_internal_name(&name) || seen.contains_key(&name) {
@@ -2519,6 +2345,47 @@ fn read_small_file_fd(mut f: &File) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+fn with_whiteout(
+    upper: &File,
+    parent_rel: &[u8],
+    name: &[u8],
+    hide_lower: bool,
+    op: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if !hide_lower {
+        return op();
+    }
+    let mut wh = Vec::with_capacity(WH_PREFIX.len() + name.len());
+    wh.extend_from_slice(WH_PREFIX);
+    wh.extend_from_slice(name);
+    let rel = join_rel(parent_rel, &wh);
+    match open_in_root(
+        upper,
+        &rel,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        Some(0o660),
+    ) {
+        Ok(_) => {
+            let result = op();
+            if result.is_err() {
+                unlink_at(upper, &rel, 0)?;
+            }
+            result
+        }
+        Err(e) if err_is(&e, libc::EEXIST) => op(),
+        Err(e) => Err(e),
+    }
+}
+
+fn make_upper_dir(upper: &File, rel: &[u8], host: u32) -> io::Result<()> {
+    mkdir_at(upper, rel, 0o770)?;
+    if let Err(e) = chmod_at(upper, rel, host) {
+        unlink_at(upper, rel, libc::AT_REMOVEDIR)?;
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn ensure_upper_dir(ov: &mut Overlay, rel: &[u8]) -> io::Result<()> {
     if rel.is_empty() {
         return Ok(());
@@ -2532,33 +2399,21 @@ fn ensure_upper_dir(ov: &mut Overlay, rel: &[u8]) -> io::Result<()> {
             cur.push(b'/');
         }
         cur.extend_from_slice(comp);
-        match mkdir_at(&ov.upper, &cur, 0o770) {
-            Ok(()) => {
-                let _ = chmod_at(&ov.upper, &cur, 0o770);
-                let lower_cur = ov.lower_path(&cur);
-                if let Ok(st) = stat_at(&ov.lower, &lower_cur) {
-                    if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
-                        let shown = st.st_mode as u32 & 0o7777;
-                        let want = host_mode(shown, true);
-                        let _ = chmod_at(&ov.upper, &cur, want);
-                        let has_mode_override = ov
-                            .overrides
-                            .get(&cur)
-                            .map_or(false, |o| o.mode.is_some());
-                        if !has_mode_override && want & 0o7777 != shown {
-                            let _ = ov.record_override(&cur, |o| o.mode = Some(shown));
-                        }
-                    }
-                }
-            }
-            Err(e) if err_is(&e, libc::EEXIST) => {
-                let st = stat_at(&ov.upper, &cur)?;
-                if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
-                    return Err(enotdir());
-                }
-            }
+        match stat_at(&ov.upper, &cur) {
+            Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFDIR => continue,
+            Ok(_) => return Err(enotdir()),
+            Err(e) if err_is(&e, libc::ENOENT) => {}
             Err(e) => return Err(e),
         }
+        let lower_cur = ov.lower_path(&cur)?;
+        let shown = stat_at(&ov.lower, &lower_cur)
+            .ok()
+            .filter(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR)
+            .map(|st| st.st_mode as u32 & 0o7777)
+            .unwrap_or(0o770);
+        let host = host_mode(shown, true);
+        let payload = ov.copy_mode(&cur, shown, host)?;
+        ov.with_meta(&payload, |upper| make_upper_dir(upper, &cur, host))?;
     }
     Ok(())
 }
@@ -2687,19 +2542,6 @@ const WAL_SET_XATTR: u8 = 2;
 const WAL_REMOVE_XATTR: u8 = 3;
 const WAL_DELETE: u8 = 4;
 const WAL_REDIRECT: u8 = 5;
-
-struct LoadedMeta {
-    overrides: HashMap<Vec<u8>, Override>,
-    xattr_bytes: usize,
-    appended: u64,
-    truncate_to: Option<u64>,
-    initialized: bool,
-}
-
-struct ReplayOverride {
-    ov: Override,
-    seq: u64,
-}
 
 const fn make_crc32_table() -> [u32; 256] {
     let mut table = [0u32; 256];
@@ -2849,11 +2691,7 @@ fn encode_meta_fields(out: &mut Vec<u8>, rel: &[u8], ov: &Override) {
 fn decode_meta_fields(
     buf: &[u8],
     off: &mut usize,
-) -> io::Result<(Vec<u8>, Option<u32>, Option<u32>, Option<u32>)> {
-    let path = read_bytes(buf, off, MAX_PATH_LEN)?;
-    if !valid_meta_path(path) {
-        return Err(invalid_meta("invalid metadata path"));
-    }
+) -> io::Result<(Option<u32>, Option<u32>, Option<u32>)> {
     let flags = read_u8(buf, off)?;
     if flags & !META_FLAG_META_MASK != 0 {
         return Err(invalid_meta("invalid metadata flags"));
@@ -2873,7 +2711,7 @@ fn decode_meta_fields(
     } else {
         None
     };
-    Ok((path.to_vec(), uid, gid, mode))
+    Ok((uid, gid, mode))
 }
 
 fn encode_snapshot_entry(out: &mut Vec<u8>, rel: &[u8], ov: &Override) {
@@ -2969,7 +2807,7 @@ fn decode_snapshot_entry(
     let mut xattrs = HashMap::new();
     if flags & META_FLAG_XATTRS != 0 {
         let count = read_u32_le(buf, off)? as usize;
-        if count > buf.len().saturating_sub(*off) / 9 {
+        if count == 0 || count > buf.len().saturating_sub(*off) / 9 {
             return Err(invalid_meta("invalid xattr count"));
         }
         for _ in 0..count {
@@ -2990,7 +2828,7 @@ fn decode_snapshot_entry(
     let mut xattr_removed = HashSet::new();
     if flags & META_FLAG_XATTR_REMOVED != 0 {
         let count = read_u32_le(buf, off)? as usize;
-        if count > buf.len().saturating_sub(*off) / 5 {
+        if count == 0 || count > buf.len().saturating_sub(*off) / 5 {
             return Err(invalid_meta("invalid removed-xattr count"));
         }
         for _ in 0..count {
@@ -3054,6 +2892,7 @@ fn wal_delete(rel: &[u8]) -> Vec<u8> {
     payload
 }
 
+#[cfg(test)]
 fn wal_redirect(rel: &[u8], lower: &[u8]) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.push(WAL_REDIRECT);
@@ -3068,310 +2907,6 @@ fn encode_meta_frame(payload: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(&crc32_ieee(payload).to_le_bytes());
     frame.extend_from_slice(payload);
     frame
-}
-
-fn max_covering_tombstone(path: &[u8], tombstones: &HashMap<Vec<u8>, u64>) -> Option<u64> {
-    if tombstones.is_empty() {
-        return None;
-    }
-    let mut max = tombstones.get(path).copied();
-    let mut end = path.len();
-    while let Some(pos) = path[..end].iter().rposition(|&b| b == b'/') {
-        if let Some(&seq) = tombstones.get(&path[..pos]) {
-            max = Some(max.map_or(seq, |cur| cur.max(seq)));
-        }
-        end = pos;
-    }
-    max
-}
-
-fn purge_tombstoned(
-    out: &mut HashMap<Vec<u8>, ReplayOverride>,
-    tombstones: &HashMap<Vec<u8>, u64>,
-) {
-    out.retain(|path, entry| {
-        max_covering_tombstone(path, tombstones).map_or(true, |dseq| dseq <= entry.seq)
-    });
-}
-
-fn replay_entry_mut<'a>(
-    out: &'a mut HashMap<Vec<u8>, ReplayOverride>,
-    tombstones: &HashMap<Vec<u8>, u64>,
-    path: Vec<u8>,
-    seq: u64,
-) -> Option<&'a mut ReplayOverride> {
-    let stale = out.get(&path).map_or(false, |entry| {
-        max_covering_tombstone(&path, tombstones).map_or(false, |dseq| dseq > entry.seq)
-    });
-    if stale {
-        out.remove(&path);
-    }
-    if !out.contains_key(&path) && out.len() >= MAX_META_ENTRIES {
-        purge_tombstoned(out, tombstones);
-        if out.len() >= MAX_META_ENTRIES {
-            return None;
-        }
-    }
-    Some(
-        out.entry(path)
-            .or_insert_with(|| ReplayOverride {
-                ov: Override::default(),
-                seq,
-            }),
-    )
-}
-
-fn apply_wal_payload(
-    payload: &[u8],
-    out: &mut HashMap<Vec<u8>, ReplayOverride>,
-    tombstones: &mut HashMap<Vec<u8>, u64>,
-    seq: u64,
-) -> io::Result<()> {
-    let mut off = 0usize;
-    let op = read_u8(payload, &mut off)?;
-    match op {
-        WAL_SET_META => {
-            let (path, uid, gid, mode) = decode_meta_fields(payload, &mut off)?;
-            if off != payload.len() {
-                return Err(invalid_meta("trailing bytes in metadata record"));
-            }
-            if let Some(entry) = replay_entry_mut(out, tombstones, path, seq) {
-                if uid.is_some() {
-                    entry.ov.uid = uid;
-                }
-                if gid.is_some() {
-                    entry.ov.gid = gid;
-                }
-                if mode.is_some() {
-                    entry.ov.mode = mode;
-                }
-                entry.seq = seq;
-            }
-            Ok(())
-        }
-        WAL_SET_XATTR => {
-            let path = read_bytes(payload, &mut off, MAX_PATH_LEN)?;
-            if !valid_meta_path(path) {
-                return Err(invalid_meta("invalid metadata path"));
-            }
-            let name = read_bytes(payload, &mut off, MAX_XATTR_NAME)?;
-            if !valid_meta_xattr_name(name) {
-                return Err(invalid_meta("invalid xattr name"));
-            }
-            let value = read_bytes(payload, &mut off, MAX_XATTR_VALUE)?;
-            if off != payload.len() {
-                return Err(invalid_meta("trailing bytes in metadata record"));
-            }
-            let path = path.to_vec();
-            if let Some(entry) = replay_entry_mut(out, tombstones, path, seq) {
-                entry.ov.xattrs.insert(name.to_vec(), value.to_vec());
-                entry.ov.xattr_removed.remove(name);
-                entry.seq = seq;
-            }
-            Ok(())
-        }
-        WAL_REMOVE_XATTR => {
-            let path = read_bytes(payload, &mut off, MAX_PATH_LEN)?;
-            if !valid_meta_path(path) {
-                return Err(invalid_meta("invalid metadata path"));
-            }
-            let name = read_bytes(payload, &mut off, MAX_XATTR_NAME)?;
-            if !valid_meta_xattr_name(name) {
-                return Err(invalid_meta("invalid xattr name"));
-            }
-            if off != payload.len() {
-                return Err(invalid_meta("trailing bytes in metadata record"));
-            }
-            let path = path.to_vec();
-            if let Some(entry) = replay_entry_mut(out, tombstones, path, seq) {
-                entry.ov.xattrs.remove(name);
-                entry.ov.xattr_removed.insert(name.to_vec());
-                entry.seq = seq;
-            }
-            Ok(())
-        }
-        WAL_DELETE => {
-            let path = read_bytes(payload, &mut off, MAX_PATH_LEN)?;
-            if !valid_meta_path(path) {
-                return Err(invalid_meta("invalid metadata path"));
-            }
-            if off != payload.len() {
-                return Err(invalid_meta("trailing bytes in metadata record"));
-            }
-            tombstones
-                .entry(path.to_vec())
-                .and_modify(|cur| *cur = (*cur).max(seq))
-                .or_insert(seq);
-            Ok(())
-        }
-        WAL_REDIRECT => {
-            let path = read_bytes(payload, &mut off, MAX_PATH_LEN)?;
-            if !valid_meta_path(path) {
-                return Err(invalid_meta("invalid metadata path"));
-            }
-            let lower = read_bytes(payload, &mut off, MAX_PATH_LEN)?;
-            if !valid_redirect_target(lower) {
-                return Err(invalid_meta("invalid redirect target"));
-            }
-            if off != payload.len() {
-                return Err(invalid_meta("trailing bytes in metadata record"));
-            }
-            let path = path.to_vec();
-            if let Some(entry) = replay_entry_mut(out, tombstones, path, seq) {
-                entry.ov.redirect = Some(lower.to_vec());
-                entry.seq = seq;
-            }
-            Ok(())
-        }
-        _ => Err(invalid_meta("unknown metadata WAL operation")),
-    }
-}
-
-fn load_meta(meta: &File) -> io::Result<LoadedMeta> {
-    let mut f = meta.try_clone()?.take(MAX_META_FILE_BYTES + 1);
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_META_FILE_BYTES {
-        return Err(invalid_meta("metadata file exceeds the load cap"));
-    }
-    // An empty file gets its header lazily on the first append.
-    if buf.is_empty() {
-        return Ok(LoadedMeta {
-            overrides: HashMap::new(),
-            xattr_bytes: 0,
-            appended: 0,
-            truncate_to: None,
-            initialized: false,
-        });
-    }
-    // A crash during the first header write can leave only a prefix of the
-    // canonical empty header. Treat that as an empty metadata file and
-    // truncate it before the next append.
-    if buf.len() < META_HEADER_LEN {
-        if encode_meta_header(0, 0, &[]).starts_with(&buf) {
-            return Ok(LoadedMeta {
-                overrides: HashMap::new(),
-                xattr_bytes: 0,
-                appended: 0,
-                truncate_to: Some(0),
-                initialized: false,
-            });
-        }
-        return Err(invalid_meta("truncated metadata header"));
-    }
-    if &buf[..8] != &META_MAGIC[..] {
-        return Err(invalid_meta("unrecognized .sandswap-meta format"));
-    }
-    let header_crc = u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]);
-    if crc32_ieee(&buf[..24]) != header_crc {
-        return Err(invalid_meta("metadata header CRC mismatch"));
-    }
-    let snapshot_len = u64::from_le_bytes([
-        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-    ]);
-    let entry_count = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
-    let snapshot_crc = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
-    if snapshot_len > MAX_SNAPSHOT_BYTES {
-        return Err(invalid_meta("metadata snapshot exceeds the cap"));
-    }
-    if entry_count as usize > MAX_META_ENTRIES {
-        return Err(invalid_meta("metadata entry count exceeds the cap"));
-    }
-    let snap_len = snapshot_len as usize;
-    let snap_end = META_HEADER_LEN
-        .checked_add(snap_len)
-        .ok_or_else(|| invalid_meta("metadata snapshot length overflow"))?;
-    if snap_end > buf.len() {
-        return Err(invalid_meta("metadata snapshot is truncated"));
-    }
-    let snapshot = &buf[META_HEADER_LEN..snap_end];
-    if crc32_ieee(snapshot) != snapshot_crc {
-        return Err(invalid_meta("metadata snapshot CRC mismatch"));
-    }
-    let mut replay =
-        HashMap::with_capacity((entry_count as usize).min(snapshot.len() / 5));
-    let mut off = 0usize;
-    let mut snapshot_xattr_bytes = 0usize;
-    for _ in 0..entry_count {
-        let (path, ov) =
-            decode_snapshot_entry(snapshot, &mut off, &mut snapshot_xattr_bytes)?;
-        if replay
-            .insert(path, ReplayOverride { ov, seq: 0 })
-            .is_some()
-        {
-            return Err(invalid_meta("duplicate metadata path in snapshot"));
-        }
-    }
-    if off != snapshot.len() {
-        return Err(invalid_meta("trailing bytes in metadata snapshot"));
-    }
-
-    let wal = &buf[snap_end..];
-    let mut tombstones: HashMap<Vec<u8>, u64> = HashMap::new();
-    let mut wal_off = 0usize;
-    let mut valid_end = 0usize;
-    let mut seq = 0u64;
-    while wal_off < wal.len() {
-        if wal.len() - wal_off < 8 {
-            break;
-        }
-        let len = u32::from_le_bytes([
-            wal[wal_off],
-            wal[wal_off + 1],
-            wal[wal_off + 2],
-            wal[wal_off + 3],
-        ]) as usize;
-        let crc = u32::from_le_bytes([
-            wal[wal_off + 4],
-            wal[wal_off + 5],
-            wal[wal_off + 6],
-            wal[wal_off + 7],
-        ]);
-        if len == 0 || len > MAX_META_RECORD_BYTES {
-            return Err(invalid_meta("invalid metadata WAL frame length"));
-        }
-        let frame_end = wal_off
-            .checked_add(8)
-            .and_then(|v| v.checked_add(len))
-            .ok_or_else(|| invalid_meta("metadata WAL frame overflow"))?;
-        if frame_end > wal.len() {
-            break;
-        }
-        let payload = &wal[wal_off + 8..frame_end];
-        if crc32_ieee(payload) != crc {
-            return Err(invalid_meta("metadata WAL CRC mismatch"));
-        }
-        seq = seq
-            .checked_add(1)
-            .ok_or_else(|| invalid_meta("metadata WAL sequence overflow"))?;
-        apply_wal_payload(payload, &mut replay, &mut tombstones, seq)?;
-        wal_off = frame_end;
-        valid_end = wal_off;
-    }
-    if !tombstones.is_empty() {
-        purge_tombstoned(&mut replay, &tombstones);
-    }
-    let mut overrides = HashMap::with_capacity(replay.len());
-    let mut total = 0usize;
-    for (path, entry) in replay {
-        total = total.saturating_add(override_xattr_bytes(&entry.ov));
-        overrides.insert(path, entry.ov);
-    }
-    if total > MAX_XATTR_BYTES {
-        return Err(invalid_meta("metadata xattr cap exceeded"));
-    }
-    let truncate_to = if valid_end < wal.len() {
-        Some((snap_end + valid_end) as u64)
-    } else {
-        None
-    };
-    Ok(LoadedMeta {
-        overrides,
-        xattr_bytes: total,
-        appended: valid_end as u64,
-        truncate_to,
-        initialized: true,
-    })
 }
 
 fn reply_xattr(value: &[u8], size: u32) -> io::Result<GetxattrReply> {
@@ -3475,7 +3010,7 @@ impl FileSystem for SandswapFs {
             .store(false, std::sync::atomic::Ordering::Release);
         if let Ok(mut st) = self.state.lock() {
             if let Some(ov) = st.overlay.as_mut() {
-                ov.sync_meta();
+                ov.finish_meta();
             }
             st.overlay = None;
             st.volume_root = None;
@@ -3496,7 +3031,7 @@ impl FileSystem for SandswapFs {
             if let Some(ov) = st.overlay.as_mut() {
                 // Persist the session's metadata before the tenant view is
                 // dropped (the next attach may be on another node).
-                ov.sync_meta();
+                ov.finish_meta();
             }
             st.overlay = None;
             st.volume_root = None;
@@ -4127,6 +3662,7 @@ impl FileSystem for SandswapFs {
                 if *h_inode != inode {
                     return Err(io::Error::from_raw_os_error(libc::EBADF));
                 }
+                ov.check_meta()?;
                 (file.try_clone()?, ov.meta.try_clone()?)
             };
             let r = unsafe {
@@ -4142,8 +3678,7 @@ impl FileSystem for SandswapFs {
             // A guest fsync persists this file's virtual metadata too, so the
             // mode/owner/xattr records survive a crash or another node's
             // attach.
-            let _ = unsafe { libc::fdatasync(meta.as_raw_fd()) };
-            return Ok(());
+            return meta.sync_data();
         }
         self.inner.fsync(ctx, inode, datasync, handle)
     }
@@ -4557,8 +4092,7 @@ impl FileSystem for SandswapFs {
             }
             // The volume-root view is synthetic: only the metadata log needs
             // a durability push.
-            ov.sync_meta();
-            return Ok(());
+            return ov.sync_meta();
         }
         self.inner.fsyncdir(ctx, inode, datasync, handle)
     }

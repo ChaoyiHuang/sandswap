@@ -166,7 +166,7 @@ fn delete_recreate_directory_is_opaque() {
     ov.rmdir(share.inode, b"doc").unwrap();
     let doc = ov.mkdir(share.inode, b"doc", 0o755, 0, 0, 0).unwrap();
     assert!(lookup(&mut ov, doc.inode, b"base-files").is_err());
-    assert!(!ov.exists_merged(b"usr/share/doc", b"base-files"));
+    assert!(!ov.exists_merged(b"usr/share/doc", b"base-files").unwrap());
     let (created, _h, _) = ov
         .create(
             doc.inode,
@@ -222,18 +222,13 @@ fn directory_copy_up_and_rename_preserve_mode_overrides() {
     let etc = root_lookup(&mut ov, b"etc").unwrap();
     ov.record_override(b"etc", |o| o.mode = Some(0o700))
         .unwrap();
-    ov.create(
-        etc.inode,
-        b"newfile",
-        0o644,
-        libc::O_WRONLY as u32,
-        0,
-        0,
-        0,
-    )
-    .unwrap();
+    ov.create(etc.inode, b"newfile", 0o644, libc::O_WRONLY as u32, 0, 0, 0)
+        .unwrap();
     assert_eq!(
-        ov.overrides.get(b"etc".as_slice()).and_then(|o| o.mode),
+        ov.overrides
+            .get(b"etc".as_slice())
+            .unwrap()
+            .and_then(|o| o.mode),
         Some(0o700)
     );
     // copy_up_dir_from records the virtual lower mode instead of exposing the
@@ -246,6 +241,7 @@ fn directory_copy_up_and_rename_preserve_mode_overrides() {
     assert_eq!(
         ov.overrides
             .get(b"usr/share/doc".as_slice())
+            .unwrap()
             .and_then(|o| o.mode),
         Some(lower_doc_mode)
     );
@@ -257,17 +253,25 @@ fn directory_copy_up_and_rename_preserve_mode_overrides() {
     let share = lookup(&mut ov, usr.inode, b"share").unwrap();
     ov.rename(share.inode, b"doc", share.inode, b"doc2", 0)
         .unwrap();
-    assert!(!ov.overrides.contains_key(b"usr/share/doc".as_slice()));
+    assert!(!ov
+        .overrides
+        .get(b"usr/share/doc".as_slice())
+        .unwrap()
+        .is_some());
     assert_eq!(
         ov.overrides
             .get(b"usr/share/doc2".as_slice())
+            .unwrap()
             .and_then(|o| o.mode),
         Some(0o700)
     );
     drop(ov);
     let ov = Overlay::from_volume_dir(&vol).unwrap();
     assert_eq!(
-        ov.overrides.get(b"usr/share/doc2".as_slice()).and_then(|o| o.mode),
+        ov.overrides
+            .get(b"usr/share/doc2".as_slice())
+            .unwrap()
+            .and_then(|o| o.mode),
         Some(0o700)
     );
     let _ = std::fs::remove_dir_all(vol);
@@ -970,9 +974,10 @@ fn metadata_roundtrip_and_tombstone() {
     ov.record_override(b"etc/hosts", |o| {
         o.uid = Some(7);
         o.mode = Some(0o640);
-    });
+    })
+    .unwrap();
     ov.record_xattr_set(b"etc/hosts", b"user.k", b"v").unwrap();
-    ov.sync_meta();
+    ov.sync_meta().unwrap();
     drop(ov);
 
     let mut ov = Overlay::from_volume_dir(&vol).unwrap();
@@ -986,7 +991,7 @@ fn metadata_roundtrip_and_tombstone() {
     }
     // Unlink tombstones the path; recreate starts clean.
     ov.unlink(etc.inode, b"hosts").unwrap();
-    ov.sync_meta();
+    ov.sync_meta().unwrap();
     drop(ov);
     let mut ov = Overlay::from_volume_dir(&vol).unwrap();
     let etc = root_lookup(&mut ov, b"etc").unwrap();
@@ -1009,7 +1014,7 @@ fn metadata_roundtrip_and_tombstone() {
             .raw_os_error(),
         Some(libc::ENODATA)
     );
-    ov.sync_meta();
+    ov.sync_meta().unwrap();
     drop(ov);
 
     // The recreate-after-tombstone record survives a reload without
@@ -1034,14 +1039,22 @@ fn wal_delete_removes_prior_entries_but_keeps_later_ones() {
     let (vol, mut ov) = fixture();
     ov.record_override(b"etc/dir/old", |o| o.mode = Some(0o600))
         .unwrap();
-    ov.remove_overrides(b"etc/dir");
+    ov.with_meta(&wal_delete(b"etc/dir"), |_| Ok(())).unwrap();
     ov.record_override(b"etc/dir/new", |o| o.mode = Some(0o640))
         .unwrap();
     drop(ov);
     let ov = Overlay::from_volume_dir(&vol).unwrap();
-    assert!(!ov.overrides.contains_key(b"etc/dir/old".as_slice()));
+    assert!(!ov
+        .overrides
+        .get(b"etc/dir/old".as_slice())
+        .unwrap()
+        .is_some());
     assert_eq!(
-        ov.overrides.get(b"etc/dir/new".as_slice()).unwrap().mode,
+        ov.overrides
+            .get(b"etc/dir/new".as_slice())
+            .unwrap()
+            .unwrap()
+            .mode,
         Some(0o640)
     );
     let _ = std::fs::remove_dir_all(vol);
@@ -1065,6 +1078,7 @@ fn copy_up_preserves_existing_mode_override() {
     assert_eq!(
         ov.overrides
             .get(b"usr/bin/tool".as_slice())
+            .unwrap()
             .and_then(|o| o.mode),
         Some(0o600)
     );
@@ -1095,10 +1109,15 @@ fn rename_override_survives_compaction_triggered_mid_move() {
         .unwrap();
     drop(ov);
     let ov = Overlay::from_volume_dir(&vol).unwrap();
-    assert!(!ov.overrides.contains_key(b"usr/bin/moveme".as_slice()));
+    assert!(!ov
+        .overrides
+        .get(b"usr/bin/moveme".as_slice())
+        .unwrap()
+        .is_some());
     assert_eq!(
         ov.overrides
             .get(b"usr/bin/moved".as_slice())
+            .unwrap()
             .and_then(|o| o.mode),
         Some(0o600)
     );
@@ -1110,17 +1129,26 @@ fn metadata_compaction_bounds_the_log() {
     let (vol, mut ov) = fixture();
     for i in 0..500 {
         let p = format!("etc/file-{i}");
-        ov.record_override(p.as_bytes(), |o| o.mode = Some(0o600));
+        ov.record_override(p.as_bytes(), |o| o.mode = Some(0o600))
+            .unwrap();
     }
     ov.compact_meta().unwrap();
     let data = std::fs::read(vol.join("rootfs-upper/.sandswap-meta")).unwrap();
-    assert!(data.starts_with(&META_MAGIC[..]));
-    assert!(data.len() < 200 * 1024, "compacted log is {} bytes", data.len());
+    assert!(data.starts_with(&metadata::INDEX_MAGIC[..]));
+    assert!(
+        data.len() < 200 * 1024,
+        "compacted log is {} bytes",
+        data.len()
+    );
     drop(ov);
     let ov = Overlay::from_volume_dir(&vol).unwrap();
-    assert_eq!(ov.overrides.len(), 500);
+    assert_eq!(ov.overrides.usage.paths, 500);
     assert_eq!(
-        ov.overrides.get(b"etc/file-499".as_slice()).unwrap().mode,
+        ov.overrides
+            .get(b"etc/file-499".as_slice())
+            .unwrap()
+            .unwrap()
+            .mode,
         Some(0o600)
     );
     let _ = std::fs::remove_dir_all(vol);
@@ -1144,14 +1172,14 @@ fn metadata_parser_survives_hostile_and_truncated_input() {
     }
     std::fs::write(&meta, &body).unwrap();
     let ov = Overlay::from_volume_dir(&vol).unwrap();
-    assert_eq!(ov.overrides.len(), 2000);
+    assert_eq!(ov.overrides.usage.paths, 2000);
 
     // Truncating the final frame leaves a torn append: the valid prefix
     // loads and a reload sees the partial frame ignored.
     let bytes = std::fs::read(&meta).unwrap();
     std::fs::write(&meta, &bytes[..bytes.len() - 3]).unwrap();
     let ov2 = Overlay::from_volume_dir(&vol).unwrap();
-    assert_eq!(ov2.overrides.len(), 1999);
+    assert_eq!(ov2.overrides.usage.paths, 1999);
     assert!(ov2.meta_truncate_to.is_some());
 
     // Malformed complete frames fail closed rather than being skipped.
@@ -1230,7 +1258,7 @@ fn metadata_parser_survives_hostile_and_truncated_input() {
         }
         std::fs::write(&meta, &buf).unwrap();
         if let Ok(ov) = Overlay::from_volume_dir(&vol) {
-            assert!(ov.overrides.len() <= MAX_META_ENTRIES);
+            assert!(ov.overrides.usage.paths <= MAX_META_ENTRIES);
         }
     }
     let _ = std::fs::remove_dir_all(vol);
@@ -1239,12 +1267,14 @@ fn metadata_parser_survives_hostile_and_truncated_input() {
 #[test]
 fn metadata_crc_fails_closed_and_ignores_torn_tail() {
     let (vol, mut ov) = fixture();
-    ov.record_override(b"etc/hosts", |o| o.uid = Some(7));
-    ov.record_override(b"etc/hosts2", |o| o.mode = Some(0o600));
+    ov.record_override(b"etc/hosts", |o| o.uid = Some(7))
+        .unwrap();
+    ov.record_override(b"etc/hosts2", |o| o.mode = Some(0o600))
+        .unwrap();
     ov.compact_meta().unwrap();
     let meta = vol.join("rootfs-upper/.sandswap-meta");
     let data = std::fs::read(&meta).unwrap();
-    assert!(data.starts_with(&META_MAGIC[..]));
+    assert!(data.starts_with(&metadata::INDEX_MAGIC[..]));
 
     // A corrupted snapshot byte fails the snapshot CRC check.
     let mut bad = data.clone();
@@ -1261,7 +1291,8 @@ fn metadata_crc_fails_closed_and_ignores_torn_tail() {
     std::fs::write(&meta, &data).unwrap();
     drop(ov);
     let mut ov = Overlay::from_volume_dir(&vol).unwrap();
-    ov.record_override(b"etc/hosts3", |o| o.mode = Some(0o600));
+    ov.record_override(b"etc/hosts3", |o| o.mode = Some(0o600))
+        .unwrap();
     drop(ov);
     let wal_data = std::fs::read(&meta).unwrap();
     let snapshot_len = u64::from_le_bytes([
@@ -1283,9 +1314,13 @@ fn metadata_crc_fails_closed_and_ignores_torn_tail() {
     truncated.pop();
     std::fs::write(&meta, &truncated).unwrap();
     let ov2 = Overlay::from_volume_dir(&vol).unwrap();
-    assert_eq!(ov2.overrides.len(), 2);
+    assert_eq!(ov2.overrides.usage.paths, 2);
     assert!(ov2.meta_truncate_to.is_some());
-    assert!(!ov2.overrides.contains_key(b"etc/hosts3".as_slice()));
+    assert!(!ov2
+        .overrides
+        .get(b"etc/hosts3".as_slice())
+        .unwrap()
+        .is_some());
 
     // No version-migration path is kept pre-production: an unknown
     // header is refused rather than guessed.
@@ -1300,25 +1335,19 @@ fn recreate_allocates_a_fresh_nodeid_and_keeps_the_open_snapshot() {
     let bin = lookup(&mut ov, usr.inode, b"bin").unwrap();
     let tool = lookup(&mut ov, bin.inode, b"tool").unwrap();
     let old_id = tool.inode;
-    let (h, _) = ov
-        .open_file(old_id, libc::O_RDONLY as u32)
-        .unwrap();
+    let (h, _) = ov.open_file(old_id, libc::O_RDONLY as u32).unwrap();
     let h = h.unwrap();
-    ov.record_override(b"usr/bin/tool", |o| o.mode = Some(0o600));
+    ov.record_override(b"usr/bin/tool", |o| o.mode = Some(0o600))
+        .unwrap();
 
     ov.unlink(bin.inode, b"tool").unwrap();
     let (new_entry, _h2, _) = ov
-        .create(
-            bin.inode,
-            b"tool",
-            0o644,
-            libc::O_WRONLY as u32,
-            0,
-            0,
-            0,
-        )
+        .create(bin.inode, b"tool", 0o644, libc::O_WRONLY as u32, 0, 0, 0)
         .unwrap();
-    assert_ne!(new_entry.inode, old_id, "recreated path must get a fresh nodeid");
+    assert_ne!(
+        new_entry.inode, old_id,
+        "recreated path must get a fresh nodeid"
+    );
     // The old fd still serves the old bytes and the frozen mode/st_ino.
     assert_eq!(read_file(file_of(&ov, h)), b"tool\n");
     let (st, _) = ov.getattr(old_id, Some(h)).unwrap();
@@ -1355,7 +1384,8 @@ fn metadata_stress_compacts_and_reloads() {
         ov.record_override(p.as_bytes(), |o| {
             o.uid = Some(42);
             o.mode = Some(0o600);
-        });
+        })
+        .unwrap();
         if i % 1000 == 0 {
             ov.record_xattr_set(p.as_bytes(), b"user.x", b"v").unwrap();
         }
@@ -1363,7 +1393,8 @@ fn metadata_stress_compacts_and_reloads() {
     // Churn one path past the runtime compaction threshold; the log must
     // stay bounded even though every chmod appends a record.
     for _ in 0..80_000 {
-        ov.record_override(b"etc/churn", |o| o.mode = Some(0o644));
+        ov.record_override(b"etc/churn", |o| o.mode = Some(0o644))
+            .unwrap();
     }
     let len = std::fs::metadata(vol.join("rootfs-upper/.sandswap-meta"))
         .unwrap()
@@ -1376,8 +1407,8 @@ fn metadata_stress_compacts_and_reloads() {
     ov.compact_meta().unwrap();
     drop(ov);
     let ov = Overlay::from_volume_dir(&vol).unwrap();
-    assert_eq!(ov.overrides.len(), 10_001);
-    let o = ov.overrides.get(b"etc/s9999".as_slice()).unwrap();
+    assert_eq!(ov.overrides.usage.paths, 10_001);
+    let o = ov.overrides.get(b"etc/s9999".as_slice()).unwrap().unwrap();
     assert_eq!(o.uid, Some(42));
     assert_eq!(o.mode, Some(0o600));
     let _ = std::fs::remove_dir_all(vol);
@@ -1411,7 +1442,7 @@ fn wire_name_and_meta_fuzz_never_panics() {
         }
         std::fs::write(&meta, &buf).unwrap();
         if let Ok(ov) = Overlay::from_volume_dir(&vol) {
-            assert!(ov.overrides.len() <= MAX_META_ENTRIES);
+            assert!(ov.overrides.usage.paths <= MAX_META_ENTRIES);
         }
     }
     let _ = std::fs::remove_dir_all(vol);
@@ -1425,13 +1456,7 @@ fn large_metadata_activation_does_not_rewrite_or_compact() {
     for i in 0..45_000u32 {
         let mut rel = format!("etc/large-dir-{i:08}/").into_bytes();
         rel.extend(std::iter::repeat(b'x').take(70));
-        ov.overrides.insert(
-            rel,
-            Override {
-                mode: Some(0o600),
-                ..Default::default()
-            },
-        );
+        ov.record_override(&rel, |o| o.mode = Some(0o600)).unwrap();
     }
     ov.compact_meta().unwrap();
     let meta = vol.join("rootfs-upper/.sandswap-meta");
@@ -1448,7 +1473,8 @@ fn large_metadata_activation_does_not_rewrite_or_compact() {
     drop(ov);
 
     let mut ov = Overlay::from_volume_dir(&vol).unwrap();
-    assert_eq!(ov.overrides.len(), 45_000);
+    assert_eq!(ov.overrides.usage.paths, 45_000);
+    assert_eq!(ov.overrides.resident_pages(), 0);
     assert_eq!(ov.meta_appended, 0);
     let after = std::fs::metadata(&meta).unwrap();
     assert_eq!(after.ino(), before_ino, "activation rewrote metadata");
@@ -1457,7 +1483,8 @@ fn large_metadata_activation_does_not_rewrite_or_compact() {
 
     // One appended record only extends the WAL; a >4 MiB snapshot must
     // not trigger compaction on append.
-    ov.record_override(b"etc/small", |o| o.mode = Some(0o600));
+    ov.record_override(b"etc/small", |o| o.mode = Some(0o600))
+        .unwrap();
     let after_append = std::fs::metadata(&meta).unwrap();
     assert_eq!(after_append.ino(), before_ino);
     assert!(after_append.len() > before_len);
@@ -1466,8 +1493,9 @@ fn large_metadata_activation_does_not_rewrite_or_compact() {
     drop(ov);
 
     let ov = Overlay::from_volume_dir(&vol).unwrap();
-    assert_eq!(ov.overrides.len(), 45_001);
-    assert!(ov.overrides.contains_key(b"etc/small".as_slice()));
+    assert_eq!(ov.overrides.usage.paths, 45_001);
+    assert_eq!(ov.overrides.resident_pages(), 1);
+    assert!(ov.overrides.get(b"etc/small".as_slice()).unwrap().is_some());
     let _ = std::fs::remove_dir_all(vol);
 }
 
@@ -1479,12 +1507,14 @@ fn empty_metadata_activation_is_lazy_and_torn_tail_repairs_on_append() {
     drop(ov);
     let mut ov = Overlay::from_volume_dir(&vol).unwrap();
     assert_eq!(std::fs::metadata(&meta).unwrap().len(), 0);
-    ov.record_override(b"etc/hosts", |o| o.mode = Some(0o600));
+    ov.record_override(b"etc/hosts", |o| o.mode = Some(0o600))
+        .unwrap();
     ov.compact_meta().unwrap();
     drop(ov);
 
     let mut ov = Overlay::from_volume_dir(&vol).unwrap();
-    ov.record_override(b"etc/torn", |o| o.mode = Some(0o600));
+    ov.record_override(b"etc/torn", |o| o.mode = Some(0o600))
+        .unwrap();
     drop(ov);
     let bytes = std::fs::read(&meta).unwrap();
     std::fs::write(&meta, &bytes[..bytes.len() - 1]).unwrap();
@@ -1498,15 +1528,16 @@ fn empty_metadata_activation_is_lazy_and_torn_tail_repairs_on_append() {
         "cold activation must not repair metadata on disk"
     );
 
-    ov.record_override(b"etc/after", |o| o.mode = Some(0o600));
+    ov.record_override(b"etc/after", |o| o.mode = Some(0o600))
+        .unwrap();
     let repaired = std::fs::metadata(&meta).unwrap().len();
     assert!(repaired < torn_len + 64);
     drop(ov);
     let ov = Overlay::from_volume_dir(&vol).unwrap();
-    assert_eq!(ov.overrides.len(), 2);
-    assert!(ov.overrides.contains_key(b"etc/hosts".as_slice()));
-    assert!(ov.overrides.contains_key(b"etc/after".as_slice()));
-    assert!(!ov.overrides.contains_key(b"etc/torn".as_slice()));
+    assert_eq!(ov.overrides.usage.paths, 2);
+    assert!(ov.overrides.get(b"etc/hosts".as_slice()).unwrap().is_some());
+    assert!(ov.overrides.get(b"etc/after".as_slice()).unwrap().is_some());
+    assert!(!ov.overrides.get(b"etc/torn".as_slice()).unwrap().is_some());
     let _ = std::fs::remove_dir_all(vol);
 }
 
@@ -1610,4 +1641,279 @@ fn prepare_overlay_installs_under_lock_and_rechecks_the_stamp() {
 
     let _ = std::fs::remove_dir_all(vol);
     let _ = std::fs::remove_dir_all(share);
+}
+
+#[test]
+fn full_path_table_rejects_new_names_but_permits_updates_and_reuse() {
+    let (vol, mut ov) = fixture();
+    let root = ov.root_id;
+    let (file, _, _) = ov
+        .create(root, b"keep", 0o600, libc::O_WRONLY as u32, 0, 42, 7)
+        .unwrap();
+    let before = ov.overrides.usage;
+    // Account for the untouched pages without allocating half a million entries.
+    ov.overrides.usage.paths = MAX_META_ENTRIES;
+    let len = ov.meta.metadata().unwrap().len();
+    let target = CString::new("keep").unwrap();
+    for err in [
+        ov.create(root, b"denied", 0o600, libc::O_WRONLY as u32, 0, 0, 0)
+            .err(),
+        ov.mkdir(root, b"denied", 0o700, 0, 0, 0).err(),
+        ov.symlink(root, b"denied", &target, 42, 7).err(),
+        ov.link(file.inode, root, b"denied").err(),
+        ov.record_override(b"etc/hosts", |o| o.uid = Some(1234))
+            .err(),
+        ov.record_xattr_set(b"etc/hosts", b"user.x", b"v").err(),
+        ov.rename(root, b"usr", root, b"denied", 0).err(),
+    ] {
+        assert_eq!(err.unwrap().raw_os_error(), Some(libc::ENOSPC));
+    }
+    assert!(!vol.join("rootfs-upper/denied").exists());
+    assert!(!ov.has_whiteout(b"", b"usr"));
+    assert_eq!(ov.meta.metadata().unwrap().len(), len);
+    ov.record_override(b"keep", |o| o.mode = Some(0o640))
+        .unwrap();
+    ov.unlink(root, b"keep").unwrap();
+    ov.create(root, b"new", 0o600, libc::O_WRONLY as u32, 0, 1234, 1234)
+        .unwrap();
+    assert_eq!(ov.overrides.usage.paths, MAX_META_ENTRIES);
+    ov.overrides.usage.paths = before.paths;
+    ov.sync_meta().unwrap();
+    drop(ov);
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let attr = root_lookup(&mut ov, b"new").unwrap().attr;
+    assert_eq!(
+        (attr.st_uid, attr.st_gid, attr.st_mode & 0o7777),
+        (1234, 1234, 0o600)
+    );
+    assert!(ov.overrides.get(b"keep").unwrap().is_none());
+    std::fs::remove_dir_all(vol).unwrap();
+}
+
+#[test]
+fn full_snapshot_prices_entire_rename_and_combined_setattr_before_publish() {
+    let (vol, mut ov) = fixture();
+    let root = ov.root_id;
+    let dir = ov.mkdir(root, b"a", 0o755, 0, 0, 0).unwrap();
+    let (f, h, _) = ov
+        .create(dir.inode, b"file", 0o600, libc::O_RDWR as u32, 0, 0, 0)
+        .unwrap();
+    file_of(&ov, h.unwrap()).set_len(15).unwrap();
+    ov.record_xattr_set(b"a/file", b"user.k", b"data").unwrap();
+    ov.record_xattr_removed(b"a/file", b"user.hidden").unwrap();
+    let actual = ov.overrides.usage;
+    let len = ov.meta.metadata().unwrap().len();
+    ov.overrides.usage.bytes = MAX_SNAPSHOT_BYTES as usize - 1;
+    // Both the directory and its child grow by a byte.
+    let e = ov.rename(root, b"a", root, b"ab", 0).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::ENOSPC));
+    let mut attr = f.attr;
+    attr.st_size = 0;
+    attr.st_mode = 0o777;
+    attr.st_uid = 1234;
+    let e = ov
+        .setattr(
+            f.inode,
+            attr,
+            h,
+            SetattrValid::MODE | SetattrValid::UID | SetattrValid::SIZE,
+        )
+        .unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::ENOSPC));
+    assert_eq!(file_of(&ov, h.unwrap()).metadata().unwrap().len(), 15);
+    assert!(vol.join("rootfs-upper/a/file").exists());
+    assert!(!vol.join("rootfs-upper/ab").exists());
+    assert_eq!(ov.meta.metadata().unwrap().len(), len);
+    ov.overrides.usage.bytes -= 1;
+    ov.rename(root, b"a", root, b"ab", 0).unwrap();
+    assert_eq!(ov.overrides.usage.bytes, MAX_SNAPSHOT_BYTES as usize);
+    ov.overrides.usage.bytes = actual.bytes + 2;
+    let expected = ov.overrides.usage;
+    drop(ov);
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(ov.overrides.usage, expected);
+    ov.compact_meta().unwrap();
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    let entry = ov.overrides.get(b"ab/file").unwrap().unwrap();
+    assert_eq!(entry.mode, Some(0o600));
+    assert_eq!(entry.xattrs[b"user.k".as_slice()], b"data");
+    assert!(entry.xattr_removed.contains(b"user.hidden".as_slice()));
+    assert_eq!(ov.overrides.usage, expected);
+    std::fs::remove_dir_all(vol).unwrap();
+}
+
+#[test]
+fn append_failure_is_sticky_and_previous_permissions_survive() {
+    let (vol, mut ov) = fixture();
+    ov.record_override(b"etc/hosts", |o| o.mode = Some(0o600))
+        .unwrap();
+    ov.sync_meta().unwrap();
+    ov.meta = File::open(vol.join("rootfs-upper/.sandswap-meta")).unwrap();
+    let e = ov
+        .record_override(b"etc/hosts", |o| o.mode = Some(0o777))
+        .unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::EBADF));
+    assert_eq!(
+        ov.overrides.get(b"etc/hosts").unwrap().unwrap().mode,
+        Some(0o600)
+    );
+    assert_eq!(
+        ov.fsyncdir(ov.root_id, false).unwrap_err().raw_os_error(),
+        Some(libc::EBADF)
+    );
+    assert!(ov
+        .record_xattr_set(b"etc/hosts", b"user.x", b"lost")
+        .is_err());
+    drop(ov);
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    let o = ov.overrides.get(b"etc/hosts").unwrap().unwrap();
+    assert_eq!(o.mode, Some(0o600));
+    assert!(o.xattrs.is_empty());
+    std::fs::remove_dir_all(vol).unwrap();
+}
+
+#[test]
+fn checkpoint_failure_does_not_publish_an_unlogged_create() {
+    let (vol, mut ov) = fixture();
+    ov.record_override(b"etc/hosts", |o| o.uid = Some(42))
+        .unwrap();
+    let original = std::fs::read(vol.join("rootfs-upper/.sandswap-meta")).unwrap();
+    std::fs::create_dir(vol.join("rootfs-upper/.sandswap-meta.tmp")).unwrap();
+    ov.meta_appended = MAX_WAL_BYTES - 1;
+    let error = ov
+        .create(ov.root_id, b"denied", 0o600, libc::O_WRONLY as u32, 0, 1, 1)
+        .err()
+        .unwrap();
+    assert_eq!(error.raw_os_error(), Some(libc::EISDIR));
+    assert!(ov.sync_meta().is_err());
+    assert!(!vol.join("rootfs-upper/denied").exists());
+    assert_eq!(
+        std::fs::read(vol.join("rootfs-upper/.sandswap-meta")).unwrap(),
+        original
+    );
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(
+        ov.overrides.get(b"etc/hosts").unwrap().unwrap().uid,
+        Some(42)
+    );
+    std::fs::remove_dir_all(vol).unwrap();
+}
+
+#[test]
+fn failed_namespace_operation_truncates_its_frame_and_sync_errors_propagate() {
+    let (vol, mut ov) = fixture();
+    ov.record_override(b"etc/hosts", |o| o.mode = Some(0o600))
+        .unwrap();
+    let len = ov.meta.metadata().unwrap().len();
+    let payload = wal_delete(b"etc/hosts");
+    let e = ov
+        .with_meta(&payload, |_| Err::<(), _>(einval()))
+        .unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::EINVAL));
+    assert_eq!(ov.meta.metadata().unwrap().len(), len);
+    ov.record_override(b"etc/hosts", |o| o.uid = Some(42))
+        .unwrap();
+    ov.meta = File::open("/dev/null").unwrap();
+    assert_eq!(
+        ov.sync_meta().unwrap_err().raw_os_error(),
+        Some(libc::EINVAL)
+    );
+    assert_eq!(
+        ov.fsyncdir(ov.root_id, true).unwrap_err().raw_os_error(),
+        Some(libc::EINVAL)
+    );
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    let entry = ov.overrides.get(b"etc/hosts").unwrap().unwrap();
+    assert_eq!((entry.mode, entry.uid), (Some(0o600), Some(42)));
+    std::fs::remove_dir_all(vol).unwrap();
+}
+
+#[test]
+fn legacy_snapshot_and_wal_upgrade_only_on_the_first_change() {
+    let (vol, _) = fixture();
+    let path = vol.join("rootfs-upper/.sandswap-meta");
+    let mut body = Vec::new();
+    encode_snapshot_entry(
+        &mut body,
+        b"etc/hosts",
+        &Override {
+            mode: Some(0o600),
+            ..Default::default()
+        },
+    );
+    let mut bytes = encode_meta_header(body.len() as u64, 1, &body).to_vec();
+    bytes.extend(body);
+    bytes.extend(encode_meta_frame(&wal_xattr_set(
+        b"etc/hosts",
+        b"user.x",
+        b"old",
+    )));
+    std::fs::write(&path, &bytes).unwrap();
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    ov.record_override(b"etc/hosts", |o| o.uid = Some(42))
+        .unwrap();
+    assert!(std::fs::read(&path)
+        .unwrap()
+        .starts_with(metadata::INDEX_MAGIC));
+    drop(ov);
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    let entry = ov.overrides.get(b"etc/hosts").unwrap().unwrap();
+    assert_eq!((entry.mode, entry.uid), (Some(0o600), Some(42)));
+    assert_eq!(entry.xattrs[b"user.x".as_slice()], b"old");
+    std::fs::remove_dir_all(vol).unwrap();
+}
+
+#[test]
+fn lazy_corruption_never_falls_back_to_host_permissions() {
+    let (vol, mut ov) = fixture();
+    for i in 0..600 {
+        ov.record_override(format!("a{:03}", i).as_bytes(), |o| o.mode = Some(0o640))
+            .unwrap();
+    }
+    ov.record_override(b"etc/hosts", |o| o.mode = Some(0o600))
+        .unwrap();
+    ov.compact_meta().unwrap();
+    drop(ov);
+    let path = vol.join("rootfs-upper/.sandswap-meta");
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(ov.overrides.resident_pages(), 0);
+    assert_eq!(
+        ov.overrides.get(b"a001").unwrap().unwrap().mode,
+        Some(0o640)
+    );
+    assert_eq!(ov.overrides.resident_pages(), 1);
+    assert!(root_lookup(&mut ov, b"etc").is_err());
+    assert!(ov
+        .record_override(b"etc/hosts", |o| o.mode = Some(0o777))
+        .is_err());
+    assert!(ov.compact_meta().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    std::fs::remove_dir_all(vol).unwrap();
+}
+
+#[test]
+fn legacy_xattrs_do_not_count_again_on_each_chmod() {
+    let (vol, _) = fixture();
+    let path = vol.join("rootfs-upper/.sandswap-meta");
+    let mut ov = Override::default();
+    ov.xattrs.insert(b"user.large".to_vec(), vec![0; MAX_XATTR_VALUE]);
+    let mut body = Vec::new();
+    encode_snapshot_entry(&mut body, b"etc/hosts", &ov);
+    let mut bytes = encode_meta_header(body.len() as u64, 1, &body).to_vec();
+    bytes.extend(body);
+    ov.mode = Some(0o640);
+    let frame = encode_meta_frame(&wal_meta(b"etc/hosts", &ov));
+    for _ in 0..4096 {
+        bytes.extend_from_slice(&frame);
+    }
+    std::fs::write(&path, bytes).unwrap();
+    let loaded = Overlay::from_volume_dir(&vol).unwrap();
+    let current = loaded.overrides.get(b"etc/hosts").unwrap().unwrap();
+    assert_eq!(current.mode, ov.mode);
+    assert_eq!(current.xattrs, ov.xattrs);
+    std::fs::remove_dir_all(vol).unwrap();
 }

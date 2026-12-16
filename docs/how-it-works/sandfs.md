@@ -89,6 +89,39 @@ Guest ownership/modes/xattrs are virtualized in the upper; POSIX ACL xattrs
 round-trip but ACL enforcement is not enabled (permission checks remain
 uid/gid/mode-based). `flat` remains the template-build mode.
 
+#### Writable upper metadata
+
+Each writable upper keeps virtual owner, mode, extended attributes, and lower
+directory redirects in a private `.sandswap-meta` file. The limits below apply
+per SandFS. Only paths with overrides consume entries. A package installed
+under `/usr` can consume many entries. Build output under `/workspace` uses
+its separate bind mount.
+
+| Resource | Limit |
+|---|---:|
+| Live paths with overrides | 524,288 |
+| Encoded snapshot entries, excluding the index | 64 MiB |
+| Virtual xattrs and masked names, included in the entries | 4 MiB |
+| Write-ahead log before compaction | 2 MiB |
+
+A change that would exceed a live limit returns `ENOSPC`, even on a volume
+with free disk space. Removing overrides releases capacity. A failed log
+write or required compaction returns an error and prevents further virtual
+metadata changes during that activation. Check sync errors before relying on
+persistence. These limits are independent of the volume's storage quota.
+
+Compaction writes an indexed snapshot with up to 256 entries per page.
+Activation validates the index and replays the log. Each page is read and
+verified on first use, including during replay. Access to a corrupt page
+fails. A dirty upper with at least 128 KiB of log data also attempts a
+checkpoint on release. Large writes and compaction can still load the
+entire table.
+
+**Upgrade all VMMs that can attach the same upper before allowing writes.**
+An existing `SSWMETA1` file is read in full and upgraded on the first
+metadata change. New files use `SSWMETA2`. Older VMMs cannot open the new
+format. Keep a backup of the upper if rollback to an older VMM is required.
+
 ## 2. What persists where
 
 | Path (guest) | Flat | Overlay | overlay-rw |
