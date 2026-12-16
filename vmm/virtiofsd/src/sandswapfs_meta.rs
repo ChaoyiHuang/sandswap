@@ -36,6 +36,9 @@ struct Page {
     xattrs: usize,
     crc: u32,
     entries: OnceCell<Entries>,
+    // Replacements cannot change the page's encoded size or path count.
+    // Validate the field-presence precondition when decoding the page.
+    pending: Vec<(Vec<u8>, Fields)>,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +79,35 @@ impl Usage {
     }
 }
 
+// A cloned fsync handle may finish outside the overlay lock. Keep the
+// first error with its activation, including across a snapshot replacement.
+#[derive(Clone, Default)]
+pub(super) struct Health(Arc<std::sync::atomic::AtomicI32>);
+
+impl Health {
+    pub(super) fn check(&self) -> io::Result<()> {
+        match self.0.load(Ordering::Acquire) {
+            0 => Ok(()),
+            errno => Err(io::Error::from_raw_os_error(errno)),
+        }
+    }
+
+    pub(super) fn fail(&self, e: io::Error) -> io::Error {
+        let errno = e.raw_os_error().unwrap_or(libc::EIO);
+        let _ = self
+            .0
+            .compare_exchange(0, errno, Ordering::AcqRel, Ordering::Acquire);
+        e
+    }
+
+    pub(super) fn sync(&self, file: &File) -> io::Result<()> {
+        file.sync_data().map_err(|e| self.fail(e))?;
+        self.check()
+    }
+}
+
 pub(super) struct OverrideTable {
+    pub(super) health: Health,
     file: Option<File>,
     pages: Vec<Page>,
     pub(super) usage: Usage,
@@ -104,6 +135,7 @@ impl OverrideTable {
     fn resident(entries: Entries, bytes: usize, xattrs: usize) -> Self {
         let paths = entries.len();
         Self {
+            health: Health::default(),
             file: None,
             usage: Usage {
                 paths,
@@ -118,6 +150,7 @@ impl OverrideTable {
                 xattrs: 0,
                 crc: 0,
                 entries: OnceCell::from(entries),
+                pending: Vec::new(),
             }],
         }
     }
@@ -172,6 +205,7 @@ impl OverrideTable {
                 xattrs: xa,
                 crc: page_crc,
                 entries: OnceCell::new(),
+                pending: Vec::new(),
             });
             offset += len;
             xattrs += xa;
@@ -183,6 +217,7 @@ impl OverrideTable {
             return Ok(Self::resident(Entries::new(), 0, 0));
         }
         Ok(Self {
+            health: Health::default(),
             file: Some(file.try_clone()?),
             pages,
             usage: Usage {
@@ -191,11 +226,6 @@ impl OverrideTable {
                 xattrs,
             },
         })
-    }
-
-    // Compaction visited every page. Drop the pinned old inode immediately.
-    pub(super) fn release_snapshot(&mut self) {
-        self.file = None;
     }
 
     fn slot(&self, key: &[u8]) -> usize {
@@ -209,19 +239,29 @@ impl OverrideTable {
         if let Some(data) = p.entries.get() {
             return Ok(data);
         }
+        let buf = self.read_pages(p.offset, p.len)?;
+        let entries = self.decode_page(i, &buf).map_err(|e| self.health.fail(e))?;
+        Ok(p.entries.get_or_init(|| entries))
+    }
+
+    fn read_pages(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         let file = self
             .file
             .as_ref()
             .ok_or_else(|| invalid_meta("missing snapshot"))?;
-        let buf = region(file, p.offset, p.len)?;
-        if crc32_ieee(&buf) != p.crc {
+        region(file, offset, len).map_err(|e| self.health.fail(e))
+    }
+
+    fn decode_page(&self, i: usize, buf: &[u8]) -> io::Result<Entries> {
+        let p = &self.pages[i];
+        if crc32_ieee(buf) != p.crc {
             return Err(invalid_meta("metadata page CRC mismatch"));
         }
         let mut entries = Entries::new();
         let mut off = 0;
         let mut xa = 0;
         for j in 0..p.count {
-            let (path, ov) = decode_snapshot_entry(&buf, &mut off, &mut xa)?;
+            let (path, ov) = decode_snapshot_entry(buf, &mut off, &mut xa)?;
             if (j == 0 && path != p.first)
                 || entries.last_key_value().is_some_and(|(k, _)| *k >= path)
                 || self.pages.get(i + 1).is_some_and(|next| path >= next.first)
@@ -233,7 +273,10 @@ impl OverrideTable {
         if off != buf.len() || xa != p.xattrs {
             return Err(invalid_meta("metadata page totals mismatch"));
         }
-        Ok(p.entries.get_or_init(|| entries))
+        for (key, fields) in &p.pending {
+            fields.replace(entries.get_mut(key))?;
+        }
+        Ok(entries)
     }
 
     pub(super) fn get(&self, key: &[u8]) -> io::Result<Option<&Override>> {
@@ -272,8 +315,30 @@ impl OverrideTable {
         let mut xa = 0;
         let mut seen = 0;
         let mut xattrs = 0;
-        for i in 0..self.pages.len() {
-            for (path, ov) in self.page(i)? {
+        // Read adjacent pages in bounded runs on shared storage. Even for
+        // a cold snapshot keep only one decoded scratch page at a time.
+        let last = self.pages.last().expect("nonempty page directory");
+        let end = last.offset + last.len as u64;
+        let mut window = Vec::new();
+        let mut base = 0;
+        for (i, p) in self.pages.iter().enumerate() {
+            let scratch;
+            let entries = match p.entries.get() {
+                Some(entries) => entries,
+                None => {
+                    if p.offset + p.len as u64 > base + window.len() as u64 {
+                        base = p.offset;
+                        let len = p.len.max(1 << 20).min((end - base) as usize);
+                        window = self.read_pages(base, len)?;
+                    }
+                    let pos = (p.offset - base) as usize;
+                    scratch = self
+                        .decode_page(i, &window[pos..pos + p.len])
+                        .map_err(|e| self.health.fail(e))?;
+                    &scratch
+                }
+            };
+            for (path, ov) in entries {
                 if seen % PAGE_ENTRIES == 0 {
                     put_bytes(&mut index, path);
                     start = body.len();
@@ -305,10 +370,12 @@ impl OverrideTable {
 // Bound work as well as bytes: one small move can touch the whole snapshot.
 pub(super) const WAL_MOVE: u8 = 6;
 pub(super) const WAL_LINK: u8 = 7;
+pub(super) const WAL_FORGET_XATTR: u8 = 8;
+pub(super) const WAL_REPLACE_META: u8 = 9;
 pub(super) const MAX_REPLAY_WORK: usize = 4 * MAX_SNAPSHOT_BYTES as usize;
 
 pub(super) struct Change {
-    edits: BTreeMap<Vec<u8>, Option<Override>>,
+    edits: Edits,
     usage: Usage,
     pub(super) work: usize,
 }
@@ -321,38 +388,156 @@ fn read_path<'a>(buf: &'a [u8], off: &mut usize) -> io::Result<&'a [u8]> {
     Ok(key)
 }
 
-fn apply_fields(ov: &mut Override, payload: &[u8], off: &mut usize) -> io::Result<()> {
-    match payload[0] {
-        WAL_SET_META => {
-            let (uid, gid, mode) = decode_meta_fields(payload, off)?;
-            ov.uid = uid.or(ov.uid);
-            ov.gid = gid.or(ov.gid);
-            ov.mode = mode.or(ov.mode);
-        }
-        WAL_SET_XATTR | WAL_REMOVE_XATTR => {
-            let name = read_bytes(payload, off, MAX_XATTR_NAME)?;
-            if !valid_meta_xattr_name(name) {
-                return Err(invalid_meta("invalid xattr name"));
-            }
-            if payload[0] == WAL_SET_XATTR {
-                let value = read_bytes(payload, off, MAX_XATTR_VALUE)?;
-                ov.xattrs.insert(name.to_vec(), value.to_vec());
-                ov.xattr_removed.remove(name);
-            } else {
-                ov.xattrs.remove(name);
-                ov.xattr_removed.insert(name.to_vec());
-            }
-        }
-        WAL_REDIRECT => {
-            let lower = read_path(payload, off)?;
-            if !valid_redirect_target(lower) {
-                return Err(invalid_meta("invalid redirect target"));
-            }
-            ov.redirect = Some(lower.to_vec());
-        }
-        _ => return Err(invalid_meta("unknown metadata field operation")),
+enum Edits {
+    Field(Vec<u8>, Field),
+    Tree(BTreeMap<Vec<u8>, Option<Override>>),
+}
+
+struct Fields {
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mode: Option<u32>,
+}
+
+impl Fields {
+    fn added_bytes(&self, ov: &Override) -> usize {
+        4 * ((self.uid.is_some() && ov.uid.is_none()) as usize
+            + (self.gid.is_some() && ov.gid.is_none()) as usize
+            + (self.mode.is_some() && ov.mode.is_none()) as usize)
     }
-    Ok(())
+
+    fn apply(&self, ov: &mut Override) {
+        ov.uid = self.uid.or(ov.uid);
+        ov.gid = self.gid.or(ov.gid);
+        ov.mode = self.mode.or(ov.mode);
+    }
+
+    fn replace(&self, existing: Option<&mut Override>) -> io::Result<()> {
+        let ov = existing.ok_or_else(|| invalid_meta("missing metadata replacement key"))?;
+        if self.added_bytes(ov) != 0 {
+            return Err(invalid_meta("missing metadata replacement field"));
+        }
+        self.apply(ov);
+        Ok(())
+    }
+}
+
+enum Field {
+    Meta(Fields),
+    Redirect(Vec<u8>),
+    Set(Vec<u8>, Vec<u8>),
+    Remove(Vec<u8>, bool), // keep a mask only for a real lower xattr
+}
+
+impl Field {
+    fn decode(payload: &[u8], off: &mut usize) -> io::Result<Self> {
+        let field = match payload[0] {
+            WAL_SET_META | WAL_REPLACE_META => {
+                let (uid, gid, mode) = decode_meta_fields(payload, off)?;
+                Self::Meta(Fields { uid, gid, mode })
+            }
+            WAL_SET_XATTR | WAL_REMOVE_XATTR | WAL_FORGET_XATTR => {
+                let name = read_bytes(payload, off, MAX_XATTR_NAME)?;
+                if !valid_meta_xattr_name(name) {
+                    return Err(invalid_meta("invalid xattr name"));
+                }
+                if payload[0] == WAL_SET_XATTR {
+                    let value = read_bytes(payload, off, MAX_XATTR_VALUE)?;
+                    Self::Set(name.to_vec(), value.to_vec())
+                } else {
+                    Self::Remove(name.to_vec(), payload[0] == WAL_REMOVE_XATTR)
+                }
+            }
+            WAL_REDIRECT => {
+                let lower = read_path(payload, off)?;
+                if !valid_redirect_target(lower) {
+                    return Err(invalid_meta("invalid redirect target"));
+                }
+                Self::Redirect(lower.to_vec())
+            }
+            _ => return Err(invalid_meta("unknown metadata field operation")),
+        };
+        if *off != payload.len() {
+            return Err(invalid_meta("trailing metadata field bytes"));
+        }
+        Ok(field)
+    }
+
+    // Price only the changed words and list prefixes. Neither chmod nor a
+    // one-name xattr change scans or copies unrelated attribute values.
+    fn price(&self, key: &[u8], old: Option<&Override>, mut usage: Usage) -> io::Result<Usage> {
+        let empty = Override::default();
+        if old.is_none() {
+            usage.paths += 1;
+            usage.bytes += 5 + key.len();
+        }
+        let ov = old.unwrap_or(&empty);
+        match self {
+            Self::Meta(fields) => usage.bytes += fields.added_bytes(ov),
+            Self::Redirect(path) => {
+                usage.bytes += 4 + path.len();
+                usage.bytes -= ov.redirect.as_ref().map_or(0, |p| 4 + p.len());
+            }
+            Self::Set(name, _) | Self::Remove(name, _) => {
+                let old_value = ov.xattrs.get(name);
+                let masked = ov.xattr_removed.contains(name);
+                let mut values = ov.xattrs.len() - old_value.is_some() as usize;
+                let mut masks = ov.xattr_removed.len() - masked as usize;
+                let before = old_value.map_or(0, |v| xattr_entry_bytes(name, v))
+                    + if masked { 4 + name.len() } else { 0 };
+                let after = match self {
+                    Self::Set(_, value) => {
+                        values += 1;
+                        xattr_entry_bytes(name, value)
+                    }
+                    Self::Remove(_, true) => {
+                        masks += 1;
+                        4 + name.len()
+                    }
+                    _ => {
+                        if old_value.is_none() {
+                            return Err(invalid_meta("missing virtual xattr"));
+                        }
+                        0
+                    }
+                };
+                usage.xattrs = usage.xattrs - before + after;
+                usage.bytes = usage.bytes - before + after;
+                usage.bytes -=
+                    4 * (!ov.xattrs.is_empty() as usize + !ov.xattr_removed.is_empty() as usize);
+                usage.bytes += 4 * ((values != 0) as usize + (masks != 0) as usize);
+                if values == 0
+                    && masks == 0
+                    && ov.uid.is_none()
+                    && ov.gid.is_none()
+                    && ov.mode.is_none()
+                    && ov.redirect.is_none()
+                {
+                    usage.paths -= 1;
+                    usage.bytes -= 5 + key.len();
+                }
+            }
+        }
+        usage.check()?;
+        Ok(usage)
+    }
+
+    fn apply(self, ov: &mut Override) {
+        match self {
+            Self::Meta(f) => f.apply(ov),
+            Self::Redirect(path) => ov.redirect = Some(path),
+            Self::Set(name, value) => {
+                ov.xattr_removed.remove(&name);
+                ov.xattrs.insert(name, value);
+            }
+            Self::Remove(name, mask) => {
+                ov.xattrs.remove(&name);
+                if mask {
+                    ov.xattr_removed.insert(name);
+                }
+            }
+        }
+    }
 }
 
 impl OverrideTable {
@@ -374,7 +559,13 @@ impl OverrideTable {
                 entries.remove(&k);
             }
         } else {
-            apply_fields(entries.entry(key.to_vec()).or_default(), payload, &mut off)?;
+            if !matches!(
+                payload[0],
+                WAL_SET_META | WAL_REDIRECT | WAL_SET_XATTR | WAL_REMOVE_XATTR
+            ) {
+                return Err(invalid_meta("invalid legacy metadata operation"));
+            }
+            Field::decode(payload, &mut off)?.apply(entries.entry(key.to_vec()).or_default());
         }
         if off != payload.len() || entries.len() > MAX_META_ENTRIES {
             return Err(invalid_meta("invalid legacy metadata record"));
@@ -408,11 +599,15 @@ impl OverrideTable {
         let mut off = 0;
         let op = read_u8(payload, &mut off)?;
         match op {
-            WAL_SET_META | WAL_SET_XATTR | WAL_REMOVE_XATTR | WAL_REDIRECT => {
+            WAL_SET_META | WAL_SET_XATTR | WAL_REMOVE_XATTR | WAL_FORGET_XATTR | WAL_REDIRECT => {
                 let path = read_path(payload, &mut off)?;
-                let mut ov = self.get(path)?.cloned().unwrap_or_default();
-                apply_fields(&mut ov, payload, &mut off)?;
-                edits.insert(path.to_vec(), Some(ov));
+                let field = Field::decode(payload, &mut off)?;
+                let usage = field.price(path, self.get(path)?, self.usage)?;
+                return Ok(Change {
+                    edits: Edits::Field(path.to_vec(), field),
+                    usage,
+                    work: payload.len(),
+                });
             }
             WAL_DELETE => {
                 for k in self.subtree(read_path(payload, &mut off)?)? {
@@ -422,6 +617,14 @@ impl OverrideTable {
             WAL_LINK => {
                 let src = read_path(payload, &mut off)?;
                 let dst = read_path(payload, &mut off)?;
+                if src.is_empty()
+                    || dst.is_empty()
+                    || src == dst
+                    || dst.starts_with(&[src, b"/"].concat())
+                    || src.starts_with(&[dst, b"/"].concat())
+                {
+                    return Err(einval());
+                }
                 if let Some(ov) = self.get(src)? {
                     edits.insert(dst.to_vec(), Some(ov.clone()));
                 }
@@ -437,7 +640,7 @@ impl OverrideTable {
                     || dst.starts_with(&[src, b"/"].concat())
                     || src.starts_with(&[dst, b"/"].concat())
                     || (!redirect.is_empty() && !valid_redirect_target(redirect))
-                    || (mode != u32::MAX && mode > 0o7777)
+                    || (mode != u32::MAX && (mode > 0o7777 || redirect.is_empty()))
                 {
                     return Err(einval());
                 }
@@ -447,7 +650,12 @@ impl OverrideTable {
                 let moved = self.subtree(src)?;
                 // Do not allocate all expanded keys before enforcing the
                 // byte cap. A short prefix may become a multi-KiB path.
-                if dst.len().saturating_sub(src.len()) * moved.len() > MAX_SNAPSHOT_BYTES as usize {
+                if dst
+                    .len()
+                    .saturating_sub(src.len())
+                    .saturating_mul(moved.len())
+                    > MAX_SNAPSHOT_BYTES as usize
+                {
                     return Err(io::Error::from_raw_os_error(libc::ENOSPC));
                 }
                 for from in moved {
@@ -493,21 +701,67 @@ impl OverrideTable {
             }
         }
         usage.check()?;
-        Ok(Change { edits, usage, work })
+        Ok(Change {
+            edits: Edits::Tree(edits),
+            usage,
+            work,
+        })
+    }
+
+    fn prepared_entries(&mut self, key: &[u8]) -> &mut Entries {
+        let i = self.slot(key);
+        self.pages[i].entries.get_mut().expect("prepared page")
     }
 
     pub(super) fn commit(&mut self, change: Change) {
-        for (k, value) in change.edits {
-            let i = self.slot(&k);
-            // Every affected page was checked and loaded in prepare().
-            let entries = self.pages[i].entries.get_mut().expect("prepared page");
-            if let Some(ov) = value {
-                entries.insert(k, ov);
-            } else {
-                entries.remove(&k);
+        match change.edits {
+            Edits::Field(key, field) => {
+                if change.usage.paths < self.usage.paths {
+                    self.prepared_entries(&key).remove(&key);
+                } else {
+                    field.apply(self.prepared_entries(&key).entry(key).or_default());
+                }
+            }
+            Edits::Tree(edits) => {
+                for (k, value) in edits {
+                    let entries = self.prepared_entries(&k);
+                    if let Some(ov) = value {
+                        entries.insert(k, ov);
+                    } else {
+                        entries.remove(&k);
+                    }
+                }
             }
         }
         self.usage = change.usage;
+    }
+
+    pub(super) fn frame(&self, payload: &[u8], change: &Change) -> Vec<u8> {
+        // SET_META is additive. Unchanged usage proves all requested words
+        // already exist, so replay can defer them without guessing at quotas.
+        if payload[0] == WAL_SET_META && change.usage == self.usage {
+            let mut replacement = payload.to_vec();
+            replacement[0] = WAL_REPLACE_META;
+            encode_meta_frame(&replacement)
+        } else {
+            encode_meta_frame(payload)
+        }
+    }
+
+    fn replay_replacement(&mut self, payload: &[u8]) -> io::Result<()> {
+        let mut off = 1;
+        let path = read_path(payload, &mut off)?;
+        let Field::Meta(fields) = Field::decode(payload, &mut off)? else {
+            return Err(invalid_meta("invalid replacement"));
+        };
+        let i = self.slot(path);
+        let page = &mut self.pages[i];
+        if let Some(entries) = page.entries.get_mut() {
+            fields.replace(entries.get_mut(path))?;
+        } else {
+            page.pending.push((path.to_vec(), fields));
+        }
+        Ok(())
     }
 }
 
@@ -600,6 +854,15 @@ pub(super) fn load_meta(file: &File) -> io::Result<LoadedMeta> {
             end = pos + n;
             continue;
         }
+        if payload[0] == WAL_REPLACE_META {
+            replay_work += payload.len();
+            if replay_work > MAX_REPLAY_WORK {
+                return Err(invalid_meta("excessive metadata WAL work"));
+            }
+            overrides.replay_replacement(payload)?;
+            end = pos + n;
+            continue;
+        }
         let change = overrides.prepare(payload).map_err(|e| {
             if e.kind() == io::ErrorKind::InvalidData
                 || matches!(
@@ -634,6 +897,6 @@ pub(super) fn load_meta(file: &File) -> io::Result<LoadedMeta> {
 
 impl Change {
     pub(super) fn is_empty(&self) -> bool {
-        self.edits.is_empty()
+        matches!(&self.edits,Edits::Tree(edits) if edits.is_empty())
     }
 }
