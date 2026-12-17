@@ -119,11 +119,12 @@ are queued by page during replay. Their field-presence checks run when the
 page is decoded. Records that change quota usage, xattrs or the namespace
 can still load affected pages during activation.
 
-Release syncs a dirty WAL and skips clean leases. The tail can remain across
-read-only leases, including after an interrupted writer. Each activation
-replays that tail. Before a write would cross 2 MiB of WAL or 256 MiB of
-accounted replay work, the writer compacts the full snapshot under the
-overlay lock. A large compaction can delay other filesystem requests.
+Release syncs a dirty WAL and skips clean leases. If the sync fails, the
+export is revoked, the switch fails and Sandlot retires the VM. The tail
+can remain across read-only leases, including after an interrupted writer.
+Each activation replays that tail. Before a write would cross 2 MiB of WAL
+or 256 MiB of accounted replay work, the writer compacts the full snapshot
+under the overlay lock. A large compaction can delay other filesystem requests.
 The new snapshot starts with a cold page cache inside the VMM.
 
 A corrupt page, failed log write, failed required compaction or metadata
@@ -131,14 +132,6 @@ sync error prevents further metadata changes and successful metadata syncs
 for that activation. Check guest sync errors before relying on persistence.
 The WAL and upper namespace are separate writes. A host crash between them
 can leave them inconsistent.
-
-**Upgrade all VMMs that can attach the same upper before allowing writes.**
-An existing `SSWMETA1` file is read in full and upgraded on the first
-logged change. This can be a create or copy-up that needs to preserve a
-guest mode or owner, as well as an explicit chmod, chown or xattr update.
-New files use `SSWMETA2`. Older VMMs cannot read this format. Earlier
-development builds of `SSWMETA2` also lack the field-replacement and
-unmasked xattr-removal records. Keep a backup of the upper for rollback.
 
 ## 2. What persists where
 

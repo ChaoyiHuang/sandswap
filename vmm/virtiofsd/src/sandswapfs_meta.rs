@@ -18,11 +18,18 @@ const PAGE_ENTRIES: usize = 256;
 pub(super) const MAX_INDEX_BYTES: usize =
     4 + MAX_META_ENTRIES.div_ceil(PAGE_ENTRIES) * (MAX_PATH_LEN + 16);
 
-pub(super) fn indexed_header(len: u64, count: u32, index: &[u8]) -> [u8; META_HEADER_LEN] {
-    let mut header = encode_meta_header(len, count, index);
+pub(super) fn indexed_header(
+    snapshot_len: u64,
+    entry_count: u32,
+    index: &[u8],
+) -> [u8; META_HEADER_LEN] {
+    let mut header = [0u8; META_HEADER_LEN];
     header[..8].copy_from_slice(INDEX_MAGIC);
-    let crc = crc32_ieee(&header[..24]);
-    header[24..].copy_from_slice(&crc.to_le_bytes());
+    header[8..16].copy_from_slice(&snapshot_len.to_le_bytes());
+    header[16..20].copy_from_slice(&entry_count.to_le_bytes());
+    header[20..24].copy_from_slice(&crc32_ieee(index).to_le_bytes());
+    let header_crc = crc32_ieee(&header[..24]);
+    header[24..28].copy_from_slice(&header_crc.to_le_bytes());
     header
 }
 
@@ -118,7 +125,6 @@ pub(super) struct LoadedMeta {
     pub(super) appended: u64,
     pub(super) truncate_to: Option<u64>,
     pub(super) initialized: bool,
-    pub(super) legacy: bool,
     pub(super) replay_work: usize,
 }
 
@@ -541,57 +547,6 @@ impl Field {
 }
 
 impl OverrideTable {
-    // Legacy writers did not bound replay work. Apply their field records
-    // in place, so repeated chmods on a file with large xattrs neither copy
-    // those values nor cause an otherwise valid volume to be refused.
-    fn replay_legacy(&mut self, payload: &[u8]) -> io::Result<()> {
-        let mut off = 1;
-        let key = read_path(payload, &mut off)?;
-        let entries = self.pages[0]
-            .entries
-            .get_mut()
-            .expect("resident legacy snapshot");
-        if payload[0] == WAL_DELETE {
-            entries.remove(key);
-            let range = [key, b"/"].concat()..[key, b"0"].concat();
-            while let Some((k, _)) = entries.range(range.clone()).next() {
-                let k = k.clone();
-                entries.remove(&k);
-            }
-        } else {
-            if !matches!(
-                payload[0],
-                WAL_SET_META | WAL_REDIRECT | WAL_SET_XATTR | WAL_REMOVE_XATTR
-            ) {
-                return Err(invalid_meta("invalid legacy metadata operation"));
-            }
-            Field::decode(payload, &mut off)?.apply(entries.entry(key.to_vec()).or_default());
-        }
-        if off != payload.len() || entries.len() > MAX_META_ENTRIES {
-            return Err(invalid_meta("invalid legacy metadata record"));
-        }
-        Ok(())
-    }
-
-    fn account_legacy(&mut self) -> io::Result<()> {
-        // The original snapshot and WAL bounds limit temporary storage.
-        // Charge the final state, including deletes, before it becomes visible.
-        let mut usage = Usage::default();
-        for (k, ov) in self.page(0)? {
-            let cost = Usage::entry(k, ov);
-            usage.paths += 1;
-            usage.bytes += cost.bytes;
-            usage.xattrs += cost.xattrs;
-        }
-        usage
-            .check()
-            .map_err(|_| invalid_meta("legacy metadata exceeds limits"))?;
-        self.usage = usage;
-        Ok(())
-    }
-}
-
-impl OverrideTable {
     /// Decode and price the entire operation before touching either the upper
     /// namespace or the WAL. Use exactly the same rules during replay.
     pub(super) fn prepare(&self, payload: &[u8]) -> io::Result<Change> {
@@ -610,7 +565,11 @@ impl OverrideTable {
                 });
             }
             WAL_DELETE => {
-                for k in self.subtree(read_path(payload, &mut off)?)? {
+                let path = read_path(payload, &mut off)?;
+                if path.is_empty() {
+                    return Err(einval());
+                }
+                for k in self.subtree(path)? {
                     edits.insert(k, None);
                 }
             }
@@ -772,9 +731,7 @@ pub(super) fn load_meta(file: &File) -> io::Result<LoadedMeta> {
     }
     let header = region(file, 0, len.min(META_HEADER_LEN as u64) as usize)?;
     if header.len() < META_HEADER_LEN {
-        if !encode_meta_header(0, 0, &[]).starts_with(&header)
-            && !indexed_header(0, 0, &[]).starts_with(&header)
-        {
+        if !indexed_header(0, 0, &[]).starts_with(&header) {
             return Err(invalid_meta("truncated metadata header"));
         }
         return Ok(LoadedMeta {
@@ -782,12 +739,10 @@ pub(super) fn load_meta(file: &File) -> io::Result<LoadedMeta> {
             appended: 0,
             truncate_to: (len > 0).then_some(0),
             initialized: false,
-            legacy: false,
             replay_work: 0,
         });
     }
-    let indexed = &header[..8] == INDEX_MAGIC;
-    if !indexed && &header[..8] != META_MAGIC {
+    if &header[..8] != INDEX_MAGIC {
         return Err(invalid_meta("unrecognized .sandswap-meta format"));
     }
     let mut off = 16;
@@ -808,31 +763,7 @@ pub(super) fn load_meta(file: &File) -> io::Result<LoadedMeta> {
     if wal_len > MAX_WAL_BYTES as usize + MAX_META_RECORD_BYTES + 8 {
         return Err(invalid_meta("metadata WAL exceeds the cap"));
     }
-    let mut overrides = if indexed {
-        OverrideTable::indexed(file, size, count, crc)?
-    } else {
-        // Existing SSWMETA1 snapshots have a single checksum and no index.
-        // Validate them as a unit. The first mutation upgrades the file.
-        if size > MAX_SNAPSHOT_BYTES as usize {
-            return Err(invalid_meta("metadata snapshot exceeds the cap"));
-        }
-        let body = region(file, META_HEADER_LEN as u64, size)?;
-        if crc32_ieee(&body) != crc {
-            return Err(invalid_meta("metadata snapshot CRC mismatch"));
-        }
-        let mut entries = Entries::new();
-        let (mut pos, mut xa) = (0, 0);
-        for _ in 0..count {
-            let (path, ov) = decode_snapshot_entry(&body, &mut pos, &mut xa)?;
-            if entries.insert(path, ov).is_some() {
-                return Err(invalid_meta("duplicate metadata path in snapshot"));
-            }
-        }
-        if pos != size {
-            return Err(invalid_meta("trailing bytes in metadata snapshot"));
-        }
-        OverrideTable::resident(entries, size, xa)
-    };
+    let mut overrides = OverrideTable::indexed(file, size, count, crc)?;
     let wal = region(file, wal_start as u64, wal_len)?;
     let mut end = 0;
     let mut replay_work = 0;
@@ -848,11 +779,6 @@ pub(super) fn load_meta(file: &File) -> io::Result<LoadedMeta> {
         };
         if crc32_ieee(payload) != crc {
             return Err(invalid_meta("metadata WAL CRC mismatch"));
-        }
-        if !indexed {
-            overrides.replay_legacy(payload)?;
-            end = pos + n;
-            continue;
         }
         if payload[0] == WAL_REPLACE_META {
             replay_work += payload.len();
@@ -882,15 +808,11 @@ pub(super) fn load_meta(file: &File) -> io::Result<LoadedMeta> {
         overrides.commit(change);
         end = pos + n;
     }
-    if !indexed && end != 0 {
-        overrides.account_legacy()?;
-    }
     Ok(LoadedMeta {
         overrides,
         appended: end as u64,
         truncate_to: (end < wal.len()).then_some((wal_start + end) as u64),
         initialized: true,
-        legacy: !indexed,
         replay_work,
     })
 }

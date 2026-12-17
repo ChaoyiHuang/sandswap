@@ -464,7 +464,14 @@ cross-agent workspace isolation, environment variables.
 
 ### 6.2 `overlay-rw.sh` — writable upper (`overlay-rw`) battery
 
-Run `sudo bash e2e/overlay-rw.sh` · KVM. Validates the metadata-only create
+Run `sudo bash e2e/overlay-rw.sh` on a KVM host with GCC and static libc.
+The suite builds a static guest probe to check hidden metadata files,
+`O_TRUNC` owner and mode preservation, directory moves with xattrs, and
+`ENOSPC` followed by quota reclamation. It verifies the resulting state
+after dirty WAL release and reattach, then again after restarting the
+two test VMMs.
+
+The suite also validates the metadata-only create
 (`rootfs-upper/` + template stamp), system-path writes landing in the
 per-SandFS upper (the template lower stays untouched), `/workspace` and
 `/home/agent` semantics, cross-instance isolation and cold-remount

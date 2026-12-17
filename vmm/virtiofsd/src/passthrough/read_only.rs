@@ -450,8 +450,8 @@ impl FileSystem for PassthroughFsRo {
     /// leaving every previous tenant's inode and open handle alive: a
     /// deterministic cross-tenant read primitive by nodeid. Forward to the
     /// inner passthrough store, which clears + bumps its revocation epoch.
-    fn revoke_agent_state(&self) {
-        self.0.revoke_agent_state();
+    fn revoke_agent_state(&self) -> io::Result<()> {
+        self.0.revoke_agent_state()
     }
 
     /// Forward the reuse tripwire read (see `revoke_agent_state` for why the
@@ -479,7 +479,7 @@ mod tests {
         })
         .expect("PassthroughFsRo::new");
         let before = ro.0.inodes.current_epoch();
-        FileSystem::revoke_agent_state(&ro);
+        FileSystem::revoke_agent_state(&ro).unwrap();
         assert_eq!(
             ro.0.inodes.current_epoch(),
             before + 1,

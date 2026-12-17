@@ -512,7 +512,11 @@ pub trait FileSystem {
     /// (umount → set-fs → bind): the next mount's FUSE_INIT re-establishes
     /// the root. Default no-op for implementations without passthrough
     /// state.
-    fn revoke_agent_state(&self) {}
+    /// Return an error if outgoing state could not be persisted. The
+    /// caller must fail the switch and retire the VM.
+    fn revoke_agent_state(&self) -> io::Result<()> {
+        Ok(())
+    }
 
     /// Prepare the Sandswap writable upper (`overlay-rw`) backend for a
     /// volume WITHOUT touching the live export. The `Server` calls this
