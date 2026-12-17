@@ -98,6 +98,7 @@ fn write_meta_records(vol: &Path, seed: u64, records: &[Vec<u8>]) {
         compacted_len: len as u64,
         flags: 0,
         used_slots: records.len() as u32,
+        format_version: META_FORMAT_VERSION,
     });
     let mut file = vec![0u8; len];
     file[..META_HDR_COPY_LEN].copy_from_slice(&hdr);
@@ -112,9 +113,14 @@ fn write_meta_records(vol: &Path, seed: u64, records: &[Vec<u8>]) {
 }
 
 fn live_record(key: &[u8], ov: &Override) -> Vec<u8> {
-    let mut body = Vec::new();
-    encode_override_body(&mut body, ov);
-    encode_meta_record(key, META_REC_LIVE, &body, override_xattr_bytes(ov) as u32).unwrap()
+    let mut meta = Vec::new();
+    encode_override_meta(&mut meta, ov);
+    let (blob, xb) = encode_xattr_blob(ov);
+    assert!(
+        blob.is_empty(),
+        "live_record test helper does not inline xattr blobs"
+    );
+    encode_meta_record(key, META_REC_LIVE, &meta, xb as u32).unwrap()
 }
 
 fn file_of(ov: &Overlay, h: u64) -> &File {
@@ -1260,6 +1266,7 @@ fn metadata_parser_survives_hostile_and_truncated_input() {
         compacted_len: META_DATA_START - 1,
         flags: 0,
         used_slots: 0,
+        format_version: META_FORMAT_VERSION,
     });
     let mut bad = vec![0u8; META_DATA_START as usize];
     bad[..META_HDR_COPY_LEN].copy_from_slice(&bad_hdr);
@@ -1282,6 +1289,7 @@ fn metadata_parser_survives_hostile_and_truncated_input() {
         compacted_len: META_DATA_START,
         flags: 0,
         used_slots: 0,
+        format_version: META_FORMAT_VERSION,
     });
     let mut bad = vec![0u8; META_DATA_START as usize];
     bad[..META_HDR_COPY_LEN].copy_from_slice(&too_many);
@@ -1334,6 +1342,7 @@ fn metadata_parser_survives_hostile_and_truncated_input() {
         compacted_len: META_DATA_START,
         flags: 0,
         used_slots: 0,
+        format_version: META_FORMAT_VERSION,
     });
     let mut buf = vec![0u8; META_DATA_START as usize + 256];
     buf[..META_HDR_COPY_LEN].copy_from_slice(&hdr);
@@ -1663,10 +1672,21 @@ fn fsyncdir_persists_upper_dir_and_meta() {
     let root = ov.root_id;
     ov.fsyncdir(root, true).unwrap();
     let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    ov.record_override(b"etc/hosts", |o| o.uid = Some(7))
+        .unwrap();
+    ov.fsyncdir(etc.inode, false).unwrap();
+    ov.sync_meta();
     assert_eq!(
         ov.fsyncdir(hosts.inode, false).unwrap_err().raw_os_error(),
         Some(libc::ENOTDIR)
     );
+    drop(ov);
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let f = lookup(&mut ov, etc.inode, b"f").unwrap();
+    assert_eq!(f.attr.st_mode & 0o7777, 0o644);
+    let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    assert_eq!(hosts.attr.st_uid, 7);
     let _ = std::fs::remove_dir_all(vol);
 }
 
@@ -1744,4 +1764,973 @@ fn prepare_overlay_installs_under_lock_and_rechecks_the_stamp() {
 
     let _ = std::fs::remove_dir_all(vol);
     let _ = std::fs::remove_dir_all(share);
+}
+
+#[test]
+fn metadata_format_version_is_explicit_and_unknown_versions_fail_closed() {
+    let (vol, mut ov) = fixture();
+    ov.record_override(b"etc/hosts", |o| o.mode = Some(0o600))
+        .unwrap();
+    ov.compact_meta().unwrap();
+    drop(ov);
+    let meta = vol.join("rootfs-upper/.sandswap-meta");
+    let data = std::fs::read(&meta).unwrap();
+    assert_eq!(&data[..8], &META_MAGIC[..]);
+    let stored = u32::from_le_bytes([data[56], data[57], data[58], data[59]]);
+    assert_eq!(stored, META_FORMAT_VERSION);
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(ov_mode(&ov, b"etc/hosts"), Some(0o600));
+    drop(ov);
+
+    // A header with another explicit version is rejected fail-closed.
+    let future = encode_meta_header(&MetaHeader {
+        seed: 1,
+        gen: 1,
+        live_records: 0,
+        tombstones: 0,
+        xattr_bytes: 0,
+        compacted_len: META_DATA_START,
+        flags: 0,
+        used_slots: 0,
+        format_version: META_FORMAT_VERSION + 1,
+    });
+    let mut bad = vec![0u8; META_DATA_START as usize];
+    bad[..META_HDR_COPY_LEN].copy_from_slice(&future);
+    bad[META_HDR_B_OFF as usize..META_HDR_B_OFF as usize + META_HDR_COPY_LEN]
+        .copy_from_slice(&future);
+    std::fs::write(&meta, bad).unwrap();
+    let err = Overlay::from_volume_dir(&vol)
+        .err()
+        .expect("unknown format version must fail activation");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("version"), "{err}");
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn metadata_slot_mirrors_recover_partial_update_and_fail_closed_otherwise() {
+    let (vol, mut ov) = fixture();
+    ov.record_override(b"etc/hosts", |o| o.mode = Some(0o600))
+        .unwrap();
+    ov.compact_meta().unwrap();
+    drop(ov);
+    let meta = vol.join("rootfs-upper/.sandswap-meta");
+    let data = std::fs::read(&meta).unwrap();
+    let seed = u64::from_le_bytes([
+        data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+    ]);
+    let key = b"etc/hosts";
+    let idx = (meta_hash(key, seed) as usize) & (META_TABLE_SLOTS - 1);
+    let old_off = u32::from_le_bytes([
+        data[META_TABLE_A_OFF as usize + idx * 4],
+        data[META_TABLE_A_OFF as usize + idx * 4 + 1],
+        data[META_TABLE_A_OFF as usize + idx * 4 + 2],
+        data[META_TABLE_A_OFF as usize + idx * 4 + 3],
+    ]);
+    assert_ne!(old_off, 0);
+
+    let new_rec = live_record(
+        key,
+        &Override {
+            mode: Some(0o644),
+            ..Default::default()
+        },
+    );
+    let new_off = data.len() as u32;
+    let mut updated = data.clone();
+    updated.extend_from_slice(&new_rec);
+    updated[META_TABLE_A_OFF as usize + idx * 4..META_TABLE_A_OFF as usize + idx * 4 + 4]
+        .copy_from_slice(&new_off.to_le_bytes());
+    std::fs::write(&meta, &updated).unwrap();
+
+    // Slot A has the newer record, slot B the older one: choose the newer
+    // append offset.
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(ov_mode(&ov, b"etc/hosts"), Some(0o644));
+    drop(ov);
+
+    // A corrupt newer record falls back to the still-valid mirror copy.
+    let mut corrupt_new = updated.clone();
+    corrupt_new[new_off as usize + META_REC_HEADER_LEN] ^= 0xff;
+    std::fs::write(&meta, &corrupt_new).unwrap();
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(ov_mode(&ov, b"etc/hosts"), Some(0o600));
+    drop(ov);
+
+    // When both referenced records are corrupt, decoding fails closed.
+    let mut corrupt_both = corrupt_new;
+    corrupt_both[old_off as usize + META_REC_HEADER_LEN] ^= 0xff;
+    std::fs::write(&meta, &corrupt_both).unwrap();
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(
+        ov.meta.get_override(b"etc/hosts").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    drop(ov);
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn compaction_temp_residue_is_ignored_and_replaced() {
+    let (vol, mut ov) = fixture();
+    ov.record_override(b"etc/hosts", |o| o.mode = Some(0o600))
+        .unwrap();
+    ov.compact_meta().unwrap();
+    drop(ov);
+    let tmp = vol.join("rootfs-upper/.sandswap-meta.tmp");
+    std::fs::write(&tmp, b"stale partial compaction data").unwrap();
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(ov_mode(&ov, b"etc/hosts"), Some(0o600));
+    ov.record_override(b"etc/new", |o| o.mode = Some(0o640))
+        .unwrap();
+    ov.compact_meta().unwrap();
+    assert!(!tmp.exists(), "compaction must rename/replace the temp file");
+    drop(ov);
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(ov_mode(&ov, b"etc/hosts"), Some(0o600));
+    assert_eq!(ov_mode(&ov, b"etc/new"), Some(0o640));
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn metadata_degrade_to_memory_keeps_session_view_and_caps() {
+    let (vol, mut ov) = fixture();
+    ov.record_override(b"etc/hosts", |o| o.mode = Some(0o600))
+        .unwrap();
+    ov.meta.degrade_to_memory().unwrap();
+    assert!(ov.meta.disk.is_none() && ov.meta.mem.is_some());
+    ov.record_override(b"etc/hosts", |o| o.uid = Some(7)).unwrap();
+    ov.record_override(b"etc/new", |o| o.mode = Some(0o640))
+        .unwrap();
+    ov.record_xattr_set(b"etc/hosts", b"user.k", b"v")
+        .unwrap();
+    assert_eq!(ov_get(&ov, b"etc/hosts").unwrap().uid, Some(7));
+    assert_eq!(ov_mode(&ov, b"etc/new"), Some(0o640));
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    match ov.xattr_get(hosts.inode, b"user.k", 1).unwrap() {
+        GetxattrReply::Value(v) => assert_eq!(v, b"v"),
+        other => panic!("expected value, got {:?}", other),
+    }
+    ov.remove_override_exact(b"etc/new").unwrap();
+    assert!(!ov_has(&ov, b"etc/new"));
+    ov.compact_meta().unwrap();
+    drop(ov);
+
+    // The disk file was frozen when the store degraded; memory-only changes
+    // are not resurrected after reload.
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(ov_mode(&ov, b"etc/hosts"), Some(0o600));
+    assert_eq!(ov.meta.get_override(b"etc/hosts").unwrap().unwrap().uid, None);
+    assert!(!ov_has(&ov, b"etc/new"));
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn xattr_posix_flags_and_size_queries() {
+    let (vol, mut ov) = fixture();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    ov.xattr_set(hosts.inode, b"user.k", b"value", 0).unwrap();
+    assert_eq!(
+        ov.xattr_set(hosts.inode, b"user.k", b"v", 1)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EEXIST)
+    );
+    assert_eq!(
+        ov.xattr_set(hosts.inode, b"user.missing", b"v", 2)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ENODATA)
+    );
+    assert_eq!(
+        ov.xattr_set(hosts.inode, b"user.k", b"v", 4)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EINVAL)
+    );
+    match ov.xattr_get(hosts.inode, b"user.k", 0).unwrap() {
+        GetxattrReply::Count(n) => assert_eq!(n, 5),
+        other => panic!("expected count, got {other:?}"),
+    }
+    assert_eq!(
+        ov.xattr_get(hosts.inode, b"user.k", 2)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ERANGE)
+    );
+    match ov.xattr_get(hosts.inode, b"user.k", 5).unwrap() {
+        GetxattrReply::Value(v) => assert_eq!(v, b"value"),
+        other => panic!("expected value, got {other:?}"),
+    }
+    let list_len = match ov.xattr_list(hosts.inode, 0).unwrap() {
+        ListxattrReply::Count(n) => n,
+        other => panic!("expected count, got {other:?}"),
+    };
+    assert!(list_len >= 7);
+    assert_eq!(
+        ov.xattr_list(hosts.inode, list_len - 1)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ERANGE)
+    );
+    match ov.xattr_list(hosts.inode, list_len).unwrap() {
+        ListxattrReply::Names(v) => {
+            let joined = String::from_utf8_lossy(&v);
+            assert!(joined.split('\0').any(|n| n == "user.k"), "{joined:?}");
+        }
+        other => panic!("expected names, got {other:?}"),
+    }
+    ov.xattr_set(hosts.inode, b"user.k", b"v2", 2).unwrap();
+    match ov.xattr_get(hosts.inode, b"user.k", 2).unwrap() {
+        GetxattrReply::Value(v) => assert_eq!(v, b"v2"),
+        other => panic!("expected value, got {other:?}"),
+    }
+    ov.xattr_remove(hosts.inode, b"user.k").unwrap();
+    assert_eq!(
+        ov.xattr_remove(hosts.inode, b"user.k")
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ENODATA)
+    );
+    let bin = root_lookup(&mut ov, b"bin").unwrap();
+    for e in [
+        ov.xattr_get(bin.inode, b"user.k", 0).unwrap_err(),
+        ov.xattr_list(bin.inode, 0).unwrap_err(),
+        ov.xattr_set(bin.inode, b"user.k", b"v", 0).unwrap_err(),
+        ov.xattr_remove(bin.inode, b"user.k").unwrap_err(),
+    ] {
+        assert_eq!(e.raw_os_error(), Some(libc::EOPNOTSUPP));
+    }
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn hardlink_copies_metadata_and_rename_over_replaces_destination() {
+    let (vol, mut ov) = fixture();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let (a, _h, _) = ov
+        .create(
+            etc.inode,
+            b"a",
+            0o600,
+            libc::O_WRONLY as u32,
+            0,
+            42,
+            42,
+        )
+        .unwrap();
+    ov.record_xattr_set(b"etc/a", b"user.k", b"v").unwrap();
+    let link = ov.link(a.inode, etc.inode, b"a-link").unwrap();
+    assert_eq!(link.attr.st_uid, 42);
+    assert_eq!(link.attr.st_mode & 0o7777, 0o600);
+    match ov.xattr_get(link.inode, b"user.k", 1).unwrap() {
+        GetxattrReply::Value(v) => assert_eq!(v, b"v"),
+        other => panic!("expected value, got {other:?}"),
+    }
+    assert_eq!(
+        ov.rename(
+            etc.inode,
+            b"a",
+            etc.inode,
+            b"a-link",
+            libc::RENAME_EXCHANGE as u32
+        )
+        .unwrap_err()
+        .raw_os_error(),
+        Some(libc::EINVAL)
+    );
+    let (_b, _h2, _) = ov
+        .create(
+            etc.inode,
+            b"b",
+            0o644,
+            libc::O_WRONLY as u32,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+    ov.rename(etc.inode, b"a", etc.inode, b"b", 0).unwrap();
+    let b = lookup(&mut ov, etc.inode, b"b").unwrap();
+    assert_eq!(b.attr.st_uid, 42);
+    assert_eq!(b.attr.st_mode & 0o7777, 0o600);
+    match ov.xattr_get(b.inode, b"user.k", 1).unwrap() {
+        GetxattrReply::Value(v) => assert_eq!(v, b"v"),
+        other => panic!("expected value, got {other:?}"),
+    }
+    assert!(lookup(&mut ov, etc.inode, b"a").is_err());
+    let fifo = ov
+        .mknod(etc.inode, b"fifo", libc::S_IFIFO | 0o600, 0, 0, 42, 42)
+        .unwrap();
+    assert_eq!(fifo.attr.st_mode & libc::S_IFMT, libc::S_IFIFO);
+    assert_eq!(fifo.attr.st_uid, 42);
+    assert_eq!(
+        ov.mknod(etc.inode, b"chr", libc::S_IFCHR | 0o600, 0, 0, 0, 0)
+            .err()
+            .expect("character device must be refused")
+            .raw_os_error(),
+        Some(libc::EPERM)
+    );
+    drop(ov);
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let b = lookup(&mut ov, etc.inode, b"b").unwrap();
+    assert_eq!(b.attr.st_uid, 42);
+    assert_eq!(b.attr.st_mode & 0o7777, 0o600);
+    assert_eq!(
+        lookup(&mut ov, etc.inode, b"fifo").unwrap().attr.st_mode & libc::S_IFMT,
+        libc::S_IFIFO
+    );
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn concurrent_overlay_metadata_operations_and_revoke_are_serialized() {
+    use std::sync::{Arc, Barrier};
+    let (vol, _ov) = fixture();
+    let share = tmpdir();
+    let cfg = crate::passthrough::Config {
+        root_dir: share.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    let inner = PassthroughFs::new(cfg).unwrap();
+    let fs = Arc::new(SandswapFs::new(inner));
+    fs.install_overlay(prepared_for_test(&vol), &vol).unwrap();
+    let root_id = fs
+        .state
+        .lock()
+        .unwrap()
+        .overlay
+        .as_ref()
+        .unwrap()
+        .root_id;
+    let ctx = Context {
+        uid: 0,
+        gid: 0,
+        pid: 0,
+    };
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for tid in 0..4u32 {
+        let fs = fs.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for i in 0..12u32 {
+                let name_bytes = format!("f-{tid}-{i}\0");
+                let name = Name::parse(name_bytes.as_bytes()).unwrap();
+                let (e, h, _) = fs
+                    .create(
+                        ctx,
+                        root_id,
+                        &name,
+                        0o600,
+                        false,
+                        libc::O_WRONLY as u32,
+                        0o022,
+                        Extensions::default(),
+                    )
+                    .unwrap();
+                let (st, _) = fs.getattr(ctx, e.inode, None).unwrap();
+                assert_eq!(st.st_mode & 0o7777, 0o600);
+                if let Some(h) = h {
+                    fs.release(ctx, e.inode, 0, h, false, false, None).unwrap();
+                }
+                fs.unlink(ctx, root_id, &name).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let fs = fs.clone();
+        let stop = stop.clone();
+        readers.push(std::thread::spawn(move || {
+            let etc = Name::parse(b"etc\0").unwrap();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = fs.lookup(ctx, root_id, &etc, None);
+            }
+        }));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    fs.revoke_agent_state();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in readers {
+        h.join().unwrap();
+    }
+    assert!(fs.state.lock().unwrap().overlay.is_none());
+    let _ = std::fs::remove_dir_all(vol);
+    let _ = std::fs::remove_dir_all(share);
+}
+
+#[test]
+fn structured_metadata_fuzz_never_panics_or_escapes_caps() {
+    let (vol, _ov) = fixture();
+    let mut state: u64 = 0x6c62_3f19_a84d_57e1;
+    for round in 0..80u32 {
+        let mut records = Vec::new();
+        let n = (round % 6) + 1;
+        for j in 0..n {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let kind = match state % 3 {
+                0 => META_REC_LIVE,
+                1 => META_REC_DEL,
+                _ => META_REC_TOMB,
+            };
+            let key = if kind == META_REC_TOMB {
+                let mut k = vec![0u8];
+                k.extend_from_slice(format!("etc/fuzz-{round}-{j}").as_bytes());
+                k
+            } else if j % 2 == 0 {
+                format!("etc/fuzz-{round}-{j}").into_bytes()
+            } else {
+                vec![state as u8, b'.', b'/', 0, b'x']
+            };
+            let body = if kind == META_REC_LIVE && j % 3 == 0 {
+                let ov = Override {
+                    uid: Some((state >> 8) as u32),
+                    gid: Some((state >> 16) as u32),
+                    mode: Some(0o600 | ((state >> 24) as u32 & 0o77)),
+                    redirect: Some(b"etc/moved".to_vec()),
+                    ..Default::default()
+                };
+                let mut b = Vec::new();
+                encode_override_meta(&mut b, &ov);
+                b
+            } else {
+                let mut b = vec![0u8; ((state >> 20) % 48) as usize];
+                for byte in b.iter_mut() {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    *byte = (state >> 33) as u8;
+                }
+                b
+            };
+            if let Ok(rec) = encode_meta_record(&key, kind, &body, 0) {
+                records.push(rec);
+            }
+        }
+        write_meta_records(&vol, state ^ round as u64, &records);
+        if let Ok(mut ov) = Overlay::from_volume_dir(&vol) {
+            let _ = ov.meta.get_override(b"etc/hosts");
+            let _ = ov.meta.get_override(b"etc/fuzz-0-0");
+            let _ = ov.meta.visible_count();
+            let _ = ov.meta.compact();
+        }
+    }
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn metadata_path_and_record_size_boundaries() {
+    let (vol, mut ov) = fixture();
+    let max_path = vec![b'a'; MAX_PATH_LEN];
+    assert!(valid_meta_path(&max_path));
+    ov.meta
+        .put_override(
+            &max_path,
+            &Override {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        ov.meta.get_override(&max_path).unwrap().unwrap().mode,
+        Some(0o600)
+    );
+    let too_long = vec![b'a'; MAX_PATH_LEN + 1];
+    assert!(!valid_meta_path(&too_long));
+    assert_eq!(
+        ov.meta
+            .put_override(&too_long, &Override::default())
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EINVAL)
+    );
+    drop(ov);
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(
+        ov.meta.get_override(&max_path).unwrap().unwrap().mode,
+        Some(0o600)
+    );
+    drop(ov);
+
+    // Encoded record boundary: exactly MAX_META_RECORD_BYTES is accepted,
+    // one byte more is refused with ENOSPC.
+    let key = b"etc/x";
+    let body_len = MAX_META_RECORD_BYTES - META_REC_HEADER_LEN - key.len();
+    let exact_body = vec![0u8; body_len];
+    let rec = encode_meta_record(key, META_REC_LIVE, &exact_body, 0).unwrap();
+    assert_eq!(rec.len(), MAX_META_RECORD_BYTES);
+    let mut over_body = exact_body;
+    over_body.push(0);
+    let err = encode_meta_record(key, META_REC_LIVE, &over_body, 0).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn metadata_xattr_name_value_and_aggregate_boundaries() {
+    let (vol, mut ov) = fixture();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    let max_name = vec![b'n'; MAX_XATTR_NAME];
+    assert!(valid_meta_xattr_name(&max_name));
+    assert!(!valid_meta_xattr_name(&vec![b'n'; MAX_XATTR_NAME + 1]));
+    ov.xattr_set(hosts.inode, &max_name, b"v", 0).unwrap();
+    match ov.xattr_get(hosts.inode, &max_name, 1).unwrap() {
+        GetxattrReply::Value(v) => assert_eq!(v, b"v"),
+        other => panic!("expected value, got {:?}", other),
+    }
+    let max_val = vec![7u8; MAX_XATTR_VALUE];
+    ov.xattr_set(hosts.inode, b"user.maxval", &max_val, 0)
+        .unwrap();
+    match ov.xattr_get(hosts.inode, b"user.maxval", 0).unwrap() {
+        GetxattrReply::Count(n) => assert_eq!(n as usize, MAX_XATTR_VALUE),
+        other => panic!("expected count, got {:?}", other),
+    }
+    assert_eq!(
+        ov.xattr_set(hosts.inode, b"user.big", &vec![1u8; MAX_XATTR_VALUE + 1], 0)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::E2BIG)
+    );
+
+    let _ = std::fs::remove_dir_all(vol);
+    // Aggregate xattr cap exact boundary via one full override on a clean
+    // fixture (the previous xattrs count toward the global aggregate cap).
+    let (vol, mut ov) = fixture();
+    let mut xattrs = std::collections::HashMap::new();
+    let mut used = 0usize;
+    let mut i = 0u32;
+    while used < MAX_XATTR_BYTES {
+        let name = format!("user.k{i:02}").into_bytes();
+        let overhead = xattr_entry_bytes(&name, &[]);
+        let remaining = MAX_XATTR_BYTES - used;
+        if remaining < overhead {
+            break;
+        }
+        let val_len = (remaining - overhead).min(MAX_XATTR_VALUE);
+        xattrs.insert(name, vec![i as u8; val_len]);
+        used += overhead + val_len;
+        i += 1;
+    }
+    assert_eq!(used, MAX_XATTR_BYTES, "failed to construct exact cap image");
+    let exact = Override {
+        xattrs,
+        ..Default::default()
+    };
+    assert_eq!(override_xattr_bytes(&exact), MAX_XATTR_BYTES);
+    ov.meta.put_override(b"etc/agg", &exact).unwrap();
+    assert_eq!(
+        ov.meta.disk.as_ref().unwrap().xattr_bytes,
+        MAX_XATTR_BYTES as u64
+    );
+    let mut over = exact.clone();
+    over.xattrs.insert(b"user.extra".to_vec(), Vec::new());
+    assert_eq!(
+        ov.meta
+            .put_override(b"etc/agg", &over)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ENOSPC)
+    );
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn metadata_header_and_file_size_boundaries() {
+    use std::io::{Seek, SeekFrom, Write};
+    let (vol, ov) = fixture();
+    drop(ov);
+    let meta = vol.join("rootfs-upper/.sandswap-meta");
+    let write_header = |hdr: &[u8; META_HDR_COPY_LEN], len: u64| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&meta)
+            .unwrap();
+        f.set_len(len).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(hdr).unwrap();
+        f.seek(SeekFrom::Start(META_HDR_B_OFF)).unwrap();
+        f.write_all(hdr).unwrap();
+    };
+    let header = |live: u32, used: u32| {
+        encode_meta_header(&MetaHeader {
+            seed: 1,
+            gen: 1,
+            live_records: live,
+            tombstones: 0,
+            xattr_bytes: 0,
+            compacted_len: META_DATA_START,
+            flags: 0,
+            used_slots: used,
+            format_version: META_FORMAT_VERSION,
+        })
+    };
+
+    // MAX_META_ENTRIES exactly is accepted by the header validator.
+    write_header(&header(MAX_META_ENTRIES as u32, MAX_META_ENTRIES as u32), META_DATA_START);
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert_eq!(ov.meta.live_record_count(), MAX_META_ENTRIES);
+    assert!(ov.meta.ensure_entry_room(b"etc/new").unwrap());
+    assert_eq!(ov.meta.disk.as_ref().unwrap().live_records, 0);
+    drop(ov);
+    write_header(
+        &header(MAX_META_ENTRIES as u32 + 1, MAX_META_ENTRIES as u32 + 1),
+        META_DATA_START,
+    );
+    assert_eq!(
+        Overlay::from_volume_dir(&vol)
+            .err()
+            .expect("entry cap + 1 must fail")
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+
+    // META_TABLE_SLOTS exactly is accepted; one more slot is rejected.
+    write_header(&header(0, META_TABLE_SLOTS as u32), META_DATA_START);
+    drop(Overlay::from_volume_dir(&vol).unwrap());
+    write_header(&header(0, META_TABLE_SLOTS as u32 + 1), META_DATA_START);
+    assert_eq!(
+        Overlay::from_volume_dir(&vol)
+            .err()
+            .expect("slot cap + 1 must fail")
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+
+    // MAX_META_FILE_BYTES exactly is accepted; one more byte is rejected.
+    write_header(&header(0, 0), MAX_META_FILE_BYTES);
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    assert!(ov.meta.get_override(b"etc/hosts").unwrap().is_none());
+    let d = ov.meta.disk.as_mut().unwrap();
+    d.file_len = MAX_META_FILE_BYTES;
+    assert_eq!(
+        d.append_record(&[0u8; 1]).unwrap_err().raw_os_error(),
+        Some(libc::ENOSPC)
+    );
+    drop(ov);
+    write_header(&header(0, 0), MAX_META_FILE_BYTES + 1);
+    assert_eq!(
+        Overlay::from_volume_dir(&vol)
+            .err()
+            .expect("file cap + 1 must fail")
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn metadata_snapshot_size_boundary_rejects_oversized_compaction() {
+    let (vol, ov) = fixture();
+    drop(ov);
+    let rec_len = (META_REC_HEADER_LEN + MAX_PATH_LEN + 1) as u64;
+    let count = ((MAX_SNAPSHOT_BYTES / rec_len) + 1) as u32;
+    let mut records = Vec::new();
+    for i in 0..count {
+        let mut rel = vec![b'a'; MAX_PATH_LEN];
+        let s = format!("{i:08}");
+        rel[MAX_PATH_LEN - 8..].copy_from_slice(s.as_bytes());
+        records.push(live_record(&rel, &Override::default()));
+    }
+    write_meta_records(&vol, 11, &records);
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let err = ov.compact_meta().unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+    assert!(ov.meta.disk.is_some(), "failed compaction must keep the old store");
+    assert_eq!(ov.meta.live_record_count(), count as usize);
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn metadata_slot_occupancy_boundary_triggers_compaction() {
+    let (vol, mut ov) = fixture();
+    ov.record_override(b"etc/hosts", |o| o.mode = Some(0o600))
+        .unwrap();
+    let meta = vol.join("rootfs-upper/.sandswap-meta");
+    let before_ino = std::fs::metadata(&meta).unwrap().ino();
+    ov.meta.disk.as_mut().unwrap().used_slots = (META_TABLE_SLOTS * 3 / 4) as u32;
+    ov.remove_overrides(b"etc/missing").unwrap();
+    let after = std::fs::metadata(&meta).unwrap();
+    assert_ne!(after.ino(), before_ino, "occupancy boundary must compact");
+    let d = ov.meta.disk.as_ref().unwrap();
+    assert_eq!(d.live_records, 1);
+    assert_eq!(d.tombstones, 1);
+    assert_eq!(d.used_slots, 2);
+    assert_eq!(ov_mode(&ov, b"etc/hosts"), Some(0o600));
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn metadata_write_failures_degrade_to_memory_and_preserve_session() {
+    let (vol, mut ov) = fixture();
+    ov.record_override(b"etc/hosts", |o| o.mode = Some(0o600))
+        .unwrap();
+    ov.meta.disk.as_mut().unwrap().fail_writes = true;
+    ov.record_override(b"etc/hosts", |o| o.uid = Some(9)).unwrap();
+    assert!(ov.meta.disk.is_none() && ov.meta.mem.is_some());
+    let got = ov_get(&ov, b"etc/hosts").unwrap();
+    assert_eq!(got.mode, Some(0o600));
+    assert_eq!(got.uid, Some(9));
+    ov.record_xattr_set(b"etc/hosts", b"user.k", b"v").unwrap();
+    drop(ov);
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    let got = ov_get(&ov, b"etc/hosts").unwrap();
+    assert_eq!(got.mode, Some(0o600));
+    assert_eq!(got.uid, None);
+    assert!(got.xattrs.is_empty());
+    let _ = std::fs::remove_dir_all(vol);
+
+    // Tombstone path failure: materialize then remove the tree in memory.
+    let (vol, mut ov) = fixture();
+    ov.record_override(b"etc/a", |o| o.mode = Some(0o600))
+        .unwrap();
+    ov.record_override(b"etc/b", |o| o.mode = Some(0o640))
+        .unwrap();
+    ov.meta.disk.as_mut().unwrap().fail_writes = true;
+    ov.remove_overrides(b"etc/a").unwrap();
+    assert!(ov.meta.disk.is_none() && ov.meta.mem.is_some());
+    assert!(!ov_has(&ov, b"etc/a"));
+    assert_eq!(ov_mode(&ov, b"etc/b"), Some(0o640));
+    drop(ov);
+
+    // Exact-delete path failure falls back to exact memory removal.
+    let (vol2, mut ov2) = fixture();
+    ov2.record_override(b"etc/a", |o| o.mode = Some(0o600))
+        .unwrap();
+    ov2.meta.disk.as_mut().unwrap().fail_writes = true;
+    ov2.remove_override_exact(b"etc/a").unwrap();
+    assert!(!ov_has(&ov2, b"etc/a"));
+    assert!(ov2.meta.mem.is_some());
+    drop(ov2);
+    let ov2 = Overlay::from_volume_dir(&vol2).unwrap();
+    assert_eq!(ov_mode(&ov2, b"etc/a"), Some(0o600));
+    let _ = std::fs::remove_dir_all(vol);
+    let _ = std::fs::remove_dir_all(vol2);
+}
+
+#[test]
+fn metadata_header_compaction_failures_fail_closed_and_recover() {
+    let (vol, mut ov) = fixture();
+    ov.record_override(b"etc/hosts", |o| o.mode = Some(0o600))
+        .unwrap();
+    ov.meta.disk.as_mut().unwrap().fail_header_writes = true;
+    ov.record_override(b"etc/new", |o| o.mode = Some(0o640))
+        .unwrap();
+    assert!(ov.meta.disk.is_none() && ov.meta.mem.is_some());
+    assert_eq!(ov_mode(&ov, b"etc/new"), Some(0o640));
+    assert_eq!(ov_mode(&ov, b"etc/hosts"), Some(0o600));
+    drop(ov);
+
+    let (vol2, mut ov2) = fixture();
+    ov2.record_override(b"etc/hosts", |o| o.mode = Some(0o600))
+        .unwrap();
+    ov2.meta.fail_compaction = true;
+    assert!(ov2.compact_meta().is_err());
+    assert!(ov2.meta.disk.is_some(), "failed compaction must keep old store");
+    assert_eq!(ov_mode(&ov2, b"etc/hosts"), Some(0o600));
+    ov2.meta.fail_compaction = false;
+    ov2.compact_meta().unwrap();
+    drop(ov2);
+    let ov2 = Overlay::from_volume_dir(&vol2).unwrap();
+    assert_eq!(ov_mode(&ov2, b"etc/hosts"), Some(0o600));
+    let _ = std::fs::remove_dir_all(vol);
+    let _ = std::fs::remove_dir_all(vol2);
+}
+
+#[test]
+fn malformed_metadata_fails_closed_through_overlay_lookup() {
+    let (vol, _ov) = fixture();
+    let rec = encode_meta_record(b"etc/hosts", META_REC_LIVE, &[0xff], 0).unwrap();
+    write_meta_records(&vol, 3, &[rec]);
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let root = ov.root_id;
+    let etc = lookup(&mut ov, root, b"etc").unwrap();
+    let err = lookup(&mut ov, etc.inode, b"hosts")
+        .err()
+        .expect("malformed metadata body must fail lookup");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn field_updates_reuse_xattr_blob_without_compaction() {
+    let (vol, mut ov) = fixture();
+    let root = ov.root_id;
+    ov.create(root, b"hot", 0o600, libc::O_RDWR as u32, 0, 0, 0)
+        .unwrap();
+    let mut ovr = ov.meta.get_override(b"hot").unwrap().unwrap();
+    for i in 0..63 {
+        ovr.xattrs.insert(
+            format!("user.x{i}").into_bytes(),
+            vec![7u8; MAX_XATTR_VALUE],
+        );
+    }
+    ov.meta.put_override(b"hot", &ovr).unwrap();
+    ov.compact_meta().unwrap();
+    let meta_path = vol.join("rootfs-upper/.sandswap-meta");
+    let before = std::fs::metadata(&meta_path).unwrap();
+    let xb_before = ov.meta.disk.as_ref().unwrap().xattr_bytes;
+    for i in 0..100u32 {
+        ov.record_override(b"hot", |o| o.mode = Some(0o600 + i % 2))
+            .unwrap();
+    }
+    let after = std::fs::metadata(&meta_path).unwrap();
+    assert_eq!(after.ino(), before.ino(), "field update must not compact");
+    assert_eq!(
+        ov.meta.disk.as_ref().unwrap().xattr_bytes,
+        xb_before,
+        "field update must not reprice unrelated xattrs"
+    );
+    assert!(
+        after.len() - before.len() < 100 * 160,
+        "field update grew the log by {} bytes",
+        after.len() - before.len()
+    );
+    drop(ov);
+    let ov = Overlay::from_volume_dir(&vol).unwrap();
+    let got = ov.meta.get_override(b"hot").unwrap().unwrap();
+    assert_eq!(got.mode, Some(0o601));
+    assert_eq!(got.xattrs.len(), 63);
+    assert_eq!(got.xattrs[b"user.x0".as_slice()].len(), MAX_XATTR_VALUE);
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn get_meta_ignores_corrupt_xattr_blob_and_xattr_read_fails_closed() {
+    let (vol, mut ov) = fixture();
+    let mut ovr = Override {
+        mode: Some(0o640),
+        ..Default::default()
+    };
+    ovr.xattrs
+        .insert(b"user.payload".to_vec(), vec![9u8; MAX_XATTR_VALUE]);
+    ov.meta.put_override(b"etc/hosts", &ovr).unwrap();
+    ov.compact_meta().unwrap();
+    drop(ov);
+    let meta_path = vol.join("rootfs-upper/.sandswap-meta");
+    let mut data = std::fs::read(&meta_path).unwrap();
+    let (xoff, xlen) = {
+        let ov = Overlay::from_volume_dir(&vol).unwrap();
+        let d = ov.meta.disk.as_ref().unwrap();
+        let off = d.probe_key(b"etc/hosts").unwrap().existing.unwrap();
+        let rec = d.parse_record_at(off).unwrap();
+        assert!(rec.xattr_len > 0);
+        (rec.xattr_off as usize, rec.xattr_len as usize)
+    };
+    data[xoff + xlen - 1] ^= 0xff;
+    std::fs::write(&meta_path, &data).unwrap();
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let fields = ov.meta.get_meta(b"etc/hosts").unwrap().unwrap();
+    assert_eq!(fields.mode, Some(0o640));
+    assert_eq!(
+        ov.meta.get_override(b"etc/hosts").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+
+#[test]
+fn ieee_crc_matches_bytewise_calculation_at_every_alignment_and_tail() {
+    assert_eq!(crc32_ieee(b"123456789"), 0xcbf43926);
+    let data: Vec<u8> = (0..2048).map(|i| (i * 31) as u8).collect();
+    let table = make_crc32_table();
+    for offset in 0..8 {
+        let mut crc = u32::MAX;
+        for (n, &b) in data[offset..].iter().enumerate() {
+            crc = table[(crc as u8 ^ b) as usize] ^ (crc >> 8);
+            let end = offset + n + 1;
+            assert_eq!(crc32_ieee(&data[offset..end]), !crc);
+            assert_eq!(
+                crc32_parts(&[&data[..offset], &data[offset..end]]),
+                crc32_ieee(&data[..end]),
+                "prefix split failed at offset {offset} end {end}"
+            );
+            assert_eq!(
+                crc32_parts(&[&data[..end], &data[end..]]),
+                crc32_ieee(&data),
+                "split failed at end {end}"
+            );
+        }
+    }
+}
+
+
+#[test]
+fn metadata_limits_match_overlay_rw_specification() {
+    assert_eq!(MAX_META_ENTRIES, 524_288);
+    assert_eq!(MAX_SNAPSHOT_BYTES, 64 << 20);
+    assert_eq!(MAX_XATTR_BYTES, 4 << 20);
+    assert_eq!(MAX_META_CHURN_BYTES, 2 << 20);
+    assert_eq!(META_TABLE_SLOTS, MAX_META_ENTRIES * 2);
+}
+
+#[test]
+fn xattr_patch_chain_resolves_and_collapses_on_compaction() {
+    let (vol, mut ov) = fixture();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    for i in 0..70u32 {
+        let value = format!("v{i}");
+        ov.record_xattr_set(b"etc/hosts", b"user.chain", value.as_bytes())
+            .unwrap();
+        ov.record_xattr_set(
+            b"etc/hosts",
+            format!("user.k{i}").as_bytes(),
+            b"x",
+        )
+        .unwrap();
+    }
+    let expect_val = |r: GetxattrReply, want: &[u8]| match r {
+        GetxattrReply::Value(v) => assert_eq!(v, want),
+        other => panic!("expected value, got {other:?}"),
+    };
+    expect_val(
+        ov.xattr_get(hosts.inode, b"user.chain", 16).unwrap(),
+        b"v69",
+    );
+    expect_val(
+        ov.xattr_get(hosts.inode, b"user.k69", 1).unwrap(),
+        b"x",
+    );
+    drop(ov);
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    expect_val(
+        ov.xattr_get(hosts.inode, b"user.chain", 16).unwrap(),
+        b"v69",
+    );
+    ov.compact_meta().unwrap();
+    drop(ov);
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    expect_val(
+        ov.xattr_get(hosts.inode, b"user.chain", 16).unwrap(),
+        b"v69",
+    );
+    expect_val(ov.xattr_get(hosts.inode, b"user.k0", 1).unwrap(), b"x");
+    ov.xattr_remove(hosts.inode, b"user.chain").unwrap();
+    assert_eq!(
+        ov.xattr_get(hosts.inode, b"user.chain", 16)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ENODATA)
+    );
+    let _ = std::fs::remove_dir_all(vol);
 }

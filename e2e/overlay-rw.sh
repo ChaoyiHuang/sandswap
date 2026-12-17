@@ -174,6 +174,15 @@ for token in system-write tool work home; do
     echo "$(resp_stdout "$VM")" | grep -q "$token" || fail "missing output token $token"
 done
 
+# Guest must neither see nor create the host-side metadata/control names.
+HIDDEN=$(ovl_exec "$A_KEY" "$A_ID" "if ls -a / | grep -q '^\\.sandswap-meta'; then echo VISIBLE; else echo HIDDEN; fi; if touch /.sandswap-meta 2>/dev/null; then echo CREATED; else echo REFUSED; fi; if touch /.sandswap-meta.tmp 2>/dev/null; then echo TMPCREATED; else echo TMPREFUSED; fi; if touch /etc/.sandswap-meta 2>/dev/null; then echo ETCCREATED; else echo ETCCREFUSED; fi")
+HIDDEN_OUT=$(resp_stdout "$HIDDEN")
+if echo "$HIDDEN_OUT" | grep -q HIDDEN && echo "$HIDDEN_OUT" | grep -q REFUSED && echo "$HIDDEN_OUT" | grep -q TMPREFUSED && echo "$HIDDEN_OUT" | grep -q ETCCREFUSED && ! echo "$HIDDEN_OUT" | grep -qE 'VISIBLE|CREATED|TMPCREATED|ETCCREATED'; then
+    pass "guest cannot see or create metadata/control names"
+else
+    fail "guest metadata/control visibility check failed: $HIDDEN"
+fi
+
 # In-guest probe (runs from /tmp tmpfs): open/fstat/mmap/execve of a lower
 # file through our overlay.
 if [[ -x /tmp/ovlprobe ]]; then

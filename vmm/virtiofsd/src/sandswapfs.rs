@@ -89,6 +89,10 @@ const META_TMP_NAME: &[u8] = b".sandswap-meta.tmp";
 /// only the small header and maps the file; individual records are decoded on
 /// demand, so a multi-megabyte metadata table adds no cold-start parse cost.
 const META_MAGIC: &[u8; 8] = b"SSWMETA1";
+/// Explicit metadata format version stored in every header copy. Bump only
+/// for an incompatible on-disk layout so future readers can distinguish this
+/// layout and choose migration or fail-closed handling.
+const META_FORMAT_VERSION: u32 = 2;
 const META_HDR_COPY_LEN: usize = 64;
 const META_HDR_A_OFF: u64 = 0;
 const META_HDR_B_OFF: u64 = 4096;
@@ -102,7 +106,7 @@ const TMP_PREFIX: &[u8] = b".sandswap-tmp-";
 /// persisting new metadata (xattr sets fail ENOSPC, mode/owner records are
 /// skipped) so a hostile create/chmod storm cannot grow the daemon heap
 /// without bound. The tenant's storage quota remains the primary limit.
-const MAX_META_ENTRIES: usize = 65_536;
+const MAX_META_ENTRIES: usize = 524_288;
 const MAX_XATTR_NAME: usize = 255;
 const MAX_XATTR_VALUE: usize = 64 << 10;
 /// Aggregate cap over virtual xattrs and masked-lower-xattr names, including
@@ -118,7 +122,7 @@ const META_TABLE_BYTES: usize = META_TABLE_SLOTS * 4;
 const META_TABLE_B_OFF: u64 = META_TABLE_A_OFF + META_TABLE_BYTES as u64;
 const META_DATA_START: u64 = META_TABLE_B_OFF + META_TABLE_BYTES as u64;
 /// Cap on one compacted live metadata image.
-const MAX_SNAPSHOT_BYTES: u64 = 8 << 20;
+const MAX_SNAPSHOT_BYTES: u64 = 64 << 20;
 /// Compact once append churn since the last compaction reaches this size.
 const MAX_META_CHURN_BYTES: u64 = 2 << 20;
 /// Bounded cap for the whole metadata file.
@@ -747,7 +751,9 @@ impl Overlay {
         };
         // Activation is read-only for metadata: only the small header is
         // validated and the file is mapped; records are decoded lazily on
-        // first access. An empty file initializes on the first write.
+        // first access. An empty file initializes on the first write. If
+        // future metadata changes lengthen cold-path loading, defer that
+        // work to first-access lazy loading instead of parsing it up front.
         Ok(ov)
     }
 
@@ -956,9 +962,9 @@ impl Overlay {
         if !self.meta.ensure_entry_room(rel)? {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
-        let mut ov = self.meta.get_override(rel)?.unwrap_or_default();
-        ov.redirect = Some(lower.to_vec());
-        self.meta.put_override(rel, &ov)
+        let lower = lower.to_vec();
+        self.meta
+            .update_meta_fields(rel, |fields| fields.redirect = Some(lower))
     }
 
     /// Carry a path's metadata overrides (including virtual xattrs) to a new
@@ -980,14 +986,12 @@ impl Overlay {
     /// Record a mode/owner override. The operation that requested it has
     /// already succeeded; if the table is full the record is skipped and the
     /// presentation falls back to the host stat (bounded-memory policy).
-    fn record_override(&mut self, rel: &[u8], f: impl FnOnce(&mut Override)) -> io::Result<()> {
+    fn record_override(&mut self, rel: &[u8], f: impl FnOnce(&mut MetaFields)) -> io::Result<()> {
         if !self.meta.ensure_entry_room(rel)? {
             debug!("overlay: override table full; skipping metadata record");
             return Ok(());
         }
-        let mut ov = self.meta.get_override(rel)?.unwrap_or_default();
-        f(&mut ov);
-        self.meta.put_override(rel, &ov)
+        self.meta.update_meta_fields(rel, f)
     }
 
     /// Store a virtual xattr. Values never reach the host filesystem, so the
@@ -1000,10 +1004,8 @@ impl Overlay {
         if !self.meta.ensure_entry_room(rel)? {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
-        let mut ov = self.meta.get_override(rel)?.unwrap_or_default();
-        ov.xattrs.insert(name.to_vec(), value.to_vec());
-        ov.xattr_removed.remove(name);
-        self.meta.put_override(rel, &ov)
+        self.meta
+            .update_xattr(rel, XattrOp::Set(name.to_vec(), value.to_vec()))
     }
 
     /// Mask a lower xattr (the guest's removexattr), or drop a virtual one.
@@ -1014,10 +1016,8 @@ impl Overlay {
         if !self.meta.ensure_entry_room(rel)? {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
-        let mut ov = self.meta.get_override(rel)?.unwrap_or_default();
-        ov.xattrs.remove(name);
-        ov.xattr_removed.insert(name.to_vec());
-        self.meta.put_override(rel, &ov)
+        self.meta
+            .update_xattr(rel, XattrOp::Mask(name.to_vec()))
     }
 
     /// Drop every override for a path and its descendants (unlink/rmdir and
@@ -1173,15 +1173,9 @@ impl Overlay {
         if ino.kind == libc::S_IFLNK {
             return Err(eopnotsupp());
         }
-        let cur = self.meta.get_override(&ino.rel)?;
-        let masked = cur
-            .as_ref()
-            .map(|o| o.xattr_removed.contains(name))
-            .unwrap_or(false);
-        let virt = cur
-            .as_ref()
-            .map(|o| o.xattrs.contains_key(name))
-            .unwrap_or(false);
+        let state = self.meta.xattr_state(&ino.rel, name)?;
+        let masked = matches!(state, XattrState::Masked);
+        let virt = matches!(state, XattrState::Present(_));
         let exists = virt
             || (!masked && ino.in_lower && self.lower_xattr_exists(&ino.rel, name)?);
         if flags & XATTR_CREATE != 0 && exists {
@@ -1201,15 +1195,9 @@ impl Overlay {
         if ino.kind == libc::S_IFLNK {
             return Err(eopnotsupp());
         }
-        let cur = self.meta.get_override(&ino.rel)?;
-        let masked = cur
-            .as_ref()
-            .map(|o| o.xattr_removed.contains(name))
-            .unwrap_or(false);
-        let virt = cur
-            .as_ref()
-            .map(|o| o.xattrs.contains_key(name))
-            .unwrap_or(false);
+        let state = self.meta.xattr_state(&ino.rel, name)?;
+        let masked = matches!(state, XattrState::Masked);
+        let virt = matches!(state, XattrState::Present(_));
         let lower = !masked && ino.in_lower && self.lower_xattr_exists(&ino.rel, name)?;
         if !virt && !lower {
             return Err(enodata());
@@ -2492,9 +2480,21 @@ const META_FLAG_ALL: u8 = META_FLAG_UID
     | META_FLAG_REDIRECT
     | META_FLAG_XATTRS
     | META_FLAG_XATTR_REMOVED;
+const META_FLAG_META_MASK: u8 = META_FLAG_UID
+    | META_FLAG_GID
+    | META_FLAG_MODE
+    | META_FLAG_REDIRECT;
 
 const META_REC_MAGIC: &[u8; 4] = b"SSMR";
-const META_REC_HEADER_LEN: usize = 24;
+const META_REC_HEADER_LEN: usize = 32;
+/// Decoded xattr blob bytes include two u32 list prefixes.
+const MAX_XATTR_BLOB_BYTES: usize = MAX_XATTR_BYTES + 16;
+const XATTR_BLOB_FULL: u8 = 0;
+const XATTR_BLOB_PATCH: u8 = 1;
+const XATTR_OP_SET: u8 = 1;
+const XATTR_OP_MASK: u8 = 2;
+const XATTR_OP_FORGET: u8 = 3;
+const MAX_XATTR_PATCH_DEPTH: u8 = 64;
 const META_REC_LIVE: u8 = 1;
 const META_REC_TOMB: u8 = 2;
 const META_REC_DEL: u8 = 3;
@@ -2519,13 +2519,43 @@ const fn make_crc32_table() -> [u32; 256] {
     table
 }
 
-static CRC32_TABLE: [u32; 256] = make_crc32_table();
+// Each successive table advances the previous remainder by one zero byte.
+// Slicing by eight keeps the IEEE CRC result while avoiding a byte-at-a-time
+// dependency chain over large xattr blobs.
+const fn crc32_slices() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    tables[0] = make_crc32_table();
+    let mut i = 1;
+    while i < 8 {
+        let mut b = 0;
+        while b < 256 {
+            let r = tables[i - 1][b];
+            tables[i][b] = tables[0][r as u8 as usize] ^ (r >> 8);
+            b += 1;
+        }
+        i += 1;
+    }
+    tables
+}
 
-fn crc32_update(crc: u32, data: &[u8]) -> u32 {
-    let mut crc = crc;
+static CRC32_TABLES: [[u32; 256]; 8] = crc32_slices();
+
+fn crc32_update(mut crc: u32, mut data: &[u8]) -> u32 {
+    let t = &CRC32_TABLES;
+    while data.len() >= 8 {
+        let lo = crc ^ u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        crc = t[7][lo as u8 as usize]
+            ^ t[6][(lo >> 8) as u8 as usize]
+            ^ t[5][(lo >> 16) as u8 as usize]
+            ^ t[4][(lo >> 24) as usize]
+            ^ t[3][data[4] as usize]
+            ^ t[2][data[5] as usize]
+            ^ t[1][data[6] as usize]
+            ^ t[0][data[7] as usize];
+        data = &data[8..];
+    }
     for &b in data {
-        let idx = ((crc ^ u32::from(b)) & 0xff) as usize;
-        crc = CRC32_TABLE[idx] ^ (crc >> 8);
+        crc = t[0][(crc as u8 ^ b) as usize] ^ (crc >> 8);
     }
     crc
 }
@@ -2608,73 +2638,137 @@ fn xattr_entry_bytes(name: &[u8], value: &[u8]) -> usize {
     name.len().saturating_add(value.len()).saturating_add(8)
 }
 
-fn override_xattr_bytes(ov: &Override) -> usize {
+fn xattr_parts_bytes(
+    xattrs: &HashMap<Vec<u8>, Vec<u8>>,
+    removed: &HashSet<Vec<u8>>,
+) -> usize {
     let mut total = 0usize;
-    for (name, value) in &ov.xattrs {
+    for (name, value) in xattrs {
         total = total.saturating_add(xattr_entry_bytes(name, value));
     }
-    for name in &ov.xattr_removed {
+    for name in removed {
         total = total.saturating_add(name.len().saturating_add(4));
     }
     total
 }
 
-fn encode_override_body(out: &mut Vec<u8>, ov: &Override) {
-    let mut flags = 0u8;
-    if ov.uid.is_some() {
-        flags |= META_FLAG_UID;
-    }
-    if ov.gid.is_some() {
-        flags |= META_FLAG_GID;
-    }
-    if ov.mode.is_some() {
-        flags |= META_FLAG_MODE;
-    }
-    if ov.redirect.is_some() {
-        flags |= META_FLAG_REDIRECT;
-    }
-    if !ov.xattrs.is_empty() {
-        flags |= META_FLAG_XATTRS;
-    }
-    if !ov.xattr_removed.is_empty() {
-        flags |= META_FLAG_XATTR_REMOVED;
-    }
-    out.push(flags);
-    if let Some(uid) = ov.uid {
-        put_u32(out, uid);
-    }
-    if let Some(gid) = ov.gid {
-        put_u32(out, gid);
-    }
-    if let Some(mode) = ov.mode {
-        put_u32(out, mode);
-    }
-    if let Some(lower) = &ov.redirect {
-        put_bytes(out, lower);
-    }
-    if !ov.xattrs.is_empty() {
-        let mut xattrs: Vec<(&Vec<u8>, &Vec<u8>)> = ov.xattrs.iter().collect();
-        xattrs.sort_by(|a, b| a.0.cmp(b.0));
-        put_u32(out, xattrs.len() as u32);
-        for (name, value) in xattrs {
-            put_bytes(out, name);
-            put_bytes(out, value);
+fn override_xattr_bytes(ov: &Override) -> usize {
+    xattr_parts_bytes(&ov.xattrs, &ov.xattr_removed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum XattrState {
+    Absent,
+    Masked,
+    Present(usize),
+}
+
+enum XattrOp {
+    Set(Vec<u8>, Vec<u8>),
+    Mask(Vec<u8>),
+    Forget(Vec<u8>),
+}
+
+impl XattrOp {
+    fn name(&self) -> &[u8] {
+        match self {
+            XattrOp::Set(name, _) | XattrOp::Mask(name) | XattrOp::Forget(name) => name,
         }
     }
-    if !ov.xattr_removed.is_empty() {
-        let mut removed: Vec<&Vec<u8>> = ov.xattr_removed.iter().collect();
-        removed.sort();
-        put_u32(out, removed.len() as u32);
-        for name in removed {
-            put_bytes(out, name);
+
+    fn apply(&self, xattrs: &mut HashMap<Vec<u8>, Vec<u8>>, removed: &mut HashSet<Vec<u8>>) {
+        match self {
+            XattrOp::Set(name, value) => {
+                removed.remove(name);
+                xattrs.insert(name.clone(), value.clone());
+            }
+            XattrOp::Mask(name) => {
+                xattrs.remove(name);
+                removed.insert(name.clone());
+            }
+            XattrOp::Forget(name) => {
+                xattrs.remove(name);
+                removed.remove(name);
+            }
+        }
+    }
+
+    fn new_entry_bytes(&self) -> usize {
+        match self {
+            XattrOp::Set(name, value) => xattr_entry_bytes(name, value),
+            XattrOp::Mask(name) => name.len().saturating_add(4),
+            XattrOp::Forget(_) => 0,
         }
     }
 }
 
-fn decode_override_body(buf: &[u8]) -> io::Result<Override> {
+fn old_entry_bytes(state: XattrState, name: &[u8]) -> usize {
+    match state {
+        XattrState::Present(bytes) => bytes,
+        XattrState::Masked => name.len().saturating_add(4),
+        XattrState::Absent => 0,
+    }
+}
+
+fn encode_meta_values(
+    out: &mut Vec<u8>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mode: Option<u32>,
+    redirect: Option<&[u8]>,
+) {
+    let mut flags = 0u8;
+    if uid.is_some() {
+        flags |= META_FLAG_UID;
+    }
+    if gid.is_some() {
+        flags |= META_FLAG_GID;
+    }
+    if mode.is_some() {
+        flags |= META_FLAG_MODE;
+    }
+    if redirect.is_some() {
+        flags |= META_FLAG_REDIRECT;
+    }
+    out.push(flags);
+    if let Some(uid) = uid {
+        put_u32(out, uid);
+    }
+    if let Some(gid) = gid {
+        put_u32(out, gid);
+    }
+    if let Some(mode) = mode {
+        put_u32(out, mode);
+    }
+    if let Some(lower) = redirect {
+        put_bytes(out, lower);
+    }
+}
+
+fn encode_meta_fields(out: &mut Vec<u8>, fields: &MetaFields) {
+    encode_meta_values(
+        out,
+        fields.uid,
+        fields.gid,
+        fields.mode,
+        fields.redirect.as_deref(),
+    );
+}
+
+fn encode_override_meta(out: &mut Vec<u8>, ov: &Override) {
+    encode_meta_values(
+        out,
+        ov.uid,
+        ov.gid,
+        ov.mode,
+        ov.redirect.as_deref(),
+    );
+}
+
+fn decode_override_meta(buf: &[u8]) -> io::Result<MetaFields> {
     let mut off = 0usize;
     let flags = read_u8(buf, &mut off)?;
-    if flags & !META_FLAG_ALL != 0 {
+    if flags & !META_FLAG_META_MASK != 0 {
         return Err(invalid_meta("invalid metadata flags"));
     }
     let uid = if flags & META_FLAG_UID != 0 {
@@ -2701,137 +2795,121 @@ fn decode_override_body(buf: &[u8]) -> io::Result<Override> {
     } else {
         None
     };
-    let mut xattrs = HashMap::new();
-    let mut removed = HashSet::new();
-    let mut xattr_total = 0usize;
-    if flags & META_FLAG_XATTRS != 0 {
-        let count = read_u32_le(buf, &mut off)? as usize;
-        if count > buf.len().saturating_sub(off) / 9 {
-            return Err(invalid_meta("invalid xattr count"));
-        }
-        for _ in 0..count {
-            let name = read_bytes(buf, &mut off, MAX_XATTR_NAME)?;
-            if !valid_meta_xattr_name(name) {
-                return Err(invalid_meta("invalid xattr name"));
-            }
-            let value = read_bytes(buf, &mut off, MAX_XATTR_VALUE)?;
-            if xattrs.insert(name.to_vec(), value.to_vec()).is_some() {
-                return Err(invalid_meta("duplicate xattr"));
-            }
-            xattr_total = xattr_total.saturating_add(xattr_entry_bytes(name, value));
-            if xattr_total > MAX_XATTR_BYTES {
-                return Err(invalid_meta("metadata xattr cap exceeded"));
-            }
-        }
-    }
-    if flags & META_FLAG_XATTR_REMOVED != 0 {
-        let count = read_u32_le(buf, &mut off)? as usize;
-        if count > buf.len().saturating_sub(off) / 5 {
-            return Err(invalid_meta("invalid removed-xattr count"));
-        }
-        for _ in 0..count {
-            let name = read_bytes(buf, &mut off, MAX_XATTR_NAME)?;
-            if !valid_meta_xattr_name(name) {
-                return Err(invalid_meta("invalid xattr name"));
-            }
-            if !removed.insert(name.to_vec()) {
-                return Err(invalid_meta("duplicate removed xattr"));
-            }
-            xattr_total = xattr_total.saturating_add(name.len().saturating_add(4));
-            if xattr_total > MAX_XATTR_BYTES {
-                return Err(invalid_meta("metadata xattr cap exceeded"));
-            }
-        }
-    }
     if off != buf.len() {
-        return Err(invalid_meta("trailing bytes in metadata entry"));
+        return Err(invalid_meta("trailing bytes in metadata fields"));
     }
-    if xattrs.keys().any(|name| removed.contains(name)) {
-        return Err(invalid_meta("xattr is both set and removed"));
-    }
-    Ok(Override {
+    Ok(MetaFields {
         uid,
         gid,
         mode,
         redirect,
-        xattrs,
-        xattr_removed: removed,
     })
 }
 
-fn decode_override_meta(buf: &[u8]) -> io::Result<(MetaFields, usize)> {
+fn encode_xattr_blob(ov: &Override) -> (Vec<u8>, usize) {
+    let xb = override_xattr_bytes(ov);
+    if ov.xattrs.is_empty() && ov.xattr_removed.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut out = Vec::with_capacity(xb + 9);
+    out.push(XATTR_BLOB_FULL);
+    let mut xattrs: Vec<(&Vec<u8>, &Vec<u8>)> = ov.xattrs.iter().collect();
+    xattrs.sort_by(|a, b| a.0.cmp(b.0));
+    put_u32(&mut out, xattrs.len() as u32);
+    for (name, value) in xattrs {
+        put_bytes(&mut out, name);
+        put_bytes(&mut out, value);
+    }
+    let mut removed: Vec<&Vec<u8>> = ov.xattr_removed.iter().collect();
+    removed.sort();
+    put_u32(&mut out, removed.len() as u32);
+    for name in removed {
+        put_bytes(&mut out, name);
+    }
+    (out, xb)
+}
+
+fn decode_xattr_payload(
+    buf: &[u8],
+) -> io::Result<(HashMap<Vec<u8>, Vec<u8>>, HashSet<Vec<u8>>, usize)> {
+    let mut xattrs = HashMap::new();
+    let mut removed = HashSet::new();
     let mut off = 0usize;
-    let flags = read_u8(buf, &mut off)?;
-    if flags & !META_FLAG_ALL != 0 {
-        return Err(invalid_meta("invalid metadata flags"));
-    }
-    let uid = if flags & META_FLAG_UID != 0 {
-        Some(read_u32_le(buf, &mut off)?)
-    } else {
-        None
-    };
-    let gid = if flags & META_FLAG_GID != 0 {
-        Some(read_u32_le(buf, &mut off)?)
-    } else {
-        None
-    };
-    let mode = if flags & META_FLAG_MODE != 0 {
-        Some(read_u32_le(buf, &mut off)?)
-    } else {
-        None
-    };
-    let redirect = if flags & META_FLAG_REDIRECT != 0 {
-        let lower = read_bytes(buf, &mut off, MAX_PATH_LEN)?;
-        if !valid_redirect_target(lower) {
-            return Err(invalid_meta("invalid redirect target"));
-        }
-        Some(lower.to_vec())
-    } else {
-        None
-    };
     let mut xattr_total = 0usize;
-    if flags & META_FLAG_XATTRS != 0 {
-        let count = read_u32_le(buf, &mut off)? as usize;
-        if count > buf.len().saturating_sub(off) / 9 {
-            return Err(invalid_meta("invalid xattr count"));
+    let count = read_u32_le(buf, &mut off)? as usize;
+    if count > buf.len().saturating_sub(off) / 9 {
+        return Err(invalid_meta("invalid xattr count"));
+    }
+    for _ in 0..count {
+        let name = read_bytes(buf, &mut off, MAX_XATTR_NAME)?;
+        if !valid_meta_xattr_name(name) {
+            return Err(invalid_meta("invalid xattr name"));
         }
-        for _ in 0..count {
-            let name = read_bytes(buf, &mut off, MAX_XATTR_NAME)?;
-            if !valid_meta_xattr_name(name) {
-                return Err(invalid_meta("invalid xattr name"));
-            }
-            let value = read_bytes(buf, &mut off, MAX_XATTR_VALUE)?;
-            xattr_total = xattr_total.saturating_add(xattr_entry_bytes(name, value));
-            if xattr_total > MAX_XATTR_BYTES {
-                return Err(invalid_meta("metadata xattr cap exceeded"));
-            }
+        let value = read_bytes(buf, &mut off, MAX_XATTR_VALUE)?;
+        if xattrs.insert(name.to_vec(), value.to_vec()).is_some() {
+            return Err(invalid_meta("duplicate xattr"));
+        }
+        xattr_total = xattr_total.saturating_add(xattr_entry_bytes(name, value));
+        if xattr_total > MAX_XATTR_BYTES {
+            return Err(invalid_meta("metadata xattr cap exceeded"));
         }
     }
-    if flags & META_FLAG_XATTR_REMOVED != 0 {
-        let count = read_u32_le(buf, &mut off)? as usize;
-        if count > buf.len().saturating_sub(off) / 5 {
-            return Err(invalid_meta("invalid removed-xattr count"));
+    let removed_count = read_u32_le(buf, &mut off)? as usize;
+    if removed_count > buf.len().saturating_sub(off) / 5 {
+        return Err(invalid_meta("invalid removed-xattr count"));
+    }
+    for _ in 0..removed_count {
+        let name = read_bytes(buf, &mut off, MAX_XATTR_NAME)?;
+        if !valid_meta_xattr_name(name) {
+            return Err(invalid_meta("invalid xattr name"));
         }
-        for _ in 0..count {
-            let name = read_bytes(buf, &mut off, MAX_XATTR_NAME)?;
-            if !valid_meta_xattr_name(name) {
-                return Err(invalid_meta("invalid xattr name"));
-            }
-            xattr_total = xattr_total.saturating_add(name.len().saturating_add(4));
-            if xattr_total > MAX_XATTR_BYTES {
-                return Err(invalid_meta("metadata xattr cap exceeded"));
-            }
+        if !removed.insert(name.to_vec()) {
+            return Err(invalid_meta("duplicate removed xattr"));
+        }
+        xattr_total = xattr_total.saturating_add(name.len().saturating_add(4));
+        if xattr_total > MAX_XATTR_BYTES {
+            return Err(invalid_meta("metadata xattr cap exceeded"));
         }
     }
     if off != buf.len() {
-        return Err(invalid_meta("trailing bytes in metadata entry"));
+        return Err(invalid_meta("trailing bytes in metadata xattr blob"));
     }
+    if xattr_total == 0 {
+        return Err(invalid_meta("empty metadata xattr blob"));
+    }
+    if xattrs.keys().any(|name| removed.contains(name)) {
+        return Err(invalid_meta("xattr is both set and removed"));
+    }
+    Ok((xattrs, removed, xattr_total))
+}
+
+fn decode_override_body(meta: &[u8], blob: &[u8]) -> io::Result<(Override, usize)> {
+    let fields = decode_override_meta(meta)?;
+    if blob.is_empty() {
+        return Ok((
+            Override {
+                uid: fields.uid,
+                gid: fields.gid,
+                mode: fields.mode,
+                redirect: fields.redirect,
+                xattrs: HashMap::new(),
+                xattr_removed: HashSet::new(),
+            },
+            0,
+        ));
+    }
+    if blob[0] != XATTR_BLOB_FULL {
+        return Err(invalid_meta("expected full metadata xattr blob"));
+    }
+    let (xattrs, xattr_removed, xattr_total) = decode_xattr_payload(&blob[1..])?;
     Ok((
-        MetaFields {
-            uid,
-            gid,
-            mode,
-            redirect,
+        Override {
+            uid: fields.uid,
+            gid: fields.gid,
+            mode: fields.mode,
+            redirect: fields.redirect,
+            xattrs,
+            xattr_removed,
         },
         xattr_total,
     ))
@@ -2848,8 +2926,9 @@ fn encode_meta_header(h: &MetaHeader) -> [u8; META_HDR_COPY_LEN] {
     header[40..48].copy_from_slice(&h.compacted_len.to_le_bytes());
     header[48..52].copy_from_slice(&h.flags.to_le_bytes());
     header[52..56].copy_from_slice(&h.used_slots.to_le_bytes());
-    let crc = crc32_ieee(&header[..56]);
-    header[56..60].copy_from_slice(&crc.to_le_bytes());
+    header[56..60].copy_from_slice(&h.format_version.to_le_bytes());
+    let crc = crc32_ieee(&header[..60]);
+    header[60..64].copy_from_slice(&crc.to_le_bytes());
     header
 }
 
@@ -2860,8 +2939,8 @@ fn decode_meta_header(buf: &[u8], file_len: u64) -> io::Result<MetaHeader> {
     if &buf[..8] != &META_MAGIC[..] {
         return Err(invalid_meta("unrecognized .sandswap-meta format"));
     }
-    let crc = u32::from_le_bytes([buf[56], buf[57], buf[58], buf[59]]);
-    if crc32_ieee(&buf[..56]) != crc {
+    let crc = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]);
+    if crc32_ieee(&buf[..60]) != crc {
         return Err(invalid_meta("metadata header CRC mismatch"));
     }
     let seed = u64::from_le_bytes([buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]]);
@@ -2872,6 +2951,10 @@ fn decode_meta_header(buf: &[u8], file_len: u64) -> io::Result<MetaHeader> {
     let compacted_len = u64::from_le_bytes([buf[40], buf[41], buf[42], buf[43], buf[44], buf[45], buf[46], buf[47]]);
     let flags = u32::from_le_bytes([buf[48], buf[49], buf[50], buf[51]]);
     let used_slots = u32::from_le_bytes([buf[52], buf[53], buf[54], buf[55]]);
+    let format_version = u32::from_le_bytes([buf[56], buf[57], buf[58], buf[59]]);
+    if format_version != META_FORMAT_VERSION {
+        return Err(invalid_meta("unsupported metadata format version"));
+    }
     if flags & !META_HDR_FLAG_REDIRECTS != 0 {
         return Err(invalid_meta("invalid metadata header flags"));
     }
@@ -2901,38 +2984,117 @@ fn decode_meta_header(buf: &[u8], file_len: u64) -> io::Result<MetaHeader> {
         compacted_len,
         flags,
         used_slots,
+        format_version,
     })
 }
 
-fn encode_meta_record(
+fn encode_meta_record_at(
     key: &[u8],
     kind: u8,
-    body: &[u8],
+    meta: &[u8],
+    xattr_off: u32,
+    xattr_len: u32,
+    xattr_crc: u32,
     xattr_bytes: u32,
 ) -> io::Result<Vec<u8>> {
-    if key.len() > u16::MAX as usize || body.len() > u32::MAX as usize {
+    if key.len() > u16::MAX as usize || meta.len() > u32::MAX as usize {
         return Err(invalid_meta("metadata record field too large"));
     }
     let total = META_REC_HEADER_LEN
         .checked_add(key.len())
-        .and_then(|v| v.checked_add(body.len()))
+        .and_then(|v| v.checked_add(meta.len()))
         .ok_or_else(|| invalid_meta("metadata record length overflow"))?;
-    if total > MAX_META_RECORD_BYTES {
+    if total > MAX_META_RECORD_BYTES
+        || xattr_len as usize > MAX_XATTR_BLOB_BYTES
+        || xattr_bytes as usize > MAX_XATTR_BYTES
+        || total.saturating_add(xattr_len as usize) > MAX_META_RECORD_BYTES
+    {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
+    if xattr_len == 0 && (xattr_off != 0 || xattr_crc != 0 || xattr_bytes != 0) {
+        return Err(invalid_meta("metadata xattr reference without length"));
     }
     let mut head = [0u8; META_REC_HEADER_LEN];
     head[..4].copy_from_slice(&META_REC_MAGIC[..]);
     head[4] = kind;
     head[5] = 0;
     head[6..8].copy_from_slice(&(key.len() as u16).to_le_bytes());
-    head[8..12].copy_from_slice(&(body.len() as u32).to_le_bytes());
-    head[12..16].copy_from_slice(&xattr_bytes.to_le_bytes());
-    let crc = crc32_parts(&[&head[..16], key, body]);
-    head[16..20].copy_from_slice(&crc.to_le_bytes());
+    head[8..12].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+    head[12..16].copy_from_slice(&xattr_off.to_le_bytes());
+    head[16..20].copy_from_slice(&xattr_len.to_le_bytes());
+    head[20..24].copy_from_slice(&xattr_crc.to_le_bytes());
+    head[24..28].copy_from_slice(&xattr_bytes.to_le_bytes());
+    let crc = crc32_parts(&[&head[..28], key, meta]);
+    head[28..32].copy_from_slice(&crc.to_le_bytes());
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&head);
     out.extend_from_slice(key);
-    out.extend_from_slice(body);
+    out.extend_from_slice(meta);
+    Ok(out)
+}
+
+fn encode_meta_record(
+    key: &[u8],
+    kind: u8,
+    meta: &[u8],
+    xattr_bytes: u32,
+) -> io::Result<Vec<u8>> {
+    encode_meta_record_at(key, kind, meta, 0, 0, 0, xattr_bytes)
+}
+
+fn encode_live_record_at(
+    key: &[u8],
+    meta: &[u8],
+    xattr_off: u32,
+    xattr_len: u32,
+    xattr_crc: u32,
+    xattr_bytes: u32,
+) -> io::Result<Vec<u8>> {
+    encode_meta_record_at(
+        key,
+        META_REC_LIVE,
+        meta,
+        xattr_off,
+        xattr_len,
+        xattr_crc,
+        xattr_bytes,
+    )
+}
+
+fn encode_live_frame(
+    key: &[u8],
+    meta: &[u8],
+    blob: &[u8],
+    xattr_bytes: u32,
+    start_off: u64,
+) -> io::Result<Vec<u8>> {
+    let record_len = META_REC_HEADER_LEN + key.len() + meta.len();
+    let (xattr_off, xattr_len, xattr_crc) = if blob.is_empty() {
+        (0, 0, 0)
+    } else {
+        let off64 = start_off
+            .checked_add(record_len as u64)
+            .ok_or_else(|| invalid_meta("metadata xattr offset overflow"))?;
+        if off64 > u32::MAX as u64 {
+            return Err(invalid_meta("metadata xattr offset overflow"));
+        }
+        let off = off64 as u32;
+        (off, blob.len() as u32, crc32_ieee(blob))
+    };
+    let rec = encode_live_record_at(
+        key,
+        meta,
+        xattr_off,
+        xattr_len,
+        xattr_crc,
+        xattr_bytes,
+    )?;
+    if blob.is_empty() {
+        return Ok(rec);
+    }
+    let mut out = Vec::with_capacity(rec.len() + blob.len());
+    out.extend_from_slice(&rec);
+    out.extend_from_slice(blob);
     Ok(out)
 }
 
@@ -3067,6 +3229,10 @@ struct DiskMeta {
     xattr_bytes: u64,
     flags: u32,
     used_slots: u32,
+    #[cfg(test)]
+    fail_writes: bool,
+    #[cfg(test)]
+    fail_header_writes: bool,
 }
 
 struct MemoryMeta {
@@ -3078,6 +3244,8 @@ struct MetaStore {
     upper: File,
     disk: Option<DiskMeta>,
     mem: Option<MemoryMeta>,
+    #[cfg(test)]
+    fail_compaction: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3097,19 +3265,135 @@ struct MetaHeader {
     compacted_len: u64,
     flags: u32,
     used_slots: u32,
+    format_version: u32,
 }
 
 struct RecordView<'a> {
     offset: u32,
     kind: u8,
     key: &'a [u8],
-    body: &'a [u8],
+    meta: &'a [u8],
+    xattr_off: u32,
+    xattr_len: u32,
+    xattr_crc: u32,
     xattr_bytes: u32,
 }
 
 struct SlotLookup {
     slot: usize,
     existing: Option<u32>,
+}
+
+struct XattrPatch<'a> {
+    base_off: u32,
+    base_len: u32,
+    base_crc: u32,
+    depth: u8,
+    op: u8,
+    name: &'a [u8],
+    value: Option<&'a [u8]>,
+}
+
+fn parse_xattr_patch(blob: &[u8]) -> io::Result<XattrPatch<'_>> {
+    if blob.len() < 15 || blob[0] != XATTR_BLOB_PATCH {
+        return Err(invalid_meta("invalid metadata xattr patch header"));
+    }
+    let mut off = 1usize;
+    let base_off = read_u32_le(blob, &mut off)?;
+    let base_len = read_u32_le(blob, &mut off)?;
+    let base_crc = read_u32_le(blob, &mut off)?;
+    let depth = read_u8(blob, &mut off)?;
+    let op = read_u8(blob, &mut off)?;
+    let name = read_bytes(blob, &mut off, MAX_XATTR_NAME)?;
+    if !valid_meta_xattr_name(name) {
+        return Err(invalid_meta("invalid metadata xattr patch name"));
+    }
+    let value = match op {
+        XATTR_OP_SET => Some(read_bytes(blob, &mut off, MAX_XATTR_VALUE)?),
+        XATTR_OP_MASK | XATTR_OP_FORGET => None,
+        _ => return Err(invalid_meta("unknown metadata xattr patch operation")),
+    };
+    if off != blob.len() {
+        return Err(invalid_meta("trailing bytes in metadata xattr patch"));
+    }
+    if depth == 0 || depth > MAX_XATTR_PATCH_DEPTH {
+        return Err(invalid_meta("metadata xattr patch depth out of range"));
+    }
+    if base_len == 0 {
+        if base_off != 0 || base_crc != 0 {
+            return Err(invalid_meta("metadata xattr patch empty base"));
+        }
+    } else if base_len as usize > MAX_XATTR_BLOB_BYTES {
+        return Err(invalid_meta("metadata xattr patch base too large"));
+    }
+    Ok(XattrPatch {
+        base_off,
+        base_len,
+        base_crc,
+        depth,
+        op,
+        name,
+        value,
+    })
+}
+
+fn full_xattr_state(payload: &[u8], target: &[u8]) -> io::Result<(XattrState, usize)> {
+    let mut off = 0usize;
+    let mut xattr_total = 0usize;
+    let mut state = XattrState::Absent;
+    let mut present_names: HashSet<&[u8]> = HashSet::new();
+    let count = read_u32_le(payload, &mut off)? as usize;
+    if count > payload.len().saturating_sub(off) / 9 {
+        return Err(invalid_meta("invalid xattr count"));
+    }
+    for _ in 0..count {
+        let name = read_bytes(payload, &mut off, MAX_XATTR_NAME)?;
+        if !valid_meta_xattr_name(name) {
+            return Err(invalid_meta("invalid xattr name"));
+        }
+        if !present_names.insert(name) {
+            return Err(invalid_meta("duplicate xattr"));
+        }
+        let value = read_bytes(payload, &mut off, MAX_XATTR_VALUE)?;
+        if name == target {
+            state = XattrState::Present(xattr_entry_bytes(name, value));
+        }
+        xattr_total = xattr_total.saturating_add(xattr_entry_bytes(name, value));
+        if xattr_total > MAX_XATTR_BYTES {
+            return Err(invalid_meta("metadata xattr cap exceeded"));
+        }
+    }
+    let removed_count = read_u32_le(payload, &mut off)? as usize;
+    if removed_count > payload.len().saturating_sub(off) / 5 {
+        return Err(invalid_meta("invalid removed-xattr count"));
+    }
+    let mut removed_names: HashSet<&[u8]> = HashSet::new();
+    for _ in 0..removed_count {
+        let name = read_bytes(payload, &mut off, MAX_XATTR_NAME)?;
+        if !valid_meta_xattr_name(name) {
+            return Err(invalid_meta("invalid xattr name"));
+        }
+        if !removed_names.insert(name) {
+            return Err(invalid_meta("duplicate removed xattr"));
+        }
+        if present_names.contains(name) {
+            return Err(invalid_meta("xattr is both set and removed"));
+        }
+        if name == target && state == XattrState::Absent {
+            state = XattrState::Masked;
+        }
+        xattr_total = xattr_total.saturating_add(name.len().saturating_add(4));
+        if xattr_total > MAX_XATTR_BYTES {
+            return Err(invalid_meta("metadata xattr cap exceeded"));
+        }
+    }
+    if off != payload.len() {
+        return Err(invalid_meta("trailing bytes in metadata xattr blob"));
+    }
+    if xattr_total == 0 {
+        return Err(invalid_meta("empty metadata xattr blob"));
+    }
+    Ok((state, xattr_total))
 }
 
 impl DiskMeta {
@@ -3136,6 +3420,10 @@ impl DiskMeta {
                 xattr_bytes: 0,
                 flags: 0,
                 used_slots: 0,
+                #[cfg(test)]
+                fail_writes: false,
+                #[cfg(test)]
+                fail_header_writes: false,
             });
         }
         if len < META_DATA_START || len > MAX_META_FILE_BYTES {
@@ -3145,21 +3433,19 @@ impl DiskMeta {
         let mut copy_b = [0u8; META_HDR_COPY_LEN];
         read_file_at(&meta, META_HDR_A_OFF, &mut copy_a)?;
         read_file_at(&meta, META_HDR_B_OFF, &mut copy_b)?;
-        let ha = decode_meta_header(&copy_a, len).ok();
-        let hb = decode_meta_header(&copy_b, len).ok();
+        let ha = decode_meta_header(&copy_a, len);
+        let hb = decode_meta_header(&copy_b, len);
         let (header, copy) = match (ha, hb) {
-            (Some(a), Some(b)) => {
+            (Ok(a), Ok(b)) => {
                 if a.gen >= b.gen {
                     (a, 0u8)
                 } else {
                     (b, 1u8)
                 }
             }
-            (Some(a), None) => (a, 0u8),
-            (None, Some(b)) => (b, 1u8),
-            (None, None) => {
-                return Err(invalid_meta("metadata headers are corrupt"));
-            }
+            (Ok(a), Err(_)) => (a, 0u8),
+            (Err(_), Ok(b)) => (b, 1u8),
+            (Err(e), Err(_)) => return Err(e),
         };
         let map = MetaMap::new(meta.as_raw_fd())?;
         Ok(DiskMeta {
@@ -3175,6 +3461,10 @@ impl DiskMeta {
             xattr_bytes: header.xattr_bytes,
             flags: header.flags,
             used_slots: header.used_slots,
+            #[cfg(test)]
+            fail_writes: false,
+            #[cfg(test)]
+            fail_header_writes: false,
         })
     }
 
@@ -3200,29 +3490,59 @@ impl DiskMeta {
         if &hdr[..4] != &META_REC_MAGIC[..] {
             return Err(invalid_meta("bad metadata record magic"));
         }
-        let kind = hdr[4];
-        if hdr[5] != 0 || hdr[20] != 0 || hdr[21] != 0 || hdr[22] != 0 || hdr[23] != 0 {
+        if hdr[5] != 0 {
             return Err(invalid_meta("bad metadata record header flags"));
         }
+        let kind = hdr[4];
         let key_len = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
-        let body_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
-        let xattr_bytes =
-            u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
-        let crc = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+        let meta_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+        let xattr_off = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+        let xattr_len = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+        let xattr_crc = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+        let xattr_bytes = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+        let crc = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
         if key_len > MAX_PATH_LEN + 1
-            || body_len > MAX_META_RECORD_BYTES
+            || meta_len > MAX_META_RECORD_BYTES
             || xattr_bytes as usize > MAX_XATTR_BYTES
         {
             return Err(invalid_meta("metadata record field exceeds its cap"));
         }
-        let body_off = off
+        let record_len = META_REC_HEADER_LEN
+            .checked_add(key_len)
+            .and_then(|v| v.checked_add(meta_len))
+            .ok_or_else(|| invalid_meta("metadata record length overflow"))?;
+        if record_len > MAX_META_RECORD_BYTES
+            || record_len.saturating_add(xattr_len as usize) > MAX_META_RECORD_BYTES
+        {
+            return Err(invalid_meta("metadata record exceeds the record cap"));
+        }
+        if xattr_len == 0 {
+            if xattr_off != 0 || xattr_crc != 0 || xattr_bytes != 0 {
+                return Err(invalid_meta("metadata xattr reference without length"));
+            }
+        } else {
+            if xattr_len as usize > MAX_XATTR_BLOB_BYTES {
+                return Err(invalid_meta("metadata xattr blob exceeds the cap"));
+            }
+            let xend = (xattr_off as u64)
+                .checked_add(xattr_len as u64)
+                .ok_or_else(|| invalid_meta("metadata xattr offset overflow"))?;
+            if (xattr_off as u64) < META_DATA_START
+                || xend > self.file_len
+                || xend > MAX_META_FILE_BYTES
+            {
+                return Err(invalid_meta("metadata xattr blob out of range"));
+            }
+        }
+        let key_off = off
             .checked_add(META_REC_HEADER_LEN as u64)
-            .and_then(|v| v.checked_add(key_len as u64))
             .ok_or_else(|| invalid_meta("metadata record offset overflow"))?;
-        let tail = self.bytes(body_off, body_len)?;
-        let key_off = off + META_REC_HEADER_LEN as u64;
         let key = self.bytes(key_off, key_len)?;
-        let calc = crc32_parts(&[&hdr[..16], key, tail]);
+        let meta_off = key_off
+            .checked_add(key_len as u64)
+            .ok_or_else(|| invalid_meta("metadata record offset overflow"))?;
+        let meta = self.bytes(meta_off, meta_len)?;
+        let calc = crc32_parts(&[&hdr[..28], key, meta]);
         if calc != crc {
             return Err(invalid_meta("metadata record CRC mismatch"));
         }
@@ -3236,7 +3556,7 @@ impl DiskMeta {
                 if key.is_empty() || key[0] != 0 || !valid_meta_path(&key[1..]) {
                     return Err(invalid_meta("invalid tombstone metadata key"));
                 }
-                if !tail.is_empty() || xattr_bytes != 0 {
+                if !meta.is_empty() || xattr_len != 0 {
                     return Err(invalid_meta("tombstone metadata carries a body"));
                 }
             }
@@ -3244,7 +3564,7 @@ impl DiskMeta {
                 if key.len() > MAX_PATH_LEN || !valid_meta_path(key) {
                     return Err(invalid_meta("invalid deletion metadata key"));
                 }
-                if !tail.is_empty() || xattr_bytes != 0 {
+                if !meta.is_empty() || xattr_len != 0 {
                     return Err(invalid_meta("deletion metadata carries a body"));
                 }
             }
@@ -3254,7 +3574,10 @@ impl DiskMeta {
             offset,
             kind,
             key,
-            body: tail,
+            meta,
+            xattr_off,
+            xattr_len,
+            xattr_crc,
             xattr_bytes,
         })
     }
@@ -3329,6 +3652,13 @@ impl DiskMeta {
     }
 
     fn persist_header(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_header_writes {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected metadata header write failure",
+            ));
+        }
         self.gen = self
             .gen
             .checked_add(1)
@@ -3343,6 +3673,7 @@ impl DiskMeta {
             compacted_len: self.compacted_len,
             flags: self.flags,
             used_slots: self.used_slots,
+            format_version: META_FORMAT_VERSION,
         });
         write_file_at(
             &self.meta,
@@ -3378,6 +3709,7 @@ impl DiskMeta {
             compacted_len: META_DATA_START,
             flags: self.flags,
             used_slots: self.used_slots,
+            format_version: META_FORMAT_VERSION,
         });
         write_file_at(&self.meta, META_HDR_A_OFF, &header)?;
         write_file_at(&self.meta, META_HDR_B_OFF, &header)?;
@@ -3386,6 +3718,13 @@ impl DiskMeta {
     }
 
     fn append_record(&mut self, frame: &[u8]) -> io::Result<u32> {
+        #[cfg(test)]
+        if self.fail_writes {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected metadata write failure",
+            ));
+        }
         self.ensure_initialized()?;
         let end = self.file_len;
         let new_len = end
@@ -3463,28 +3802,182 @@ impl DiskMeta {
         Ok(Some((off, xb)))
     }
 
+    fn checked_xattr_blob(&self, off: u32, len: u32, crc: u32) -> io::Result<&[u8]> {
+        if len == 0 {
+            if off != 0 || crc != 0 {
+                return Err(invalid_meta("metadata empty xattr reference is nonzero"));
+            }
+            return Ok(&[]);
+        }
+        if len as usize > MAX_XATTR_BLOB_BYTES {
+            return Err(invalid_meta("metadata xattr blob exceeds the cap"));
+        }
+        let end = (off as u64)
+            .checked_add(len as u64)
+            .ok_or_else(|| invalid_meta("metadata xattr offset overflow"))?;
+        if (off as u64) < META_DATA_START || end > self.file_len || end > MAX_META_FILE_BYTES {
+            return Err(invalid_meta("metadata xattr blob out of range"));
+        }
+        let blob = self.bytes(off as u64, len as usize)?;
+        if crc32_ieee(blob) != crc {
+            return Err(invalid_meta("metadata xattr CRC mismatch"));
+        }
+        Ok(blob)
+    }
+
+    fn resolve_xattr_blob_at(
+        &self,
+        off: u32,
+        len: u32,
+        crc: u32,
+        depth: usize,
+    ) -> io::Result<(HashMap<Vec<u8>, Vec<u8>>, HashSet<Vec<u8>>, usize)> {
+        if len == 0 {
+            if off != 0 || crc != 0 {
+                return Err(invalid_meta("metadata empty xattr reference is nonzero"));
+            }
+            return Ok((HashMap::new(), HashSet::new(), 0));
+        }
+        if depth > MAX_XATTR_PATCH_DEPTH as usize {
+            return Err(invalid_meta("metadata xattr patch chain too deep"));
+        }
+        let blob = self.checked_xattr_blob(off, len, crc)?;
+        match blob[0] {
+            XATTR_BLOB_FULL => decode_xattr_payload(&blob[1..]),
+            XATTR_BLOB_PATCH => {
+                let p = parse_xattr_patch(blob)?;
+                if p.base_len > 0 && p.base_off >= off {
+                    return Err(invalid_meta("metadata xattr patch cycle"));
+                }
+                let (mut xattrs, mut removed, _) = self.resolve_xattr_blob_at(
+                    p.base_off,
+                    p.base_len,
+                    p.base_crc,
+                    depth + 1,
+                )?;
+                match p.op {
+                    XATTR_OP_SET => {
+                        removed.remove(p.name);
+                        xattrs.insert(
+                            p.name.to_vec(),
+                            p.value.expect("set value").to_vec(),
+                        );
+                    }
+                    XATTR_OP_MASK => {
+                        xattrs.remove(p.name);
+                        removed.insert(p.name.to_vec());
+                    }
+                    XATTR_OP_FORGET => {
+                        xattrs.remove(p.name);
+                        removed.remove(p.name);
+                    }
+                    _ => return Err(invalid_meta("unknown metadata xattr patch op")),
+                }
+                let computed = xattr_parts_bytes(&xattrs, &removed);
+                if computed > MAX_XATTR_BYTES {
+                    return Err(invalid_meta("metadata xattr cap exceeded"));
+                }
+                Ok((xattrs, removed, computed))
+            }
+            _ => Err(invalid_meta("unknown metadata xattr blob kind")),
+        }
+    }
+
+    fn xattr_state_at(
+        &self,
+        off: u32,
+        len: u32,
+        crc: u32,
+        name: &[u8],
+        depth: usize,
+    ) -> io::Result<(XattrState, u8)> {
+        if len == 0 {
+            if off != 0 || crc != 0 {
+                return Err(invalid_meta("metadata empty xattr reference is nonzero"));
+            }
+            return Ok((XattrState::Absent, 0));
+        }
+        if depth > MAX_XATTR_PATCH_DEPTH as usize {
+            return Err(invalid_meta("metadata xattr patch chain too deep"));
+        }
+        let blob = self.checked_xattr_blob(off, len, crc)?;
+        match blob[0] {
+            XATTR_BLOB_FULL => {
+                let (state, _) = full_xattr_state(&blob[1..], name)?;
+                Ok((state, 0))
+            }
+            XATTR_BLOB_PATCH => {
+                let p = parse_xattr_patch(blob)?;
+                if p.name == name {
+                    let state = match p.op {
+                        XATTR_OP_SET => XattrState::Present(xattr_entry_bytes(
+                            name,
+                            p.value.expect("set value"),
+                        )),
+                        XATTR_OP_MASK => XattrState::Masked,
+                        XATTR_OP_FORGET => XattrState::Absent,
+                        _ => return Err(invalid_meta("unknown metadata xattr patch op")),
+                    };
+                    return Ok((state, p.depth));
+                }
+                if p.base_len > 0 && p.base_off >= off {
+                    return Err(invalid_meta("metadata xattr patch cycle"));
+                }
+                let (state, base_depth) = self.xattr_state_at(
+                    p.base_off,
+                    p.base_len,
+                    p.base_crc,
+                    name,
+                    depth + 1,
+                )?;
+                if p.depth != base_depth.saturating_add(1) {
+                    return Err(invalid_meta("metadata xattr patch depth mismatch"));
+                }
+                Ok((state, p.depth))
+            }
+            _ => Err(invalid_meta("unknown metadata xattr blob kind")),
+        }
+    }
+
+    fn decode_record(&self, rec: &RecordView<'_>) -> io::Result<(Override, usize)> {
+        let fields = decode_override_meta(rec.meta)?;
+        let (xattrs, xattr_removed, computed) = self.resolve_xattr_blob_at(
+            rec.xattr_off,
+            rec.xattr_len,
+            rec.xattr_crc,
+            0,
+        )?;
+        if computed > MAX_XATTR_BYTES || computed as u32 != rec.xattr_bytes {
+            return Err(invalid_meta("metadata xattr accounting mismatch"));
+        }
+        Ok((
+            Override {
+                uid: fields.uid,
+                gid: fields.gid,
+                mode: fields.mode,
+                redirect: fields.redirect,
+                xattrs,
+                xattr_removed,
+            },
+            computed,
+        ))
+    }
+
     fn get_override(&self, rel: &[u8]) -> io::Result<Option<Override>> {
-        let Some((off, xb)) = self.record_at_visible(rel)? else {
+        let Some((off, _xb)) = self.record_at_visible(rel)? else {
             return Ok(None);
         };
         let rec = self.parse_record_at(off)?;
-        let ov = decode_override_body(rec.body)?;
-        let computed = override_xattr_bytes(&ov);
-        if computed > MAX_XATTR_BYTES || computed as u32 != xb {
-            return Err(invalid_meta("metadata xattr accounting mismatch"));
-        }
+        let (ov, _) = self.decode_record(&rec)?;
         Ok(Some(ov))
     }
 
     fn get_meta(&self, rel: &[u8]) -> io::Result<Option<MetaFields>> {
-        let Some((off, xb)) = self.record_at_visible(rel)? else {
+        let Some((off, _xb)) = self.record_at_visible(rel)? else {
             return Ok(None);
         };
         let rec = self.parse_record_at(off)?;
-        let (fields, computed) = decode_override_meta(rec.body)?;
-        if computed > MAX_XATTR_BYTES || computed as u32 != xb {
-            return Err(invalid_meta("metadata xattr accounting mismatch"));
-        }
+        let fields = decode_override_meta(rec.meta)?;
         Ok(Some(fields))
     }
 
@@ -3549,16 +4042,12 @@ impl DiskMeta {
                     return Err(io::Error::from_raw_os_error(libc::ENOSPC));
                 }
                 scanned_bytes = scanned_bytes.saturating_add(
-                    (META_REC_HEADER_LEN + rec.key.len() + rec.body.len()) as u64,
+                    (META_REC_HEADER_LEN + rec.key.len() + rec.meta.len()) as u64,
                 );
                 if scanned_bytes > MAX_META_FILE_BYTES {
                     return Err(invalid_meta("metadata live records exceed the file cap"));
                 }
-                let ov = decode_override_body(rec.body)?;
-                let computed = override_xattr_bytes(&ov);
-                if computed > MAX_XATTR_BYTES || computed as u32 != rec.xattr_bytes {
-                    return Err(invalid_meta("metadata xattr accounting mismatch"));
-                }
+                let (ov, computed) = self.decode_record(&rec)?;
                 scanned_xattrs = scanned_xattrs.saturating_add(computed as u64);
                 if scanned_xattrs > MAX_XATTR_BYTES as u64 {
                     return Err(io::Error::from_raw_os_error(libc::ENOSPC));
@@ -3613,6 +4102,8 @@ impl MetaStore {
             upper,
             disk: Some(disk),
             mem: None,
+            #[cfg(test)]
+            fail_compaction: false,
         })
     }
 
@@ -3825,43 +4316,48 @@ impl MetaStore {
         }
     }
 
-    fn append_checked(
+    fn append_live_checked(
         &mut self,
         key: &[u8],
-        kind: u8,
-        body: &[u8],
+        meta: &[u8],
+        blob: &[u8],
         xattr_bytes: u32,
-    ) -> io::Result<(usize, u32, Option<u32>, u32, bool)> {
-        let frame = encode_meta_record(key, kind, body, xattr_bytes)?;
-        if let Err(e) = self.maybe_compact_for_append(frame.len()) {
+    ) -> io::Result<(Option<u32>, u32, bool)> {
+        let frame_len = META_REC_HEADER_LEN + key.len() + meta.len() + blob.len();
+        if let Err(e) = self.maybe_compact_for_append(frame_len) {
             if e.raw_os_error() == Some(libc::ENOSPC) || e.kind() != io::ErrorKind::InvalidData {
                 debug!("overlay: metadata compaction failed: {e}");
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "degrade"));
             }
             return Err(e);
         }
-        let d = self.disk.as_mut().ok_or_else(|| invalid_meta("metadata disk backend missing"))?;
+        let d = self
+            .disk
+            .as_mut()
+            .ok_or_else(|| invalid_meta("metadata disk backend missing"))?;
         let hit = d.probe_key(key)?;
         let (old_off, old_xattr) = match hit.existing {
             Some(off) => {
                 let rec = d.parse_record_at(off)?;
-                if rec.kind == kind {
-                    (Some(off), rec.xattr_bytes)
-                } else if kind == META_REC_LIVE && rec.kind == META_REC_DEL {
-                    (None, 0)
-                } else if kind == META_REC_DEL && rec.kind == META_REC_LIVE {
-                    (Some(off), rec.xattr_bytes)
-                } else {
-                    return Err(invalid_meta("metadata key kind mismatch"));
+                match rec.kind {
+                    META_REC_LIVE => (Some(off), rec.xattr_bytes),
+                    META_REC_DEL => (None, 0),
+                    _ => return Err(invalid_meta("metadata live key maps to a tombstone")),
                 }
             }
             None => (None, 0),
         };
         let slot_used = hit.existing.is_some();
         let slot = hit.slot;
+        let start = if d.map.is_none() {
+            META_DATA_START
+        } else {
+            d.file_len
+        };
+        let frame = encode_live_frame(key, meta, blob, xattr_bytes, start)?;
         let off = d.append_record(&frame)?;
         d.write_slot(slot, off)?;
-        Ok((slot, off, old_off, old_xattr, slot_used))
+        Ok((old_off, old_xattr, slot_used))
     }
 
     fn degrade_put_override(
@@ -3896,11 +4392,12 @@ impl MetaStore {
         if xb > MAX_XATTR_BYTES {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
-        let body = {
-            let mut b = Vec::new();
-            encode_override_body(&mut b, ov);
-            b
-        };
+        let mut meta = Vec::new();
+        encode_override_meta(&mut meta, ov);
+        let (xattr_blob, blob_bytes) = encode_xattr_blob(ov);
+        if blob_bytes != xb {
+            return Err(invalid_meta("metadata xattr encoding mismatch"));
+        }
         if self.mem.is_some() {
             let Some(mem) = self.mem.as_mut() else {
                 return Ok(());
@@ -3991,11 +4488,14 @@ impl MetaStore {
                     }
                 }
             }
-            let appended = self.append_checked(rel, META_REC_LIVE, &body, xb as u32);
+            let appended = self.append_live_checked(
+                rel,
+                &meta,
+                &xattr_blob,
+                xb as u32,
+            );
             let (old_off, old_xattr, slot_used) = match appended {
-                Ok((_slot, _off, old_off, old_xattr, slot_used)) => {
-                    (old_off, old_xattr, slot_used)
-                }
+                Ok(values) => values,
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(e),
                 Err(e) => {
                     debug!("overlay: metadata write failed: {e}");
@@ -4038,6 +4538,361 @@ impl MetaStore {
                     debug!("overlay: metadata header write failed: {e}");
                     return self.degrade_put_override(rel, ov, xb);
                 }
+            }
+        }
+    }
+
+    fn xattr_state(&self, rel: &[u8], name: &[u8]) -> io::Result<XattrState> {
+        if let Some(mem) = self.mem.as_ref() {
+            if let Some(ov) = mem.overrides.get(rel) {
+                if let Some(value) = ov.xattrs.get(name) {
+                    return Ok(XattrState::Present(xattr_entry_bytes(name, value)));
+                }
+                if ov.xattr_removed.contains(name) {
+                    return Ok(XattrState::Masked);
+                }
+            }
+            return Ok(XattrState::Absent);
+        }
+        let Some(d) = self.disk.as_ref() else {
+            return Ok(XattrState::Absent);
+        };
+        let Some((off, _)) = d.record_at_visible(rel)? else {
+            return Ok(XattrState::Absent);
+        };
+        let rec = d.parse_record_at(off)?;
+        if rec.xattr_len == 0 {
+            return Ok(XattrState::Absent);
+        }
+        Ok(d.xattr_state_at(rec.xattr_off, rec.xattr_len, rec.xattr_crc, name, 0)?
+            .0)
+    }
+
+    fn apply_xattr_mem(&mut self, rel: &[u8], op: &XattrOp) -> io::Result<()> {
+        let Some(mem) = self.mem.as_mut() else {
+            return Err(invalid_meta("metadata memory backend missing"));
+        };
+        let name = op.name();
+        let old_entry = mem
+            .overrides
+            .get(rel)
+            .map(|ov| {
+                if let Some(value) = ov.xattrs.get(name) {
+                    xattr_entry_bytes(name, value)
+                } else if ov.xattr_removed.contains(name) {
+                    name.len().saturating_add(4)
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0);
+        let new_entry = op.new_entry_bytes();
+        let total = mem
+            .xattr_bytes
+            .saturating_sub(old_entry)
+            .saturating_add(new_entry);
+        if total > MAX_XATTR_BYTES {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        let ov = mem.overrides.entry(rel.to_vec()).or_default();
+        op.apply(&mut ov.xattrs, &mut ov.xattr_removed);
+        mem.xattr_bytes = total;
+        Ok(())
+    }
+
+    fn degrade_update_xattr(&mut self, rel: &[u8], op: &XattrOp) -> io::Result<()> {
+        self.degrade_to_memory()?;
+        self.apply_xattr_mem(rel, op)
+    }
+
+    fn update_xattr(&mut self, rel: &[u8], op: XattrOp) -> io::Result<()> {
+        if !valid_meta_path(rel) {
+            return Err(einval());
+        }
+        let name = op.name().to_vec();
+        if !valid_meta_xattr_name(&name) {
+            return Err(io::Error::from_raw_os_error(libc::E2BIG));
+        }
+        if let XattrOp::Set(_, value) = &op {
+            if value.len() > MAX_XATTR_VALUE {
+                return Err(io::Error::from_raw_os_error(libc::E2BIG));
+            }
+        }
+        if self.mem.is_some() {
+            return self.apply_xattr_mem(rel, &op);
+        }
+        let patch_len = 15usize
+            + 4
+            + name.len()
+            + match &op {
+                XattrOp::Set(_, value) => 4 + value.len(),
+                _ => 0,
+            };
+        let worst_len = META_REC_HEADER_LEN + rel.len() + 8192 + patch_len;
+        if let Err(e) = self.maybe_compact_for_append(worst_len) {
+            if e.kind() == io::ErrorKind::InvalidData {
+                return Err(e);
+            }
+            debug!("overlay: metadata compaction failed: {e}");
+            return self.degrade_update_xattr(rel, &op);
+        }
+        let current = {
+            let d = self
+                .disk
+                .as_ref()
+                .ok_or_else(|| invalid_meta("metadata disk backend missing"))?;
+            if d.map.is_none() {
+                None
+            } else {
+                match d.probe_key(rel)?.existing {
+                    Some(off) => {
+                        let rec = d.parse_record_at(off)?;
+                        match rec.kind {
+                            META_REC_LIVE => Some((
+                                rec.meta.to_vec(),
+                                rec.xattr_off,
+                                rec.xattr_len,
+                                rec.xattr_crc,
+                                rec.xattr_bytes,
+                                d.xattr_bytes,
+                            )),
+                            META_REC_DEL => None,
+                            _ => {
+                                return Err(invalid_meta(
+                                    "metadata live key maps to a tombstone",
+                                ));
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            }
+        };
+        let Some((meta, xoff, xlen, xcrc, old_xb, global_xb)) = current else {
+            let mut ov = Override::default();
+            op.apply(&mut ov.xattrs, &mut ov.xattr_removed);
+            return self.put_override(rel, &ov);
+        };
+        let (state, depth) = {
+            let d = self
+                .disk
+                .as_ref()
+                .ok_or_else(|| invalid_meta("metadata disk backend missing"))?;
+            if xlen == 0 {
+                (XattrState::Absent, 0)
+            } else {
+                d.xattr_state_at(xoff, xlen, xcrc, &name, 0)?
+            }
+        };
+        let old_entry = old_entry_bytes(state, &name);
+        let new_entry = op.new_entry_bytes();
+        let new_xb_signed = old_xb as i64 - old_entry as i64 + new_entry as i64;
+        if new_xb_signed < 0 || new_xb_signed > MAX_XATTR_BYTES as i64 {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        let new_xb = new_xb_signed as u32;
+        let new_global = global_xb
+            .saturating_sub(old_xb as u64)
+            .saturating_add(new_xb as u64);
+        if new_global > MAX_XATTR_BYTES as u64 {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        if depth >= MAX_XATTR_PATCH_DEPTH {
+            let mut ov = self.get_override(rel)?.unwrap_or_default();
+            op.apply(&mut ov.xattrs, &mut ov.xattr_removed);
+            return self.put_override(rel, &ov);
+        }
+        let mut blob = Vec::with_capacity(patch_len);
+        blob.push(XATTR_BLOB_PATCH);
+        if xlen == 0 {
+            put_u32(&mut blob, 0);
+            put_u32(&mut blob, 0);
+            put_u32(&mut blob, 0);
+        } else {
+            put_u32(&mut blob, xoff);
+            put_u32(&mut blob, xlen);
+            put_u32(&mut blob, xcrc);
+        }
+        blob.push(depth + 1);
+        match &op {
+            XattrOp::Set(name, value) => {
+                blob.push(XATTR_OP_SET);
+                put_bytes(&mut blob, name);
+                put_bytes(&mut blob, value);
+            }
+            XattrOp::Mask(name) => {
+                blob.push(XATTR_OP_MASK);
+                put_bytes(&mut blob, name);
+            }
+            XattrOp::Forget(name) => {
+                blob.push(XATTR_OP_FORGET);
+                put_bytes(&mut blob, name);
+            }
+        }
+        let appended = self.append_live_checked(rel, &meta, &blob, new_xb);
+        let (old_off, old_xattr, slot_used) = match appended {
+            Ok(values) => values,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(e),
+            Err(e) => {
+                debug!("overlay: metadata xattr write failed: {e}");
+                return self.degrade_update_xattr(rel, &op);
+            }
+        };
+        let stats = (|| -> io::Result<()> {
+            let d = self
+                .disk
+                .as_mut()
+                .ok_or_else(|| invalid_meta("metadata disk backend missing"))?;
+            let old_existed = old_off.is_some();
+            if !old_existed {
+                d.live_records = d.live_records.saturating_add(1);
+            }
+            if !slot_used {
+                d.used_slots = d.used_slots.saturating_add(1);
+            }
+            d.xattr_bytes = d
+                .xattr_bytes
+                .saturating_sub(old_xattr as u64)
+                .saturating_add(new_xb as u64);
+            let changed = !old_existed
+                || !slot_used
+                || old_xattr != new_xb
+                || new_global != d.xattr_bytes;
+            if changed {
+                d.persist_header()?;
+            }
+            Ok(())
+        })();
+        match stats {
+            Ok(()) => {
+                self.maybe_compact_after_append();
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(e),
+            Err(e) => {
+                debug!("overlay: metadata xattr header write failed: {e}");
+                self.degrade_update_xattr(rel, &op)
+            }
+        }
+    }
+
+    fn degrade_update_meta(&mut self, rel: &[u8], fields: &MetaFields) -> io::Result<()> {
+        self.degrade_to_memory()?;
+        let Some(mem) = self.mem.as_mut() else {
+            return Err(invalid_meta("metadata backing missing"));
+        };
+        let ov = mem.overrides.entry(rel.to_vec()).or_default();
+        ov.uid = fields.uid;
+        ov.gid = fields.gid;
+        ov.mode = fields.mode;
+        ov.redirect = fields.redirect.clone();
+        Ok(())
+    }
+
+    fn update_meta_fields(
+        &mut self,
+        rel: &[u8],
+        f: impl FnOnce(&mut MetaFields),
+    ) -> io::Result<()> {
+        if !valid_meta_path(rel) {
+            return Err(einval());
+        }
+        if let Some(mem) = self.mem.as_mut() {
+            let ov = mem.overrides.entry(rel.to_vec()).or_default();
+            let mut fields = MetaFields {
+                uid: ov.uid,
+                gid: ov.gid,
+                mode: ov.mode,
+                redirect: ov.redirect.clone(),
+            };
+            f(&mut fields);
+            ov.uid = fields.uid;
+            ov.gid = fields.gid;
+            ov.mode = fields.mode;
+            ov.redirect = fields.redirect;
+            return Ok(());
+        }
+        let mut fields = self.get_meta(rel)?.unwrap_or_default();
+        f(&mut fields);
+        let mut meta = Vec::new();
+        encode_meta_fields(&mut meta, &fields);
+        let record_len = META_REC_HEADER_LEN + rel.len() + meta.len();
+        if let Err(e) = self.maybe_compact_for_append(record_len) {
+            if e.kind() == io::ErrorKind::InvalidData {
+                return Err(e);
+            }
+            debug!("overlay: metadata compaction failed: {e}");
+            return self.degrade_update_meta(rel, &fields);
+        }
+        let (slot, slot_used, old_exists, xattr_off, xattr_len, xattr_crc, xattr_bytes) = {
+            let d = self
+                .disk
+                .as_ref()
+                .ok_or_else(|| invalid_meta("metadata disk backend missing"))?;
+            if d.map.is_none() {
+                let slot = (meta_hash(rel, d.seed) as usize) & (META_TABLE_SLOTS - 1);
+                (slot, false, false, 0, 0, 0, 0)
+            } else {
+                let hit = d.probe_key(rel)?;
+                match hit.existing {
+                    Some(off) => {
+                        let rec = d.parse_record_at(off)?;
+                        match rec.kind {
+                            META_REC_LIVE => (
+                                hit.slot,
+                                true,
+                                true,
+                                rec.xattr_off,
+                                rec.xattr_len,
+                                rec.xattr_crc,
+                                rec.xattr_bytes,
+                            ),
+                            META_REC_DEL => (hit.slot, true, false, 0, 0, 0, 0),
+                            _ => {
+                                return Err(invalid_meta(
+                                    "metadata live key maps to a tombstone",
+                                ));
+                            }
+                        }
+                    }
+                    None => (hit.slot, false, false, 0, 0, 0, 0),
+                }
+            }
+        };
+        let frame =
+            encode_live_record_at(rel, &meta, xattr_off, xattr_len, xattr_crc, xattr_bytes)?;
+        let result = (|| -> io::Result<()> {
+            let d = self
+                .disk
+                .as_mut()
+                .ok_or_else(|| invalid_meta("metadata disk backend missing"))?;
+            let off = d.append_record(&frame)?;
+            d.write_slot(slot, off)?;
+            if !old_exists {
+                d.live_records = d.live_records.saturating_add(1);
+            }
+            if !slot_used {
+                d.used_slots = d.used_slots.saturating_add(1);
+            }
+            let mut changed = !old_exists || !slot_used;
+            if fields.redirect.is_some() && d.flags & META_HDR_FLAG_REDIRECTS == 0 {
+                d.flags |= META_HDR_FLAG_REDIRECTS;
+                changed = true;
+            }
+            if changed {
+                d.persist_header()?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.maybe_compact_after_append();
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(e),
+            Err(e) => {
+                debug!("overlay: metadata field update failed: {e}");
+                self.degrade_update_meta(rel, &fields)
             }
         }
     }
@@ -4274,6 +5129,13 @@ impl MetaStore {
     }
 
     fn compact(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_compaction {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected metadata compaction failure",
+            ));
+        }
         if self.mem.is_some() {
             return Ok(());
         }
@@ -4288,18 +5150,22 @@ impl MetaStore {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
         visible.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut records: Vec<Vec<u8>> = Vec::with_capacity(visible.len());
+        let mut entries: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, u32)> =
+            Vec::with_capacity(visible.len());
         let mut live_bytes = 0u64;
         for (path, ov) in &visible {
-            let mut body = Vec::new();
-            encode_override_body(&mut body, ov);
-            let xb = override_xattr_bytes(ov);
-            let rec = encode_meta_record(path, META_REC_LIVE, &body, xb as u32)?;
-            live_bytes = live_bytes.saturating_add(rec.len() as u64);
+            let mut meta = Vec::new();
+            encode_override_meta(&mut meta, ov);
+            let (blob, xb) = encode_xattr_blob(ov);
+            if xb != override_xattr_bytes(ov) {
+                return Err(invalid_meta("metadata xattr encoding mismatch"));
+            }
+            let rec_len = META_REC_HEADER_LEN + path.len() + meta.len() + blob.len();
+            live_bytes = live_bytes.saturating_add(rec_len as u64);
             if live_bytes > MAX_SNAPSHOT_BYTES {
                 return Err(io::Error::from_raw_os_error(libc::ENOSPC));
             }
-            records.push(rec);
+            entries.push((path.clone(), meta, blob, xb as u32));
         }
         let tmp = open_in_root(
             &self.upper,
@@ -4333,10 +5199,9 @@ impl MetaStore {
             let mut table = vec![0u8; META_TABLE_BYTES];
             let mut off = META_DATA_START;
             let mut w = &tmp;
-            for rec in &records {
-                let key_len = u16::from_le_bytes([rec[6], rec[7]]) as usize;
-                let key = &rec[META_REC_HEADER_LEN..META_REC_HEADER_LEN + key_len];
-                let hash = meta_hash(key, seed);
+            for (path, meta, blob, xb) in &entries {
+                let frame = encode_live_frame(path, meta, blob, *xb, off)?;
+                let hash = meta_hash(path, seed);
                 let mut idx = (hash as usize) & (META_TABLE_SLOTS - 1);
                 while u32::from_le_bytes([
                     table[idx * 4],
@@ -4348,9 +5213,9 @@ impl MetaStore {
                     idx = (idx + 1) & (META_TABLE_SLOTS - 1);
                 }
                 table[idx * 4..idx * 4 + 4].copy_from_slice(&(off as u32).to_le_bytes());
-                w.write_all(rec)?;
+                w.write_all(&frame)?;
                 off = off
-                    .checked_add(rec.len() as u64)
+                    .checked_add(frame.len() as u64)
                     .ok_or_else(|| invalid_meta("metadata size overflow"))?;
             }
             let mut flags = 0u32;
@@ -4360,12 +5225,13 @@ impl MetaStore {
             let header = encode_meta_header(&MetaHeader {
                 seed,
                 gen,
-                live_records: records.len() as u32,
+                live_records: entries.len() as u32,
                 tombstones: 0,
                 xattr_bytes: xattr_total,
                 compacted_len: off,
                 flags,
-                used_slots: records.len() as u32,
+                used_slots: entries.len() as u32,
+                format_version: META_FORMAT_VERSION,
             });
             write_file_at(&tmp, META_HDR_A_OFF, &header)?;
             write_file_at(&tmp, META_HDR_B_OFF, &header)?;
@@ -4395,6 +5261,7 @@ impl MetaStore {
         self.disk = Some(new_disk);
         Ok(())
     }
+
 }
 
 fn reply_xattr(value: &[u8], size: u32) -> io::Result<GetxattrReply> {
