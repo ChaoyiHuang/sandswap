@@ -77,6 +77,11 @@ chmod 755 "$TEMPLATE_DIR/app/v1/usr/bin/static-busybox"
 ln -sf static-busybox "$TEMPLATE_DIR/app/v1/usr/bin/echo"
 gcc -static -O2 -Wall -o "$TEMPLATE_DIR/app/v1/usr/bin/ovl-metadata" \
     "$ROOT/e2e/overlay-rw-metadata.c"
+mkdir -p "$TEMPLATE_DIR/app/v1/ovl-merged"
+# The shared template tree may pass setgid on to new subdirectories.
+chmod 00755 "$TEMPLATE_DIR/app/v1/ovl-merged"
+echo "lower" > "$TEMPLATE_DIR/app/v1/ovl-merged/lower"
+echo "prefix" > "$TEMPLATE_DIR/app/v1/ovl-merged/shorten"
 echo "lower" > "$TEMPLATE_DIR/app/v1/etc/ovl-truncate"
 chmod 0644 "$TEMPLATE_DIR/app/v1/etc/ovl-truncate"
 if [[ -x /tmp/ovlprobe ]]; then

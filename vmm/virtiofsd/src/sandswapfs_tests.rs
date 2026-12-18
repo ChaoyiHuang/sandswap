@@ -1581,10 +1581,12 @@ fn copy_fd_fallback_copies_bytes() {
         .write(true)
         .open(&dst_path)
         .unwrap();
-    super::copy_fd_fallback(&src, &dst_file).unwrap();
+    super::copy_fd_fallback(&src, &dst_file, 70001).unwrap();
+    assert_eq!(std::fs::read(&dst_path).unwrap(), &payload[..70001]);
+    super::copy_fd_fallback(&src, &dst_file, u64::MAX).unwrap();
     assert_eq!(std::fs::read(&dst_path).unwrap(), payload);
     // Calling again at EOF is a harmless no-op.
-    super::copy_fd_fallback(&src, &dst_file).unwrap();
+    super::copy_fd_fallback(&src, &dst_file, u64::MAX).unwrap();
     assert_eq!(std::fs::read(&dst_path).unwrap(), payload);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -2956,6 +2958,164 @@ fn merged_move_into_opaque_parent_keeps_origin_and_hides_destination() {
         ov.lookup(dir.inode, b"upper").unwrap();
         let parent = root_lookup(&mut ov, b"opaque").unwrap().inode;
         expect_errno(ov.lookup(parent, b"moved"), libc::ENOENT);
+        std::fs::remove_dir_all(vol).unwrap();
+    }
+}
+
+thread_local! {
+    static COPY_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+// Count actual bytes in both copy paths. Stop at the first unexpected
+// chunk so a regression never materializes a multi-GiB sparse test file.
+pub(super) fn charge_copy(bytes: u64) {
+    COPY_BUDGET.with(|budget| {
+        if let Some(left) = budget.get() {
+            budget.set(Some(
+                left.checked_sub(bytes).expect("unexpected copy-up data"),
+            ));
+        }
+    });
+}
+
+#[test]
+fn lower_combined_setattr_zero_skips_all_data_and_persists_fields() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for change in [
+        SetattrValid::MODE,
+        SetattrValid::UID | SetattrValid::GID,
+        SetattrValid::MODE | SetattrValid::MTIME | SetattrValid::ATIME,
+    ] {
+        let (vol, mut ov) = fixture();
+        let lower = vol.join("rootfs/etc/hosts");
+        let size = 10u64 << 30;
+        File::options()
+            .write(true)
+            .open(&lower)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        std::fs::set_permissions(&lower, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let etc = root_lookup(&mut ov, b"etc").unwrap();
+        let file = ov.lookup(etc.inode, b"hosts").unwrap();
+        let mut attr = file.attr;
+        attr.st_size = 0;
+        attr.st_mode = 0o600;
+        attr.st_uid = 17;
+        attr.st_gid = 30;
+        attr.st_mtime = 123456;
+        attr.st_atime = 654321;
+        COPY_BUDGET.with(|b| b.set(Some(0)));
+        let result = ov.setattr(file.inode, attr, None, SetattrValid::SIZE | change);
+        COPY_BUDGET.with(|b| assert_eq!(b.replace(None), Some(0)));
+        let st = result.unwrap().0;
+        let fields = ov.overrides.get(b"etc/hosts").unwrap().unwrap();
+        let single = encode_meta_frame(&wal_meta(b"etc/hosts", fields));
+        assert_eq!(ov.meta_appended, single.len() as u64);
+        let mut fresh = Overlay::from_volume_dir(&vol).unwrap();
+        let dir = root_lookup(&mut fresh, b"etc").unwrap();
+        let reloaded = fresh.lookup(dir.inode, b"hosts").unwrap();
+        for st in [st, reloaded.attr] {
+            assert_eq!(st.st_size, 0);
+            if change.contains(SetattrValid::MODE) {
+                assert_eq!(st.st_mode & 0o7777, 0o600);
+            } else {
+                assert_eq!(st.st_mode & 0o7777, 0o644);
+                assert_eq!((st.st_uid, st.st_gid), (17, 30));
+            }
+            if change.contains(SetattrValid::MTIME) {
+                assert_eq!((st.st_mtime, st.st_atime), (123456, 654321));
+            }
+        }
+        assert_eq!(std::fs::metadata(lower).unwrap().len(), size);
+        std::fs::remove_dir_all(vol).unwrap();
+    }
+}
+
+#[test]
+fn lower_combined_setattr_refusals_leave_data_and_wal_unchanged() {
+    for failure in [libc::ENOSPC, libc::EBADF, libc::EINVAL] {
+        let (vol, mut ov) = fixture();
+        let path = vol.join("rootfs-upper/.sandswap-meta");
+        ov.record_override(b"etc", |o| o.uid = Some(77)).unwrap();
+        let dir = root_lookup(&mut ov, b"etc").unwrap().inode;
+        let file = ov.lookup(dir, b"hosts").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut attr = file.attr;
+        attr.st_size = 0;
+        attr.st_mode = 0o600;
+        attr.st_uid = 31;
+        let mut valid = SetattrValid::SIZE | SetattrValid::MODE | SetattrValid::UID;
+        match failure {
+            libc::ENOSPC => {
+                // Enough room to copy up the mode, but not the UID.
+                ov.overrides.usage.bytes =
+                    MAX_SNAPSHOT_BYTES as usize - (5 + b"etc/hosts".len() + 4);
+            }
+            libc::EBADF => ov.meta = File::open(&path).unwrap(),
+            _ => {
+                // Fail while setting the temporary file's timestamps after append.
+                valid |= SetattrValid::MTIME;
+                attr.st_mtime_nsec = 1_000_000_000;
+            }
+        }
+        let usage = ov.overrides.usage;
+        expect_errno(ov.setattr(file.inode, attr, None, valid), failure);
+        assert_eq!(ov.overrides.usage, usage);
+        assert!(!ov.inode(file.inode).unwrap().in_upper);
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        assert_eq!(
+            std::fs::read_dir(vol.join("rootfs-upper/etc"))
+                .unwrap()
+                .count(),
+            0
+        );
+        let mut fresh = Overlay::from_volume_dir(&vol).unwrap();
+        let dir = root_lookup(&mut fresh, b"etc").unwrap().inode;
+        let original = fresh.lookup(dir, b"hosts").unwrap();
+        assert_eq!(original.attr.st_uid, file.attr.st_uid);
+        assert_eq!(original.attr.st_mode, file.attr.st_mode);
+        let (h, _) = fresh
+            .open_file(original.inode, libc::O_RDONLY as u32)
+            .unwrap();
+        assert_eq!(
+            read_file(file_of(&fresh, h.unwrap())),
+            b"127.0.0.1 localhost\n"
+        );
+        std::fs::remove_dir_all(vol).unwrap();
+    }
+}
+
+#[test]
+fn lower_resize_copies_only_retained_bytes_and_zero_fills_growth() {
+    let data = b"127.0.0.1 localhost\n";
+    for size in [3, data.len() + 40] {
+        let (vol, mut ov) = fixture();
+        let dir = root_lookup(&mut ov, b"etc").unwrap().inode;
+        let entry = ov.lookup(dir, b"hosts").unwrap();
+        ov.record_override(b"etc/hosts", |o| o.mode = Some(0o400))
+            .unwrap();
+        let mut attr = entry.attr;
+        attr.st_size = size as i64;
+        attr.st_gid = 49;
+        COPY_BUDGET.with(|b| b.set(Some(size.min(data.len()) as u64)));
+        let result = ov.setattr(
+            entry.inode,
+            attr,
+            None,
+            SetattrValid::SIZE | SetattrValid::GID,
+        );
+        COPY_BUDGET.with(|b| assert_eq!(b.replace(None), Some(0)));
+        let st = result.unwrap().0;
+        assert_eq!((st.st_mode & 0o7777, st.st_gid), (0o400, 49));
+        let mut expected = data.to_vec();
+        expected.resize(size, 0);
+        assert_eq!(
+            std::fs::read(vol.join("rootfs-upper/etc/hosts")).unwrap(),
+            expected
+        );
+        assert_eq!(std::fs::read(vol.join("rootfs/etc/hosts")).unwrap(), data);
         std::fs::remove_dir_all(vol).unwrap();
     }
 }

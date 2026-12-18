@@ -1093,11 +1093,11 @@ impl Overlay {
         wal_meta(rel, &ov)
     }
 
-    fn copy_mode(&self, rel: &[u8], shown: u32, host: u32) -> io::Result<Vec<u8>> {
-        let mode = (shown != host & 0o7777
-            && !self.overrides.get(rel)?.is_some_and(|o| o.mode.is_some()))
-        .then_some(shown);
-        Ok(Self::create_meta(rel, mode, 0, 0))
+    fn copy_mode(&self, rel: &[u8], shown: u32, host: u32) -> io::Result<Option<u32>> {
+        Ok(
+            (shown != host & 0o7777 && !self.overrides.get(rel)?.is_some_and(|o| o.mode.is_some()))
+                .then_some(shown),
+        )
     }
 
     /// Repairs ignored by activation are deferred to the first append: cold
@@ -1542,18 +1542,28 @@ impl Overlay {
         self.ensure_upper_for_rel_at(rel, &lower_rel, false)
     }
 
+    // A path-based copy-up may precede the cached inode's refresh.
+    // Never replace an upper file or treat a failed stat as absence.
+    fn copy_up_source(&mut self, rel: &[u8], lower_rel: &[u8]) -> io::Result<Option<libc::stat64>> {
+        match stat_at(&self.upper, rel) {
+            Ok(_) => return Ok(None),
+            Err(e) if err_is(&e, libc::ENOENT) => {}
+            Err(e) => return Err(e),
+        }
+        let st = stat_at(&self.lower, lower_rel)?;
+        ensure_upper_dir(self, split_rel(rel)?.0)?;
+        Ok(Some(st))
+    }
+
     fn ensure_upper_for_rel_at(
         &mut self,
         rel: &[u8],
         lower_rel: &[u8],
         truncate: bool,
     ) -> io::Result<()> {
-        if stat_at(&self.upper, rel).is_ok() {
+        let Some(st) = self.copy_up_source(rel, lower_rel)? else {
             return Ok(());
-        }
-        let st = stat_at(&self.lower, lower_rel)?;
-        let (parent_rel, _) = split_rel(rel)?;
-        ensure_upper_dir(self, parent_rel)?;
+        };
         match st.st_mode & libc::S_IFMT {
             libc::S_IFLNK => {
                 let target = readlink_at(&self.lower, lower_rel)?;
@@ -1565,43 +1575,78 @@ impl Overlay {
                 // publishing them would leave partial state on failure.
                 let shown = st.st_mode & 0o7777;
                 let host = host_mode(shown, true);
-                let payload = self.copy_mode(rel, shown, host)?;
+                let mode = self.copy_mode(rel, shown, host)?;
+                let payload = Self::create_meta(rel, mode, 0, 0);
                 self.publish_entry(rel, &payload, true, |upper| {
                     make_upper_dir(upper, rel, host)
                 })?;
             }
-            libc::S_IFREG => {
-                let src = open_in_root(&self.lower, lower_rel, libc::O_RDONLY, None)?;
-                let shown = st.st_mode as u32 & 0o7777;
-                let want = host_mode(shown, false);
-                let payload = self.copy_mode(rel, shown, want)?;
-                self.publish_entry(rel, &payload, false, |upper| {
-                    let (tmp, dst) = reserve_temp(rel, |path| {
-                        open_in_root(
-                            upper,
-                            path,
-                            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-                            Some(0o660),
-                        )
-                    })?;
-                    let result = (|| {
-                        if !truncate {
-                            copy_fd(&src, &dst)?;
-                        }
-                        if unsafe { libc::fchmod(dst.as_raw_fd(), want) } < 0 {
-                            return Err(io::Error::last_os_error());
-                        }
-                        rename_at(upper, &tmp, rel, libc::RENAME_NOREPLACE)
-                    })();
-                    if result.is_err() {
-                        log_cleanup(unlink_at(upper, &tmp, 0));
-                    }
-                    result
-                })?;
-            }
+            libc::S_IFREG => self.copy_up_file(
+                rel,
+                lower_rel,
+                st.st_mode,
+                truncate.then_some(0),
+                Override::default(),
+                None,
+            )?,
             _ => return Err(eopnotsupp()),
         }
         Ok(())
+    }
+
+    // Price the final virtual fields once. Only publish the temporary
+    // inode after its data, host permissions and requested times are ready.
+    fn copy_up_file(
+        &mut self,
+        rel: &[u8],
+        lower_rel: &[u8],
+        lower_mode: u32,
+        size: Option<u64>,
+        mut fields: Override,
+        times: Option<[libc::timespec; 2]>,
+    ) -> io::Result<()> {
+        let shown = lower_mode & 0o7777;
+        let host = host_mode(shown, false);
+        if fields.mode.is_none() {
+            fields.mode = self.copy_mode(rel, shown, host)?;
+        }
+        let payload = wal_meta(rel, &fields);
+        let src = if size == Some(0) {
+            None
+        } else {
+            Some(open_in_root(&self.lower, lower_rel, libc::O_RDONLY, None)?)
+        };
+        self.publish_entry(rel, &payload, false, |upper| {
+            let (tmp, dst) = reserve_temp(rel, |path| {
+                open_in_root(
+                    upper,
+                    path,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+                    Some(0o660),
+                )
+            })?;
+            let result = (|| {
+                if let Some(src) = src {
+                    copy_fd(&src, &dst, size.unwrap_or(u64::MAX))?;
+                    if let Some(size) = size {
+                        dst.set_len(size)?;
+                    }
+                }
+                if unsafe { libc::fchmod(dst.as_raw_fd(), host) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if let Some(tv) = times {
+                    if unsafe { libc::futimens(dst.as_raw_fd(), tv.as_ptr()) } < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                rename_at(upper, &tmp, rel, libc::RENAME_NOREPLACE)
+            })();
+            if result.is_err() {
+                log_cleanup(unlink_at(upper, &tmp, 0));
+            }
+            result
+        })
     }
 
     fn attr_times(attr: &libc::stat64, valid: SetattrValid) -> [libc::timespec; 2] {
@@ -1705,15 +1750,45 @@ impl Overlay {
         if ino.deleted {
             return self.setattr_unlinked(inode, handle, &attr, valid, fields);
         }
-        let payload = if fields.uid.is_some() || fields.gid.is_some() || fields.mode.is_some() {
-            wal_meta(&ino.rel, &fields)
-        } else {
-            Vec::new()
-        };
-        if valid.contains(SetattrValid::SIZE) {
-            // Preserve the old data until both the copy-up and metadata
-            // reservation have succeeded, including O_TRUNC + chmod.
-            self.ensure_upper(inode, attr.st_size == 0 && payload.is_empty())?;
+        let times = valid
+            .intersects(
+                SetattrValid::ATIME
+                    | SetattrValid::MTIME
+                    | SetattrValid::ATIME_NOW
+                    | SetattrValid::MTIME_NOW,
+            )
+            .then(|| Self::attr_times(&attr, valid));
+        let resize = valid.contains(SetattrValid::SIZE);
+        if resize && attr.st_size < 0 {
+            return Err(einval());
+        }
+        if resize && !ino.in_upper {
+            if ino.kind == libc::S_IFDIR {
+                return Err(eisdir());
+            }
+            if ino.kind != libc::S_IFREG {
+                return Err(eopnotsupp());
+            }
+            let lower_rel = self.lower_path(&ino.rel)?;
+            if let Some(lower) = self.copy_up_source(&ino.rel, &lower_rel)? {
+                if lower.st_mode & libc::S_IFMT != libc::S_IFREG {
+                    return Err(io::Error::from_raw_os_error(libc::ESTALE));
+                }
+                self.copy_up_file(
+                    &ino.rel,
+                    &lower_rel,
+                    lower.st_mode,
+                    Some(attr.st_size as u64),
+                    fields,
+                    times,
+                )?;
+                self.inode_mut(inode)?.in_upper = true;
+                return self.getattr(inode, handle);
+            }
+            self.inode_mut(inode)?.in_upper = true;
+        }
+        let payload = wal_meta(&ino.rel, &fields);
+        if resize {
             self.with_meta(&payload, |upper| {
                 let f = open_in_root(upper, &ino.rel, libc::O_WRONLY | libc::O_NOFOLLOW, None)?;
                 if unsafe { libc::ftruncate(f.as_raw_fd(), attr.st_size) } < 0 {
@@ -1724,14 +1799,7 @@ impl Overlay {
         } else if !payload.is_empty() {
             self.with_meta(&payload, |_| Ok(()))?;
         }
-        if valid.intersects(
-            SetattrValid::ATIME
-                | SetattrValid::MTIME
-                | SetattrValid::ATIME_NOW
-                | SetattrValid::MTIME_NOW,
-        ) && self.live_inode(inode)?.in_upper
-        {
-            let tv = Self::attr_times(&attr, valid);
+        if let Some(tv) = times.filter(|_| ino.in_upper || resize) {
             let (dir, name) = open_parent(&self.upper, &ino.rel)?;
             if unsafe {
                 libc::utimensat(
@@ -2628,8 +2696,8 @@ fn reserve_temp<T>(
     Err(io::Error::from_raw_os_error(libc::EEXIST))
 }
 
-fn copy_fd(src: &File, dst: &File) -> io::Result<()> {
-    loop {
+fn copy_fd(src: &File, dst: &File, mut remaining: u64) -> io::Result<()> {
+    while remaining != 0 {
         let n = unsafe {
             libc::syscall(
                 libc::SYS_copy_file_range,
@@ -2637,7 +2705,7 @@ fn copy_fd(src: &File, dst: &File) -> io::Result<()> {
                 std::ptr::null_mut::<u64>(),
                 dst.as_raw_fd(),
                 std::ptr::null_mut::<u64>(),
-                1 << 20,
+                remaining.min(1 << 20) as usize,
                 0u32,
             )
         };
@@ -2650,7 +2718,7 @@ fn copy_fd(src: &File, dst: &File) -> io::Result<()> {
                     | Some(libc::EINVAL)
                     | Some(libc::EOPNOTSUPP)
             ) {
-                return copy_fd_fallback(src, dst);
+                return copy_fd_fallback(src, dst, remaining);
             }
             if e.raw_os_error() == Some(libc::EINTR) {
                 continue;
@@ -2660,7 +2728,11 @@ fn copy_fd(src: &File, dst: &File) -> io::Result<()> {
         if n == 0 {
             return Ok(());
         }
+        remaining -= n as u64;
+        #[cfg(test)]
+        tests::charge_copy(n as u64);
     }
+    Ok(())
 }
 
 /// Copy the remaining bytes with plain read/write (no pread64/pwrite64), so
@@ -2668,7 +2740,8 @@ fn copy_fd(src: &File, dst: &File) -> io::Result<()> {
 /// syscalls. Both fds are opened at offset 0 and copy_file_range either
 /// copied nothing (the fallback triggers on its first call) or advanced both
 /// offsets together before failing.
-fn copy_fd_fallback(mut src: &File, mut dst: &File) -> io::Result<()> {
+fn copy_fd_fallback(src: &File, mut dst: &File, remaining: u64) -> io::Result<()> {
+    let mut src = src.take(remaining);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = match src.read(&mut buf) {
@@ -2678,6 +2751,8 @@ fn copy_fd_fallback(mut src: &File, mut dst: &File) -> io::Result<()> {
             Err(e) => return Err(e),
         };
         dst.write_all(&buf[..n])?;
+        #[cfg(test)]
+        tests::charge_copy(n as u64);
     }
 }
 
@@ -3049,6 +3124,9 @@ fn decode_snapshot_entry(
 }
 
 fn wal_meta(rel: &[u8], ov: &Override) -> Vec<u8> {
+    if ov.mode.is_none() && ov.uid.is_none() && ov.gid.is_none() {
+        return Vec::new();
+    }
     let mut payload = Vec::new();
     payload.push(WAL_SET_META);
     encode_meta_fields(&mut payload, rel, ov);

@@ -45,6 +45,15 @@ static void write_metadata(void)
     int fd = open(lower, O_CREAT | O_TRUNC | O_WRONLY, 0666);
     CHECK(fd >= 0 && close(fd) == 0);
 
+    // Truncating a lower file materializes its parent as a merged
+    // directory. Moving it into a new opaque parent must keep its origin.
+    CHECK(truncate("/ovl-merged/shorten", 3) == 0);
+    struct stat st;
+    CHECK(stat("/ovl-merged", &st) == 0);
+    CHECK((st.st_mode & 07777) == 0755);
+    CHECK(mkdir("/ovl-parent", 0755) == 0);
+    CHECK(rename("/ovl-merged", "/ovl-parent/moved") == 0);
+
     CHECK(mkdir("/ovl-before", 0700) == 0);
     const char *src = "/ovl-before/file";
     fd = open(src, O_CREAT | O_EXCL | O_WRONLY, 0600);
@@ -76,6 +85,14 @@ static void verify_metadata(void)
     struct stat st;
     CHECK(stat(lower, &st) == 0 && st.st_size == 0);
     CHECK((st.st_mode & 07777) == 0600 && st.st_uid == 0 && st.st_gid == 1234);
+    CHECK(stat("/ovl-merged", &st) == -1 && errno == ENOENT);
+    CHECK(stat("/ovl-parent/moved", &st) == 0);
+    CHECK((st.st_mode & 07777) == 0755);
+    CHECK(stat("/ovl-parent/moved/lower", &st) == 0 && st.st_size == 6);
+    int fd = open("/ovl-parent/moved/shorten", O_RDONLY);
+    char prefix[4];
+    CHECK(fd >= 0 && read(fd, prefix, sizeof(prefix)) == 3);
+    CHECK(memcmp(prefix, "pre", 3) == 0 && close(fd) == 0);
     CHECK(stat("/ovl-before", &st) == -1 && errno == ENOENT);
     CHECK(stat(moved, &st) == 0 && (st.st_mode & 07777) == 0640);
     char data[32768];
