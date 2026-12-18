@@ -1369,11 +1369,7 @@ impl Overlay {
         if stat_at(&self.upper, &rel).is_ok() {
             return Ok(true);
         }
-        if self.is_opaque(parent_rel) || self.has_whiteout(parent_rel, name) {
-            return Ok(false);
-        }
-        let lower_rel = self.lower_path(&rel)?;
-        Ok(stat_at(&self.lower, &lower_rel).is_ok())
+        Ok(self.visible_lower(parent_rel, name)?.is_some())
     }
 
     fn is_opaque(&self, rel: &[u8]) -> bool {
@@ -1381,23 +1377,48 @@ impl Overlay {
         stat_at(&self.upper, &p).is_ok()
     }
 
-    // An upper object may cover a lower object of a different type. Only
-    // visible lower objects participate in merging or need a new whiteout.
-    fn visible_lower(
-        &self,
-        parent: &[u8],
-        name: &[u8],
-        rel: &[u8],
-    ) -> io::Result<Option<libc::stat64>> {
-        if self.is_opaque(parent) || self.has_whiteout(parent, name) {
-            return Ok(None);
-        }
-        let path = self.lower_path(rel)?;
-        match stat_at(&self.lower, &path) {
+    fn lower_stat(&self, path: &[u8]) -> io::Result<Option<libc::stat64>> {
+        match stat_at(&self.lower, path) {
             Ok(st) => Ok(Some(st)),
             Err(e) if err_is(&e, libc::ENOENT) || err_is(&e, libc::ENOTDIR) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    // The entry that would reappear if the upper name went away. A
+    // redirect belongs to the moving directory, never to its old name.
+    fn visible_lower(&self, parent: &[u8], name: &[u8]) -> io::Result<Option<libc::stat64>> {
+        if self.is_opaque(parent) || self.has_whiteout(parent, name) {
+            return Ok(None);
+        }
+        self.lower_stat(&join_rel(&self.lower_path(parent)?, name))
+    }
+
+    // An opaque parent masks its own lower children. A directory moved
+    // into it retains its explicit origin, but never inherits the lower
+    // directory at the destination. Whiteouts and the directory's own
+    // opaque marker still take precedence.
+    fn merged_dir_lower(
+        &self,
+        rel: &[u8],
+        opaque: bool,
+    ) -> io::Result<Option<(Vec<u8>, libc::stat64)>> {
+        if opaque {
+            return Ok(None);
+        }
+        let (parent, name) = split_rel(rel)?;
+        if self.has_whiteout(parent, name) {
+            return Ok(None);
+        }
+        let path = match self.overrides.get(rel)?.and_then(|o| o.redirect.as_ref()) {
+            Some(origin) => origin.clone(),
+            None if self.is_opaque(parent) => return Ok(None),
+            None => join_rel(&self.lower_path(parent)?, name),
+        };
+        Ok(self
+            .lower_stat(&path)?
+            .filter(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR)
+            .map(|st| (path, st)))
     }
 
     fn lookup(&mut self, parent: u64, name: &[u8]) -> io::Result<Entry> {
@@ -1407,21 +1428,18 @@ impl Overlay {
         let parent_rel = self.live_inode(parent)?.rel.clone();
         let rel = join_rel(&parent_rel, name);
         let up = stat_at(&self.upper, &rel).ok();
-        let up_ok = up.is_some();
-        let low = self.visible_lower(&parent_rel, name, &rel)?;
-        let st = match up {
-            Some(st) => st,
-            None => match low {
-                Some(st) => st,
-                None => return Err(enoent()),
-            },
+        let upper_dir = up.is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR);
+        let opaque = upper_dir && self.is_opaque(&rel);
+        let low = if upper_dir {
+            self.merged_dir_lower(&rel, opaque)?.map(|(_, st)| st)
+        } else {
+            self.visible_lower(&parent_rel, name)?
         };
-        let kind = st.st_mode & libc::S_IFMT;
-        let opaque = kind == libc::S_IFDIR && up_ok && self.is_opaque(&rel);
-        let id = self.inode_for(&rel, kind, up_ok, low.is_some(), opaque)?;
-        let mut attr = st;
-        if kind == libc::S_IFDIR && up_ok && !opaque {
-            if let Some(base) = low.filter(|s| s.st_mode & libc::S_IFMT == libc::S_IFDIR) {
+        let mut attr = up.or(low).ok_or_else(enoent)?;
+        let kind = attr.st_mode & libc::S_IFMT;
+        let id = self.inode_for(&rel, kind, up.is_some(), low.is_some(), opaque)?;
+        if upper_dir {
+            if let Some(base) = low {
                 attr.st_mode = base.st_mode;
             }
         }
@@ -1443,13 +1461,11 @@ impl Overlay {
         if ino.in_upper {
             if let Ok(mut st) = stat_at(&self.upper, &ino.rel) {
                 if ino.kind == libc::S_IFDIR && ino.in_lower && !ino.opaque {
-                    match stat_at(&self.lower, &self.lower_path(&ino.rel)?) {
-                        Ok(lower) if lower.st_mode & libc::S_IFMT == libc::S_IFDIR => {
-                            st.st_mode = lower.st_mode;
-                        }
-                        Ok(_) => {}
-                        Err(e) if err_is(&e, libc::ENOENT) || err_is(&e, libc::ENOTDIR) => {}
-                        Err(e) => return Err(e),
+                    if let Some(lower) = self
+                        .lower_stat(&self.lower_path(&ino.rel)?)?
+                        .filter(|lower| lower.st_mode & libc::S_IFMT == libc::S_IFDIR)
+                    {
+                        st.st_mode = lower.st_mode;
                     }
                 }
                 return Ok(st);
@@ -1961,7 +1977,7 @@ impl Overlay {
         let parent_rel = self.live_inode(parent)?.rel.clone();
         let rel = join_rel(&parent_rel, name);
         let up = stat_at(&self.upper, &rel).ok();
-        let low = self.visible_lower(&parent_rel, name, &rel)?;
+        let low = self.visible_lower(&parent_rel, name)?;
         if let Some(st) = up.as_ref().or(low.as_ref()) {
             if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
                 return Err(eisdir());
@@ -1992,8 +2008,7 @@ impl Overlay {
                 return Ok(true);
             }
         }
-        if !self.is_opaque(rel) {
-            let lower_rel = self.lower_path(rel)?;
+        if let Some((lower_rel, _)) = self.merged_dir_lower(rel, self.is_opaque(rel))? {
             if let Some(entries) = open_dir_stream(&self.lower, &lower_rel)? {
                 for (name, _) in entries {
                     if is_internal_name(&name) || self.has_whiteout(rel, &name) {
@@ -2013,7 +2028,7 @@ impl Overlay {
         let parent_rel = self.live_inode(parent)?.rel.clone();
         let rel = join_rel(&parent_rel, name);
         let up = stat_at(&self.upper, &rel).ok();
-        let low = self.visible_lower(&parent_rel, name, &rel)?;
+        let low = self.visible_lower(&parent_rel, name)?;
         if up.is_none() && low.is_none() {
             return Err(enoent());
         }
@@ -2061,11 +2076,11 @@ impl Overlay {
         let old_rel = join_rel(&old_parent, oldname);
         let new_rel = join_rel(&new_parent, newname);
         let old_up = stat_at(&self.upper, &old_rel).ok();
-        let old_low = self.visible_lower(&old_parent, oldname, &old_rel)?;
+        let old_low = self.visible_lower(&old_parent, oldname)?;
         let source = old_up.or(old_low).ok_or_else(enoent)?;
         let old_is_dir = source.st_mode & libc::S_IFMT == libc::S_IFDIR;
         let new_up = stat_at(&self.upper, &new_rel).ok();
-        let new_low = self.visible_lower(&new_parent, newname, &new_rel)?;
+        let new_low = self.visible_lower(&new_parent, newname)?;
         if let Some(dst) = new_up.or(new_low) {
             if flags & libc::RENAME_NOREPLACE != 0 {
                 return Err(io::Error::from_raw_os_error(libc::EEXIST));
@@ -2098,9 +2113,12 @@ impl Overlay {
         // An opaque directory must still whiteout its old name, but it
         // does not inherit a redirect to the directory it replaced.
         let opaque = old_is_dir && self.is_opaque(&old_rel);
-        let lower_dir = old_low.filter(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR);
-        let redirect = if old_is_dir && !opaque && lower_dir.is_some() {
-            self.lower_path(&old_rel)?
+        let redirect = if old_is_dir {
+            // A second move carries the first origin even when old_low
+            // is absent or masked by the old parent.
+            self.merged_dir_lower(&old_rel, opaque)?
+                .map(|(path, _)| path)
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -2112,17 +2130,18 @@ impl Overlay {
         } else {
             u32::MAX
         };
-        let need_opaque = old_is_dir && !opaque && redirect.is_empty() && new_low.is_some();
         let dst_whiteout = self
             .has_whiteout(&new_parent, newname)
             .then(|| join_rel(&new_parent, &[WH_PREFIX, newname].concat()));
-        let moved_lower = if !redirect.is_empty() {
-            !self.is_opaque(&new_parent)
-        } else if dst_whiteout.is_some() && !self.is_opaque(&new_parent) {
-            stat_at(&self.lower, &self.lower_path(&new_rel)?).is_ok()
-        } else {
-            new_low.is_some()
-        };
+        let covered =
+            if redirect.is_empty() && dst_whiteout.is_some() && !self.is_opaque(&new_parent) {
+                self.lower_stat(&join_rel(&self.lower_path(&new_parent)?, newname))?
+                    .is_some()
+            } else {
+                new_low.is_some()
+            };
+        let need_opaque = old_is_dir && !opaque && redirect.is_empty() && covered;
+        let moved_lower = !redirect.is_empty() || (!old_is_dir && covered);
         ensure_upper_dir(self, &new_parent)?;
         if old_low.is_some() {
             ensure_upper_dir(self, &old_parent)?;
@@ -2268,7 +2287,6 @@ impl Overlay {
             ino: parent_ino,
             type_: libc::DT_DIR as u32,
         });
-        let opaque = self.is_opaque(&ino.rel);
         let mut seen: HashMap<Vec<u8>, (u64, u32)> = HashMap::new();
         if let Some(list) = open_dir_stream(&self.upper, &ino.rel)? {
             for (name, dt) in list {
@@ -2287,7 +2305,7 @@ impl Overlay {
                 seen.insert(name, (ino_n, ty));
             }
         }
-        if !opaque {
+        if ino.in_lower && !ino.opaque {
             let lower_dir = self.lower_path(&ino.rel)?;
             if let Some(list) = open_dir_stream(&self.lower, &lower_dir)? {
                 for (name, dt) in list {

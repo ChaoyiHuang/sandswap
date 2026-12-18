@@ -2883,3 +2883,79 @@ fn dirty_sync_error_fails_both_kinds_of_switch_before_install() {
         assert!(health.check().is_err());
     }
 }
+
+#[test]
+fn merged_move_into_opaque_parent_keeps_origin_and_hides_destination() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for mode in [0o755, 0o700] {
+        let (vol, mut ov) = fixture();
+        let root = ov.root_id;
+        let lower = vol.join("rootfs");
+        let usr = lower.join("usr");
+        std::fs::set_permissions(&usr, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = CString::new(usr.as_os_str().as_bytes()).unwrap();
+        let has_xattr = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                b"user.origin\0".as_ptr().cast(),
+                b"usr".as_ptr().cast(),
+                3,
+                0,
+            )
+        } == 0;
+        let src = ov.lookup(root, b"usr").unwrap().inode;
+        ov.create(src, b"upper", 0o600, libc::O_RDWR as u32, 0, 0, 0)
+            .unwrap();
+        if mode == 0o700 {
+            ov.record_override(b"usr", |o| o.mode = Some(mode)).unwrap();
+        }
+        let opaque = ov.mkdir(root, b"opaque", 0o755, 0, 0, 0).unwrap().inode;
+        // Simulate content hidden by the opaque parent, including a
+        // same-name directory which must never supply the moved children.
+        std::fs::create_dir_all(lower.join("opaque/moved")).unwrap();
+        std::fs::write(lower.join("opaque/moved/unrelated"), b"x").unwrap();
+        std::fs::write(lower.join("opaque/hidden"), b"x").unwrap();
+        assert_eq!(ov.getattr(src, None).unwrap().0.st_mode & 0o7777, mode);
+        ov.rename(root, b"usr", opaque, b"moved", 0).unwrap();
+        assert_eq!(ov.getattr(src, None).unwrap().0.st_mode & 0o7777, mode);
+        for reload in [false, true] {
+            if reload {
+                ov = Overlay::from_volume_dir(&vol).unwrap();
+            }
+            let parent = root_lookup(&mut ov, b"opaque").unwrap().inode;
+            expect_errno(ov.lookup(parent, b"hidden"), libc::ENOENT);
+            expect_errno(root_lookup(&mut ov, b"usr"), libc::ENOENT);
+            let moved = ov.lookup(parent, b"moved").unwrap();
+            assert_eq!(moved.attr.st_mode & 0o7777, mode);
+            assert!(ov.inode(moved.inode).unwrap().in_lower);
+            let dh = ov.opendir(moved.inode).unwrap();
+            let entries = ov.readdir(dh, 0).unwrap();
+            let listed = |name: &[u8]| entries.entries.iter().any(|e| e.name.to_bytes() == name);
+            assert!(listed(b"bin") && listed(b"upper") && !listed(b"unrelated"));
+            ov.lookup(moved.inode, b"bin").unwrap();
+            ov.lookup(moved.inode, b"upper").unwrap();
+            expect_errno(ov.lookup(moved.inode, b"unrelated"), libc::ENOENT);
+            if has_xattr {
+                assert!(
+                    matches!(ov.xattr_get(moved.inode, b"user.origin", 3).unwrap(),
+                    GetxattrReply::Value(v) if v == b"usr")
+                );
+            }
+        }
+        // Moving out over another lower directory must keep the original
+        // redirect, even though the old parent hides its native lower.
+        std::fs::create_dir(lower.join("again")).unwrap();
+        let parent = root_lookup(&mut ov, b"opaque").unwrap().inode;
+        ov.rename(parent, b"moved", ov.root_id, b"again", 0)
+            .unwrap();
+        let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+        let dir = root_lookup(&mut ov, b"again").unwrap();
+        assert_eq!(dir.attr.st_mode & 0o7777, mode);
+        ov.lookup(dir.inode, b"bin").unwrap();
+        ov.lookup(dir.inode, b"upper").unwrap();
+        let parent = root_lookup(&mut ov, b"opaque").unwrap().inode;
+        expect_errno(ov.lookup(parent, b"moved"), libc::ENOENT);
+        std::fs::remove_dir_all(vol).unwrap();
+    }
+}
