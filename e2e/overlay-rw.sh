@@ -16,7 +16,8 @@
 #   * /workspace and /home/agent keep their existing writable semantics
 #   * a second SandFS from the same template sees none of the first's writes
 #   * cold VM switch + remount preserves the upper
-#   * hidden metadata, truncation and xattr quota recovery across VMM restart
+#   * hidden metadata, truncation, hard-link/open-unlink snapshots and xattr
+#     quota recovery across VMM restart
 #   * swap-template is workspace-only: /workspace survives, /home/agent and
 #     the root upper are reset, the new template's files are live
 #   * freeze/save-template are refused; the base template stays pinned
@@ -273,9 +274,9 @@ check_guest_metadata() {
         exit 1
     fi
 }
-check_guest_metadata write "hidden metadata, O_TRUNC, directory move, xattr ENOSPC and reclaim"
+check_guest_metadata write "hidden metadata, O_TRUNC, directory move, hard links, open unlink, xattr ENOSPC and reclaim"
 tc_wait_pool_ready 2
-[[ -s "$META_VOL/rootfs-upper/.sandswap-meta" ]] && pass "dirty WAL persisted on release" \
+[[ -s "$META_VOL/rootfs-upper/.sandswap-meta" ]] && pass "dirty COW metadata persisted on release" \
     || fail "missing metadata after release"
 check_guest_metadata verify "mode, owner and moved xattrs survive revoke and reattach"
 tc_wait_pool_ready 2

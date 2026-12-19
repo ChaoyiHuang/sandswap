@@ -466,10 +466,10 @@ cross-agent workspace isolation, environment variables.
 
 Run `sudo bash e2e/overlay-rw.sh` on a KVM host with GCC and static libc.
 The suite builds a static guest probe to check hidden metadata files,
-`O_TRUNC` owner and mode preservation, directory moves with xattrs, and
-`ENOSPC` followed by quota reclamation. It verifies the resulting state
-after dirty WAL release and reattach, then again after restarting the
-two test VMMs.
+`O_TRUNC` owner and mode preservation, directory moves with xattrs, hard-link
+and open-unlink metadata snapshots, and `ENOSPC` followed by quota
+reclamation. It verifies the resulting state after dirty metadata release
+and reattach, then again after restarting the two test VMMs.
 
 The suite also validates the metadata-only create
 (`rootfs-upper/` + template stamp), system-path writes landing in the
