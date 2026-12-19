@@ -1188,6 +1188,23 @@ k8s_phase_apply() {
     se_record EPHEMERAL seccomp "$SECCOMP_DIR"
     log_pass "Seccomp profile installed to $SECCOMP_DIR/sandlot-seccomp.json"
 
+    # Boxout mode's unprivileged sandlot container needs AF_VSOCK to reach the
+    # warden; k3s's default AppArmor profile denies vsock for containers.
+    if [[ "$MODE_NAME" == "boxout" ]]; then
+        local apparmor_src="$ROOT/deploy/k8s/apparmor/sandswap-sandlot"
+        local apparmor_dst="/etc/apparmor.d/sandswap-sandlot"
+        if ! command -v apparmor_parser >/dev/null 2>&1; then
+            log_error "apparmor_parser not found — required for boxout mode"
+            exit 1
+        fi
+        install -m 0644 "$apparmor_src" "$apparmor_dst"
+        if ! apparmor_parser -r "$apparmor_dst"; then
+            log_error "failed to load AppArmor profile sandswap-sandlot"
+            exit 1
+        fi
+        log_pass "AppArmor profile installed to $apparmor_dst"
+    fi
+
     # Namespace first (other manifests depend on it), plus the label the
     # NetworkPolicy namespaceSelector needs (k3s may not auto-add it; without
     # it the default-deny policy blocks ALL traffic including DNS).
