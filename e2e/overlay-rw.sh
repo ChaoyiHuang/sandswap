@@ -16,6 +16,7 @@
 #   * /workspace and /home/agent keep their existing writable semantics
 #   * a second SandFS from the same template sees none of the first's writes
 #   * cold VM switch + remount preserves the upper
+#   * hidden metadata, truncation and xattr quota recovery across VMM restart
 #   * swap-template is workspace-only: /workspace survives, /home/agent and
 #     the root upper are reset, the new template's files are live
 #   * freeze/save-template are refused; the base template stays pinned
@@ -48,6 +49,7 @@ trap 'exit 143' TERM
 
 log_section "Phase 0: Pre-flight"
 tc_check_root
+tc_check_tools gcc
 tc_check_artifacts gateway sandlot sandvmm vmlinux.bin initramfs.cpio.gz
 tc_ensure_dev_nodes
 [[ -d "$OUTPUT/rootfs-template" ]] || { log_error "missing output/rootfs-template"; exit 1; }
@@ -73,6 +75,15 @@ chmod 755 "$TEMPLATE_DIR/app/v1/usr/bin/static-busybox"
 # must themselves be applet names. /usr/bin/echo is a lower symlink; the
 # upper copies below use /usr/bin/printf and /usr/bin/expr.
 ln -sf static-busybox "$TEMPLATE_DIR/app/v1/usr/bin/echo"
+gcc -static -O2 -Wall -o "$TEMPLATE_DIR/app/v1/usr/bin/ovl-metadata" \
+    "$ROOT/e2e/overlay-rw-metadata.c"
+mkdir -p "$TEMPLATE_DIR/app/v1/ovl-merged"
+# The shared template tree may pass setgid on to new subdirectories.
+chmod 00755 "$TEMPLATE_DIR/app/v1/ovl-merged"
+echo "lower" > "$TEMPLATE_DIR/app/v1/ovl-merged/lower"
+echo "prefix" > "$TEMPLATE_DIR/app/v1/ovl-merged/shorten"
+echo "lower" > "$TEMPLATE_DIR/app/v1/etc/ovl-truncate"
+chmod 0644 "$TEMPLATE_DIR/app/v1/etc/ovl-truncate"
 if [[ -x /tmp/ovlprobe ]]; then
     cp /tmp/ovlprobe "$TEMPLATE_DIR/app/v1/usr/bin/ovlprobe"
     chmod 755 "$TEMPLATE_DIR/app/v1/usr/bin/ovlprobe"
@@ -245,6 +256,55 @@ if [[ "$META_BYTES" -gt 0 && "$META_BYTES" -lt $((12 * 1024 * 1024)) ]]; then
 else
     fail "metadata size unexpected: $META_BYTES"
 fi
+
+# ══════════════════════════════════════════════════════════════════
+log_section "Phase 4b: Writable metadata through release and VMM restart"
+create_rw "rw-metadata" "app:v1"
+META_VOL=$RW_VOL
+touch "$META_VOL/rootfs-upper/.sandswap-meta.tmp"
+chown --reference="$META_VOL/rootfs-upper" "$META_VOL/rootfs-upper/.sandswap-meta.tmp"
+check_guest_metadata() {
+    local result
+    result=$(ovl_exec "$RW_KEY" "$RW_ID" "/usr/bin/ovl-metadata $1 2>&1")
+    if [[ "$(resp_exit "$result")" == 0 && "$(resp_stdout "$result")" == metadata-ok ]]; then
+        pass "$2"
+    else
+        fail "$2 failed: $result"
+        exit 1
+    fi
+}
+check_guest_metadata write "hidden metadata, O_TRUNC, directory move, xattr ENOSPC and reclaim"
+tc_wait_pool_ready 2
+[[ -s "$META_VOL/rootfs-upper/.sandswap-meta" ]] && pass "dirty WAL persisted on release" \
+    || fail "missing metadata after release"
+check_guest_metadata verify "mode, owner and moved xattrs survive revoke and reattach"
+tc_wait_pool_ready 2
+
+# Retire only this suite's clean pool and wait for replacement processes.
+mapfile -t old_vm_pids < <(tc_run_vm_pids)
+[[ ${#old_vm_pids[@]} -eq 2 ]] || { fail "expected two test VMMs"; exit 1; }
+for pid in "${old_vm_pids[@]}"; do
+    [[ "$(ps -o ppid= -p "$pid" | tr -d ' ')" == "$SANDLOT_PID" ]] \
+        || { fail "unexpected VMM parent"; exit 1; }
+done
+# sandvmm masks SIGTERM. Simulate process loss after a clean release.
+kill -KILL "${old_vm_pids[@]}"
+for pid in "${old_vm_pids[@]}"; do
+    for _ in {1..100}; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then fail "old VMM $pid did not exit"; exit 1; fi
+done
+for _ in {1..150}; do
+    [[ $(tc_run_vm_pids | wc -l) -eq 2 ]] && break
+    sleep 1
+done
+[[ $(tc_run_vm_pids | wc -l) -eq 2 ]] || { fail "replacement VMMs did not start"; exit 1; }
+tc_wait_pool_ready 2
+check_guest_metadata verify "reclaimed capacity and virtual metadata survive VMM restart"
+[[ "$(cat "$TEMPLATE_DIR/app/v1/etc/ovl-truncate")" == lower ]] \
+    && pass "O_TRUNC left the template unchanged" || fail "O_TRUNC changed the template"
 
 # ══════════════════════════════════════════════════════════════════
 log_section "Phase 5: Workspace-only template swap"

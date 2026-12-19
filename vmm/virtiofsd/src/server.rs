@@ -472,7 +472,13 @@ impl FilterList {
         Ok(())
     }
 
-    // return allow dire entry.
+    // Revocation is irreversible. Hide both names but keep alias history.
+    fn clear_export(&mut self) {
+        self.allowed_dirs.clear();
+        self.root_dirents.truncate(2); // "." and ".."
+    }
+
+    // Return a pinned entry for an allowed directory.
     pub fn get_allow_dir(&self, key: &str) -> Result<FilterEntry> {
         self.allowed_dirs.get(key).cloned().ok_or(Error::DisAllowed)
     }
@@ -581,6 +587,28 @@ impl<F: FileSystem + Sync> Server<F> {
         self.on_destroy = Some(hook);
     }
 
+    // The root lock keeps the replacement invisible until revocation
+    // succeeds. If teardown failed, neither export is safe to expose.
+    fn revoke_for_switch(
+        &self,
+        filter: &mut FilterList,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        self.fs.revoke_agent_state().map_err(|e| {
+            filter.clear_export();
+            Error::InvalidFilter(anyhow!("outgoing filesystem revocation failed: {e}"))
+        })?;
+        // A dirty WAL sync can outlast the control-plane deadline. The
+        // outgoing state is gone and the replacement must stay invisible.
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            filter.clear_export();
+            return Err(Error::InvalidFilter(anyhow!(
+                "filter update cancelled during revocation"
+            )));
+        }
+        Ok(())
+    }
+
     /// Swap the allow-list without a cancellation source (tests / callers
     /// that are not on the bounded set-fs path).
     pub fn update_filter(&self, whitelist: &[String], alias: Option<&str>) -> Result<()> {
@@ -644,9 +672,7 @@ impl<F: FileSystem + Sync> Server<F> {
         // revoke deliberately spares the share root (ROOT_ID): the kernel's
         // root reference lives for the whole /mnt/volumes mount, and there is
         // no per-switch FUSE_INIT to rebuild it (see revoke_agent_state).
-        self.fs.revoke_agent_state();
-
-        Ok(())
+        self.revoke_for_switch(&mut filter, cancel)
     }
 
     /// `overlay-rw` variant of `update_filter_cancellable`: revoke the
@@ -655,9 +681,8 @@ impl<F: FileSystem + Sync> Server<F> {
     /// root lookup can never observe the new export before its backend is
     /// active (or resurrect an old by-nodeid reference after the revoke).
     ///
-    /// On an activation failure the old allow-list is left in place and the
-    /// caller's set-fs failure path destroys the VM: the previous tenant's
-    /// inode state was already revoked, so the VM is never reused.
+    /// Preparation failures leave the old export intact. Once revocation
+    /// starts, a failure leaves no export and the caller retires the VM.
     pub fn update_filter_with_overlay_cancellable(
         &self,
         whitelist: &[String],
@@ -707,7 +732,8 @@ impl<F: FileSystem + Sync> Server<F> {
         // Revoke BEFORE installing: revoke_agent_state also drops any
         // previous overlay backend, and the new backend must be installed
         // into a state that carries nothing from the outgoing tenant.
-        self.fs.revoke_agent_state();
+        self.revoke_for_switch(&mut filter, cancel)?;
+        filter.clear_export();
         if let Err(e) = self.fs.install_overlay(prepared, overlay_dir) {
             return Err(Error::InvalidFilter(anyhow!(
                 "overlay activation failed for {:?}: {e}",
@@ -717,10 +743,10 @@ impl<F: FileSystem + Sync> Server<F> {
 
         if let Err(e) = filter.update(whitelist, alias, cancel) {
             // The allow-list was not installed; drop the freshly installed
-            // backend so a later generation cannot observe it. The caller
-            // treats the VM as dirty (the old filter is still live but its
-            // inode state is revoked).
-            self.fs.revoke_agent_state();
+            // backend so a later generation cannot observe it.
+            if let Err(rollback) = self.fs.revoke_agent_state() {
+                error!("overlay cleanup after failed filter update: {rollback}");
+            }
             return Err(e);
         }
 
@@ -3013,6 +3039,40 @@ mod tests {
 
     fn cstr(bytes: &[u8]) -> CString {
         CString::new(bytes).unwrap()
+    }
+
+    #[test]
+    fn switch_hides_both_exports_on_revoke_error_or_timeout() {
+        struct Revoke(Option<Arc<AtomicBool>>);
+        impl FileSystem for Revoke {
+            type Inode = u64;
+            type Handle = u64;
+            type DirIter = crate::sandswapfs::VecDirIter;
+
+            fn revoke_agent_state(&self) -> std::io::Result<()> {
+                if let Some(cancel) = &self.0 {
+                    cancel.store(true, Ordering::Relaxed);
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                }
+            }
+        }
+
+        let dir = temp_dir("revoke-failure");
+        let paths = [dir.to_string_lossy().into_owned()];
+        for timeout in [false, true] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let fs = Revoke(timeout.then(|| cancel.clone()));
+            let server = Server::new(fs, &paths, Some(VOL_ALIAS)).unwrap();
+            assert!(server
+                .update_filter_cancellable(&paths, Some(NEXT_ALIAS), Some(&cancel))
+                .is_err());
+            let filter = server.root_filter.lock().unwrap();
+            assert_eq!(filter.entry_count(), 0);
+            assert_eq!(filter.get_root_dirents().len(), 2);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

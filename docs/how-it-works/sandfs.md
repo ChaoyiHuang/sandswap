@@ -89,6 +89,50 @@ Guest ownership/modes/xattrs are virtualized in the upper; POSIX ACL xattrs
 round-trip but ACL enforcement is not enabled (permission checks remain
 uid/gid/mode-based). `flat` remains the template-build mode.
 
+#### Writable upper metadata
+
+Each writable upper keeps virtual owner, mode, extended attributes, and lower
+directory redirects in a private `.sandswap-meta` file. The limits below apply
+per SandFS. Only paths with overrides consume entries. A package installed
+under `/usr` can consume many entries. Build output under `/workspace` uses
+its separate bind mount.
+
+| Resource | Limit |
+|---|---:|
+| Live paths with overrides | 524,288 |
+| Encoded snapshot entries, excluding the index | 64 MiB |
+| Virtual xattrs and masked names, included in the entries | 4 MiB |
+| Write-ahead log before compaction | 2 MiB |
+
+A change that would exceed a live limit returns `ENOSPC`, even on a volume
+with free disk space. These limits are independent of the storage quota.
+Deleting a lower file can reclaim its override even when its parents have
+no upper directories yet. Merged directories inherit the lower mode unless
+explicitly overridden. Internal directories created for whiteouts therefore
+cost no extra metadata entries. Removing a virtual xattr releases its name
+and value unless a lower attribute still needs masking.
+
+Activation validates the index and the bounded write-ahead log (WAL).
+The indexed snapshot has up to 256 entries per page. Each page is read and
+verified on first use. Replacements of existing owner, group or mode fields
+are queued by page during replay. Their field-presence checks run when the
+page is decoded. Records that change quota usage, xattrs or the namespace
+can still load affected pages during activation.
+
+Release syncs a dirty WAL and skips clean leases. If the sync fails, the
+export is revoked, the switch fails and Sandlot retires the VM. The tail
+can remain across read-only leases, including after an interrupted writer.
+Each activation replays that tail. Before a write would cross 2 MiB of WAL
+or 256 MiB of accounted replay work, the writer compacts the full snapshot
+under the overlay lock. A large compaction can delay other filesystem requests.
+The new snapshot starts with a cold page cache inside the VMM.
+
+A corrupt page, failed log write, failed required compaction or metadata
+sync error prevents further metadata changes and successful metadata syncs
+for that activation. Check guest sync errors before relying on persistence.
+The WAL and upper namespace are separate writes. A host crash between them
+can leave them inconsistent.
+
 ## 2. What persists where
 
 | Path (guest) | Flat | Overlay | overlay-rw |

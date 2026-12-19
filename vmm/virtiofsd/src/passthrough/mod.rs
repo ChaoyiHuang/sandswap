@@ -1707,7 +1707,7 @@ impl FileSystem for PassthroughFs {
         self.sup_group_extension.store(false, Ordering::Relaxed);
     }
 
-    fn revoke_agent_state(&self) {
+    fn revoke_agent_state(&self) -> io::Result<()> {
         // swap the allow-list AND revoke the previous agent's
         // inodes/handles. Inode-scoped ops consult no filter, so anything
         // surviving the swap is a cross-tenant R/W primitive by nodeid on a
@@ -1746,6 +1746,7 @@ impl FileSystem for PassthroughFs {
         // generation's entries would carry the old agent's paths across the
         // switch (and into a later serialization).
         self.filter.write().unwrap().clear();
+        Ok(())
     }
 
     fn agent_reference_count(&self) -> (u64, u64) {
@@ -3331,7 +3332,7 @@ mod handle_cap_tests {
             .write()
             .unwrap()
             .insert(7, ("old".into(), "tenant".into()));
-        fs.revoke_agent_state();
+        fs.revoke_agent_state().unwrap();
         assert!(
             fs.filter.read().unwrap().is_empty(),
             "revoke_agent_state must clear the filter map"
@@ -3362,7 +3363,7 @@ mod handle_cap_tests {
         })
         .expect("PassthroughFs::new");
         let stale_epoch = fs.inodes.current_epoch();
-        fs.revoke_agent_state();
+        fs.revoke_agent_state().unwrap();
         let err = fs
             .inodes
             .get_or_insert(test_inode_data(2, 424242), stale_epoch)
@@ -3391,7 +3392,7 @@ mod handle_cap_tests {
         })
         .expect("PassthroughFs::new");
         let stale_epoch = fs.current_handles_epoch();
-        fs.revoke_agent_state();
+        fs.revoke_agent_state().unwrap();
         let err = fs
             .insert_handle(
                 1,
