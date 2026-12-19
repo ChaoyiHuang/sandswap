@@ -91,51 +91,14 @@ uid/gid/mode-based). `flat` remains the template-build mode.
 
 #### Writable upper metadata
 
-Each writable upper keeps virtual owner, mode, extended attributes, and lower
-directory redirects in a private `.sandswap-meta` file. The file is a
-copy-on-write B+tree with separate ordered metadata and xattr trees over
-fixed 8 KiB pages, two 64-byte header copies, and two allocation bitmaps.
-Large xattr values live in immutable blob extents shared by hard links. The
-limits below apply per SandFS. Only paths with overrides consume entries. A
-package installed under `/usr` can consume many entries. Build output under
-`/workspace` uses its separate bind mount.
-
-| Resource | Limit |
-|---|---:|
-| Live paths with overrides | 524,288 |
-| Encoded metadata entries | 64 MiB |
-| Virtual xattrs and masked names, included in the entries | 4 MiB |
-
-A change that would exceed a live limit returns `ENOSPC`, even on a volume
-with free disk space. These limits are independent of the storage quota.
-Deleting a lower file can reclaim its override even when its parents have
-no upper directories yet. Merged directories inherit the lower mode unless
-explicitly overridden. Internal directories created for whiteouts therefore
-cost no extra metadata entries. Removing a virtual xattr releases its name
-and value unless a lower attribute still needs masking.
-
-Activation is read-only and validates the headers, format, and limits
-without replaying a log. Pages and blobs are read and CRC-verified on first
-use and served by bounded path, decoded-page, raw-page, and blob caches on
-later reads. Metadata edits are staged in memory as one transaction with the
-host namespace operation: a refused operation rolls the staged edit back.
-Accepted edits are committed by a background group-commit worker, which
-writes contiguous dirty pages, the bitmap, and the header block once per
-batch.
-
-Release syncs a dirty metadata batch and skips clean leases. If the sync
-fails, the export is revoked, the switch fails and Sandlot retires the VM.
-Explicit metadata sync also compacts the store when the page high-water mark
-exceeds twice the allocated pages plus a fixed slack, building a compacted
-image in a temporary file and replacing `.sandswap-meta` atomically; cold
-activation never rewrites or compacts the file. A large compaction can delay
-its triggering sync or guest fsync.
-
-A corrupt header, bitmap, page or blob, failed commit, failed required
-compaction or metadata sync error prevents further metadata changes and
-successful metadata syncs for that activation. Check guest sync errors
-before relying on persistence. Metadata commits and upper namespace changes
-are separate writes. A host crash between them can leave them inconsistent.
+Overlay-rw keeps virtual owner, mode, xattrs, and renamed-directory origins in
+a per-SandFS `.sandswap-meta` copy-on-write B+tree over `rootfs-upper`; the
+template and its host files stay read-only and untouched. Metadata reads are
+cache-first, mutations commit in background batches, and sync or release
+flushes and compacts the store. Limits per SandFS are 524,288 live paths,
+64 MiB encoded entries, and 4 MiB xattrs; over-limit changes return `ENOSPC`.
+Corrupt metadata, failed commits, or failed syncs fail closed for that
+activation and block the VM switch.
 
 ## 2. What persists where
 

@@ -1,24 +1,8 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Experimental copy-on-write B+tree metadata store for overlay-rw.
-//!
-//! Layout:
-//! - two 64-byte header copies at offsets 0 and 4096 (generation + root pages)
-//! - two 8 KiB allocation bitmap copies covering 65,536 8 KiB pages
-//! - fixed 8 KiB COW pages starting after the header/bitmap region
-//! - one ordered meta tree (path -> fixed metadata fields)
-//! - one ordered xattr tree (path NUL name -> inline value / blob / masked)
-//! - immutable xattr blob extents chained from the xattr tree
-//!
-//! Reads are cache-first: a path/negative cache, pinned internal pages, a
-//! bounded decoded page cache, a 64 MiB raw page cache, and a bounded blob
-//! cache serve hits without touching storage. Pages are validated with CRC on
-//! read (CRC32C with SSE4.2 hardware acceleration and a software fallback).
-//! Metadata mutations stay in memory and are committed by a background group
-//! commit worker; the worker coalesces contiguous dirty pages and writes the
-//! bitmap and both headers in one header block instead of doing remote I/O on
-//! the guest request path.
-
+//! Copy-on-write B+tree metadata store for overlay-rw: double-buffered
+//! headers, allocation bitmaps, ordered metadata/xattr trees, immutable xattr
+//! blobs, cache-first reads, and background group commits.
 use super::*;
 use std::cell::RefCell;
 use std::convert::TryInto;
