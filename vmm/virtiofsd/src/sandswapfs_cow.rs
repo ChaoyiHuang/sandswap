@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: BUSL-1.1
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+//
+// Modified by Sandswap (c) 2026: copy-on-write B+tree metadata store for overlay-rw.
 
 //! Copy-on-write B+tree metadata store for overlay-rw: double-buffered
 //! headers, allocation bitmaps, ordered metadata/xattr trees, immutable xattr

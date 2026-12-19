@@ -1,4 +1,14 @@
+// Copyright 2026 Chaoyi Huang. All rights reserved.
+//
 // SPDX-License-Identifier: BUSL-1.1
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file at the root of this repository.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+//
 // Guest probe for overlay-rw.sh. Exercise the actual FUSE interface without
 // depending on an Ubuntu image, a package mirror or the metadata wire format.
 #include <dirent.h>
