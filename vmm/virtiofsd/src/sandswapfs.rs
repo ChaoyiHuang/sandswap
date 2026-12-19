@@ -117,9 +117,6 @@ fn eopnotsupp() -> io::Error {
 fn enodata() -> io::Error {
     io::Error::from_raw_os_error(libc::ENODATA)
 }
-fn enosys() -> io::Error {
-    io::Error::from_raw_os_error(libc::ENOSYS)
-}
 fn einval() -> io::Error {
     io::Error::from_raw_os_error(libc::EINVAL)
 }
@@ -455,6 +452,7 @@ fn err_is(e: &io::Error, errno: i32) -> bool {
     e.raw_os_error() == Some(errno)
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 struct Override {
     uid: Option<u32>,
@@ -1074,6 +1072,24 @@ impl Overlay {
         self.meta.sync_meta()
     }
 
+    fn prepare_fsyncdir(&mut self, inode: u64) -> io::Result<(Option<File>, u64)> {
+        let ino = self.live_inode(inode)?.clone();
+        if ino.kind != libc::S_IFDIR {
+            return Err(enotdir());
+        }
+        let dir = match open_in_root(
+            &self.upper,
+            &ino.rel,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            None,
+        ) {
+            Ok(dir) => Some(dir),
+            Err(e) if err_is(&e, libc::ENOENT) && !ino.in_upper => None,
+            Err(e) => return Err(e),
+        };
+        Ok((dir, self.meta.sync_target()))
+    }
+
     fn finish_meta(&mut self) -> io::Result<()> {
         // Clean leases need no remote sync; a previously detected error still
         // disqualifies this activation.
@@ -1089,6 +1105,7 @@ impl Overlay {
     /// fsyncdir semantics that the overlay previously no-oped. A lower-only
     /// directory has no host-side changes; the meta sync still covers the
     /// overrides recorded under it.
+    #[cfg(test)]
     fn fsyncdir(&mut self, inode: u64, _datasync: bool) -> io::Result<()> {
         let ino = self.live_inode(inode)?.clone();
         if ino.kind != libc::S_IFDIR {
@@ -2830,6 +2847,7 @@ fn xattr_entry_bytes(name: &[u8], value: &[u8]) -> usize {
     name.len().saturating_add(value.len()).saturating_add(8)
 }
 
+#[cfg(test)]
 fn xattr_parts_bytes(
     xattrs: &HashMap<Vec<u8>, Vec<u8>>,
     removed: &HashSet<Vec<u8>>,
@@ -2844,6 +2862,7 @@ fn xattr_parts_bytes(
     total
 }
 
+#[cfg(test)]
 fn override_xattr_bytes(ov: &Override) -> usize {
     xattr_parts_bytes(&ov.xattrs, &ov.xattr_removed)
 }
@@ -2930,6 +2949,7 @@ fn encode_meta_fields(out: &mut Vec<u8>, fields: &MetaFields) {
     );
 }
 
+#[cfg(test)]
 fn encode_override_meta(out: &mut Vec<u8>, ov: &Override) {
     encode_meta_values(
         out,
@@ -3076,6 +3096,45 @@ fn fd_list_xattrs(fd: libc::c_int) -> io::Result<Vec<Vec<u8>>> {
         .collect())
 }
 
+impl SandswapFs {
+    fn sync_overlay_meta_to(&self, identity: u64, target: u64) -> io::Result<()> {
+        loop {
+            let step = {
+                let mut st = self
+                    .state
+                    .lock()
+                    .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
+                let ov = st
+                    .overlay
+                    .as_mut()
+                    .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
+                if ov.root_id != identity {
+                    return Err(io::Error::from_raw_os_error(libc::ESTALE));
+                }
+                ov.meta.prepare_sync(target)?
+            };
+            match step {
+                cow::CowSyncStep::Wait { completion, seq } => completion.wait_seq(seq),
+                cow::CowSyncStep::SyncFile(meta) => {
+                    let r = unsafe { libc::fdatasync(meta.as_raw_fd()) };
+                    if r < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if let Ok(mut st) = self.state.lock() {
+                        if let Some(ov) = st.overlay.as_mut() {
+                            if ov.root_id == identity {
+                                ov.meta.mark_external_sync(target);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                cow::CowSyncStep::Done => return Ok(()),
+            }
+        }
+    }
+}
+
 impl FileSystem for SandswapFs {
     type Inode = u64;
     type Handle = u64;
@@ -3088,14 +3147,16 @@ impl FileSystem for SandswapFs {
     fn destroy(&self) {
         self.overlay_active
             .store(false, std::sync::atomic::Ordering::Release);
-        if let Ok(mut st) = self.state.lock() {
-            if let Some(ov) = st.overlay.as_mut() {
-                if let Err(e) = ov.finish_meta() {
-                    error!("overlay metadata sync on destroy failed: {e}");
-                }
-            }
-            st.overlay = None;
+        let ov = if let Ok(mut st) = self.state.lock() {
             st.volume_root = None;
+            st.overlay.take()
+        } else {
+            None
+        };
+        if let Some(mut ov) = ov {
+            if let Err(e) = ov.finish_meta() {
+                error!("overlay metadata sync on destroy failed: {e}");
+            }
         }
         self.volume_root_ino.store(0, Ordering::Release);
         self.inner.destroy();
@@ -3109,14 +3170,17 @@ impl FileSystem for SandswapFs {
         self.overlay_active.store(false, Ordering::Release);
         self.volume_root_ino.store(0, Ordering::Release);
         let inner = self.inner.revoke_agent_state();
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
-        st.volume_root = None;
+        let ov = {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
+            st.volume_root = None;
+            st.overlay.take()
+        };
         // Detach even on error. A failed sync must never leave the outgoing
         // handles reachable, or allow the caller to acknowledge this switch.
-        if let Some(mut ov) = st.overlay.take() {
+        if let Some(mut ov) = ov {
             ov.finish_meta()?;
         }
         inner
@@ -3740,7 +3804,7 @@ impl FileSystem for SandswapFs {
         handle: u64,
     ) -> io::Result<()> {
         if Self::is_overlay_handle(handle) {
-            let file = {
+            let (file, identity, target) = {
                 let mut st = self
                     .state
                     .lock()
@@ -3768,8 +3832,7 @@ impl FileSystem for SandswapFs {
                     file.try_clone()?
                 };
                 ov.check_meta()?;
-                ov.sync_meta()?;
-                file
+                (file, ov.root_id, ov.meta.sync_target())
             };
             let r = unsafe {
                 if datasync {
@@ -3781,9 +3844,7 @@ impl FileSystem for SandswapFs {
             if r < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // A guest fsync persists this file's virtual metadata too, so the
-            // mode/owner/xattr records survive a crash or another node's
-            // attach.
+            self.sync_overlay_meta_to(identity, target)?;
             return Ok(());
         }
         self.inner.fsync(ctx, inode, datasync, handle)
@@ -4188,33 +4249,41 @@ impl FileSystem for SandswapFs {
         handle: u64,
     ) -> io::Result<()> {
         if Self::is_overlay_handle(handle) {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
-            let ov = st
-                .overlay
-                .as_mut()
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
-            let h = Self::inner_handle(handle);
-            let id = match ov.handles.get(&h) {
-                Some(OHandle::Dir { inode: dir_inode, .. }) => {
-                    if *dir_inode != inode {
-                        return Err(io::Error::from_raw_os_error(libc::EBADF));
+            let (dir, identity, target) = {
+                let mut st = self
+                    .state
+                    .lock()
+                    .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
+                let ov = st
+                    .overlay
+                    .as_mut()
+                    .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
+                let h = Self::inner_handle(handle);
+                let id = match ov.handles.get(&h) {
+                    Some(OHandle::Dir {
+                        inode: dir_inode, ..
+                    }) => {
+                        if *dir_inode != inode {
+                            return Err(io::Error::from_raw_os_error(libc::EBADF));
+                        }
+                        *dir_inode
                     }
-                    *dir_inode
-                }
-                Some(OHandle::File { .. }) => {
-                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
-                }
-                None => return Err(io::Error::from_raw_os_error(libc::EBADF)),
+                    Some(OHandle::File { .. }) => {
+                        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    }
+                    None => return Err(io::Error::from_raw_os_error(libc::EBADF)),
+                };
+                let (dir, target) = if Self::is_overlay_ino(id) {
+                    ov.prepare_fsyncdir(id)?
+                } else {
+                    (None, ov.meta.sync_target())
+                };
+                (dir, ov.root_id, target)
             };
-            if Self::is_overlay_ino(id) {
-                return ov.fsyncdir(id, datasync);
+            if let Some(dir) = dir {
+                dir.sync_all()?;
             }
-            // The volume-root view is synthetic: only the metadata log needs
-            // a durability push.
-            return ov.sync_meta();
+            return self.sync_overlay_meta_to(identity, target);
         }
         self.inner.fsyncdir(ctx, inode, datasync, handle)
     }

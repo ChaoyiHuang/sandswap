@@ -4340,3 +4340,132 @@ fn integration_router_metadata_lifecycle_and_volume_isolation() {
     let _ = std::fs::remove_dir_all(vol1);
     let _ = std::fs::remove_dir_all(vol2);
 }
+
+#[test]
+fn overlay_fsync_releases_state_lock_while_metadata_commit_waits() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let (vol, existing) = fixture();
+    drop(existing);
+    let (fs, share) = router_with_overlay(&vol);
+    let ctx = Context {
+        uid: 0,
+        gid: 0,
+        pid: 1,
+    };
+    let n_rootfs = Name::parse(b"rootfs\0").unwrap();
+    let rootfs = fs.lookup(ctx, 12345, &n_rootfs, None).unwrap();
+    let n_etc = Name::parse(b"etc\0").unwrap();
+    let etc = fs.lookup(ctx, rootfs.inode, &n_etc, None).unwrap();
+    let n_probe = Name::parse(b"lock-probe\0").unwrap();
+    let (entry, handle, _) = fs
+        .create(
+            ctx,
+            etc.inode,
+            &n_probe,
+            0o600,
+            false,
+            libc::O_RDWR as u32,
+            0,
+            Extensions::default(),
+        )
+        .unwrap();
+    let handle = handle.unwrap();
+    let n_lock = Name::parse(b"user.lock\0").unwrap();
+    fs.setxattr(
+        ctx,
+        entry.inode,
+        &n_lock,
+        &vec![7u8; 4096],
+        0,
+        SetxattrFlags::empty(),
+    )
+    .unwrap();
+    cow::set_cow_test_io_delay_us(20_000);
+    let fs = Arc::new(fs);
+    let other = fs.clone();
+    let lock_waiter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        let start = Instant::now();
+        let guard = other.state.lock().unwrap();
+        let elapsed = start.elapsed();
+        drop(guard);
+        elapsed
+    });
+    let start = Instant::now();
+    fs.fsync(ctx, entry.inode, false, handle).unwrap();
+    let fsync_elapsed = start.elapsed();
+    cow::set_cow_test_io_delay_us(0);
+    let lock_waited = lock_waiter.join().unwrap();
+    assert!(
+        lock_waited < Duration::from_millis(20),
+        "state lock stayed held during metadata sync: waiter waited {:?}, fsync took {:?}",
+        lock_waited,
+        fsync_elapsed
+    );
+    assert!(fsync_elapsed >= Duration::from_millis(30));
+    fs.release(
+        ctx,
+        entry.inode,
+        libc::O_RDWR as u32,
+        handle,
+        false,
+        false,
+        None,
+    )
+    .unwrap();
+    fs.revoke_agent_state().unwrap();
+    drop(fs);
+    let _ = std::fs::remove_dir_all(share);
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn overlay_fsync_does_not_sync_a_replacement_activation() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let (vol, existing) = fixture();
+    drop(existing);
+    let (fs, share) = router_with_overlay(&vol);
+    let ctx = Context {
+        uid: 0,
+        gid: 0,
+        pid: 1,
+    };
+    let n_rootfs = Name::parse(b"rootfs\0").unwrap();
+    let rootfs = fs.lookup(ctx, 12345, &n_rootfs, None).unwrap();
+    let n_etc = Name::parse(b"etc\0").unwrap();
+    let etc = fs.lookup(ctx, rootfs.inode, &n_etc, None).unwrap();
+    let n_probe = Name::parse(b"race-probe\0").unwrap();
+    let (entry, handle, _) = fs
+        .create(
+            ctx,
+            etc.inode,
+            &n_probe,
+            0o600,
+            false,
+            libc::O_RDWR as u32,
+            0,
+            Extensions::default(),
+        )
+        .unwrap();
+    let handle = handle.unwrap();
+    let fs = Arc::new(fs);
+    let worker_fs = fs.clone();
+    let inode = entry.inode;
+    let fsync_thread = std::thread::spawn(move || {
+        cow::set_cow_test_io_delay_us(20_000);
+        let result = worker_fs.fsync(ctx, inode, false, handle);
+        cow::set_cow_test_io_delay_us(0);
+        result.err().and_then(|e| e.raw_os_error())
+    });
+    std::thread::sleep(Duration::from_millis(5));
+    fs.revoke_agent_state().unwrap();
+    let errno = fsync_thread.join().unwrap();
+    assert_eq!(errno, Some(libc::ESTALE));
+    drop(fs);
+    let _ = std::fs::remove_dir_all(share);
+    let _ = std::fs::remove_dir_all(vol);
+}

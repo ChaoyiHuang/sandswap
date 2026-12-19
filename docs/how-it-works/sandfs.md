@@ -94,9 +94,10 @@ uid/gid/mode-based). `flat` remains the template-build mode.
 Overlay-rw keeps virtual owner, mode, xattrs, and renamed-directory origins in
 a per-SandFS `.sandswap-meta` copy-on-write B+tree over `rootfs-upper`; the
 template and its host files stay read-only and untouched. Metadata reads are
-cache-first, mutations commit in background batches, and sync or release
-flushes and compacts the store. Limits per SandFS are 524,288 live paths,
-64 MiB encoded entries, and 4 MiB xattrs; over-limit changes return `ENOSPC`.
+cache-first, mutations commit in background batches, and guest sync or
+release flushes pending changes (release also compacts the store). Limits per
+SandFS are 524,288 live paths, 64 MiB encoded entries, and 4 MiB xattrs;
+over-limit changes return `ENOSPC`.
 Corrupt metadata, failed commits, or failed syncs fail closed for that
 activation and block the VM switch.
 

@@ -7,64 +7,16 @@ use super::*;
 use std::cell::RefCell;
 use std::convert::TryInto;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Sender};
+use std::sync::Condvar;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-#[derive(Default, Clone, Copy)]
-struct CowHasher(u64);
-
-impl CowHasher {
-    #[inline]
-    fn add(&mut self, word: u64) {
-        const K: u64 = 0x517c_c1b7_2722_0a95;
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
-    }
-}
-
-impl Hasher for CowHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            self.add(u64::from_le_bytes([
-                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
-            ]));
-        }
-        let rem = chunks.remainder();
-        if !rem.is_empty() {
-            let mut buf = [0u8; 8];
-            buf[..rem.len()].copy_from_slice(rem);
-            self.add(u64::from_le_bytes(buf) ^ ((rem.len() as u64) << 56));
-        }
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.add(i as u64);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.add(i);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.add(i as u64);
-    }
-}
-
-type CowBuildHasher = BuildHasherDefault<CowHasher>;
-type CowMap<K, V> = HashMap<K, V, CowBuildHasher>;
-type CowSet<K> = HashSet<K, CowBuildHasher>;
+type CowMap<K, V> = HashMap<K, V>;
+type CowSet<K> = HashSet<K>;
 
 pub(super) const COW_PAGE_SIZE: usize = 8 * 1024;
 const COW_PAGE_HDR: usize = 24;
@@ -95,8 +47,9 @@ const COW_PAGE_BLOB: u8 = 5;
 const COW_ROOT_NONE: u32 = u32::MAX;
 const COW_CACHE_PAGES: usize = 512;
 const COW_XATTR_INLINE_MAX: usize = 512;
+const COW_COMMIT_RUN_BYTES: usize = 4 << 20;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CowHeader {
     generation: u64,
     root_meta: u32,
@@ -303,6 +256,7 @@ impl CowPathCache {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Default)]
 struct CowIoStats {
     cache_hits: AtomicU64,
@@ -316,8 +270,10 @@ struct CowIoStats {
 }
 
 impl CowIoStats {
-    fn add(counter: &AtomicU64, value: u64) {
-        counter.fetch_add(value, Ordering::Relaxed);
+    #[inline]
+    fn add(_counter: &AtomicU64, _value: u64) {
+        #[cfg(test)]
+        _counter.fetch_add(_value, Ordering::Relaxed);
     }
 }
 
@@ -327,10 +283,13 @@ struct CommitJob {
     blob_pages: Vec<(u32, Arc<Vec<u8>>)>,
     bitmap: Vec<u8>,
     bitmap_off: u64,
+    header_off: u64,
     header_block: Vec<u8>,
     sync: bool,
     #[cfg(test)]
     io_delay_us: u64,
+    #[cfg(test)]
+    fail_stage: u8,
 }
 
 struct CommitDone {
@@ -374,87 +333,206 @@ impl Drop for ReclaimWorker {
     }
 }
 
+pub(super) struct CommitCompletion {
+    state: std::sync::Mutex<CommitCompletionState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct CommitCompletionState {
+    done: Option<CommitDone>,
+    completed_seq: u64,
+}
+
+impl CommitCompletion {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(CommitCompletionState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, seq: u64, done: CommitDone) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.completed_seq = st.completed_seq.max(seq);
+        st.done = Some(done);
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    fn take_done(&self) -> Option<CommitDone> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .done
+            .take()
+    }
+
+    pub(super) fn wait_seq(&self, seq: u64) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while st.completed_seq < seq {
+            st = self
+                .cv
+                .wait(st)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+pub(super) enum CowSyncStep {
+    Wait { completion: Arc<CommitCompletion>, seq: u64 },
+    SyncFile(File),
+    Done,
+}
+
 struct CommitWorker {
     tx: Option<Sender<CommitJob>>,
-    done_rx: Receiver<CommitDone>,
+    completion: Arc<CommitCompletion>,
     join: Option<JoinHandle<()>>,
 }
 
 impl CommitWorker {
     fn spawn(file: File, stats: Arc<CowIoStats>) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel::<CommitJob>();
-        let (done_tx, done_rx) = mpsc::channel::<CommitDone>();
+        let completion = Arc::new(CommitCompletion::new());
+        let worker_completion = completion.clone();
         let join = std::thread::Builder::new()
             .name("cow-meta-writer".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
                     #[cfg(test)]
                     set_cow_test_io_delay_us(job.io_delay_us);
-                    let mut pages: Vec<(u32, Arc<Vec<u8>>)> =
-                        Vec::with_capacity(job.tree_pages.len() + job.blob_pages.len());
-                    let result = (|| -> io::Result<()> {
-                        for (id, page) in &job.tree_pages {
-                            let raw = encode_cow_page(page)?;
-                            pages.push((*id, Arc::new(raw)));
-                        }
-                        for (id, raw) in &job.blob_pages {
-                            pages.push((*id, raw.clone()));
-                        }
-                        pages.sort_unstable_by_key(|(id, _)| *id);
-                        let mut i = 0usize;
-                        while i < pages.len() {
-                            let first_id = pages[i].0;
-                            let mut run = 1usize;
-                            while i + run < pages.len()
-                                && pages[i + run].0 == first_id + run as u32
-                            {
-                                run += 1;
-                            }
-                            let mut raw = vec![0u8; run * COW_PAGE_SIZE];
-                            for j in 0..run {
-                                raw[j * COW_PAGE_SIZE..(j + 1) * COW_PAGE_SIZE]
-                                    .copy_from_slice(&pages[i + j].1);
-                            }
-                            let off = COW_DATA_START
-                                .checked_add(first_id as u64 * COW_PAGE_SIZE as u64)
-                                .ok_or_else(|| invalid_meta("COW page offset overflow"))?;
-                            cow_write_at(&file, off, &raw)?;
-                            CowIoStats::add(&stats.remote_write_calls, 1);
-                            CowIoStats::add(&stats.remote_write_bytes, raw.len() as u64);
-                            i += run;
-                        }
-                        if !job.bitmap.is_empty() {
-                            cow_write_at(&file, job.bitmap_off, &job.bitmap)?;
-                            CowIoStats::add(&stats.remote_write_calls, 1);
-                            CowIoStats::add(&stats.remote_write_bytes, job.bitmap.len() as u64);
-                        }
-                        if !job.header_block.is_empty() {
-                            cow_write_at(&file, 0, &job.header_block)?;
-                            CowIoStats::add(&stats.remote_write_calls, 1);
-                            CowIoStats::add(&stats.remote_write_bytes, job.header_block.len() as u64);
-                        }
-                        CowIoStats::add(&stats.commits, 1);
-                        CowIoStats::add(&stats.committed_pages, pages.len() as u64);
-                        if job.sync {
-                            file.sync_data()?;
-                        }
-                        Ok(())
-                    })();
+                    let seq = job.seq;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Self::run_job(&file, &stats, job)
+                    }));
                     #[cfg(test)]
                     set_cow_test_io_delay_us(0);
-                    let raw_pages = if result.is_ok() {
-                        std::mem::take(&mut pages)
-                    } else {
-                        Vec::new()
+                    let (result, raw_pages) = match result {
+                        Ok(Ok(raw_pages)) => (Ok(()), raw_pages),
+                        Ok(Err(e)) => (Err(e), Vec::new()),
+                        Err(_) => (
+                            Err(io::Error::new(
+                                io::ErrorKind::Other,
+                                "COW metadata writer panicked",
+                            )),
+                            Vec::new(),
+                        ),
                     };
-                    let _ = done_tx.send(CommitDone { result, raw_pages });
+                    worker_completion.complete(seq, CommitDone { result, raw_pages });
                 }
             })?;
         Ok(Self {
             tx: Some(tx),
-            done_rx,
+            completion,
             join: Some(join),
         })
+    }
+
+    fn run_job(
+        file: &File,
+        stats: &CowIoStats,
+        job: CommitJob,
+    ) -> io::Result<Vec<(u32, Arc<Vec<u8>>)>> {
+        #[cfg(test)]
+        if job.fail_stage == 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected COW commit failure before data",
+            ));
+        }
+        let mut tree_pages = job.tree_pages;
+        let mut blob_pages = job.blob_pages;
+        tree_pages.sort_unstable_by_key(|(id, _)| *id);
+        blob_pages.sort_unstable_by_key(|(id, _)| *id);
+        let total = tree_pages.len() + blob_pages.len();
+        let mut raw_pages = Vec::with_capacity(total);
+        let mut ti = 0usize;
+        let mut bi = 0usize;
+        while ti < tree_pages.len() || bi < blob_pages.len() {
+            let mut run_id = None;
+            let mut run_bytes = Vec::new();
+            while run_bytes.len() < COW_COMMIT_RUN_BYTES && (ti < tree_pages.len() || bi < blob_pages.len()) {
+                let next_id = match (tree_pages.get(ti), blob_pages.get(bi)) {
+                    (Some((t, _)), Some((b, _))) => (*t).min(*b),
+                    (Some((t, _)), None) => *t,
+                    (None, Some((b, _))) => *b,
+                    (None, None) => break,
+                };
+                if let Some(first) = run_id {
+                    if next_id != first + (run_bytes.len() / COW_PAGE_SIZE) as u32 {
+                        break;
+                    }
+                } else {
+                    run_id = Some(next_id);
+                }
+                let raw = if ti < tree_pages.len()
+                    && (bi >= blob_pages.len() || tree_pages[ti].0 < blob_pages[bi].0)
+                {
+                    let (id, page) = &tree_pages[ti];
+                    debug_assert_eq!(*id, next_id);
+                    ti += 1;
+                    Arc::new(encode_cow_page(page)?)
+                } else {
+                    let (id, raw) = &blob_pages[bi];
+                    debug_assert_eq!(*id, next_id);
+                    bi += 1;
+                    raw.clone()
+                };
+                run_bytes.extend_from_slice(&raw);
+                raw_pages.push((next_id, raw));
+            }
+            let first_id = run_id.ok_or_else(|| invalid_meta("empty COW commit run"))?;
+            let off = COW_DATA_START
+                .checked_add(first_id as u64 * COW_PAGE_SIZE as u64)
+                .ok_or_else(|| invalid_meta("COW page offset overflow"))?;
+            cow_write_at(file, off, &run_bytes)?;
+            CowIoStats::add(&stats.remote_write_calls, 1);
+            CowIoStats::add(&stats.remote_write_bytes, run_bytes.len() as u64);
+        }
+        #[cfg(test)]
+        if job.fail_stage == 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected COW commit failure before bitmap",
+            ));
+        }
+        if !job.bitmap.is_empty() {
+            cow_write_at(file, job.bitmap_off, &job.bitmap)?;
+            CowIoStats::add(&stats.remote_write_calls, 1);
+            CowIoStats::add(&stats.remote_write_bytes, job.bitmap.len() as u64);
+        }
+        #[cfg(test)]
+        if job.fail_stage == 3 {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected COW commit failure before header",
+            ));
+        }
+        if !job.header_block.is_empty() {
+            cow_write_at(file, job.header_off, &job.header_block)?;
+            CowIoStats::add(&stats.remote_write_calls, 1);
+            CowIoStats::add(&stats.remote_write_bytes, job.header_block.len() as u64);
+        }
+        #[cfg(test)]
+        if job.fail_stage == 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected COW commit failure before fsync",
+            ));
+        }
+        CowIoStats::add(&stats.commits, 1);
+        CowIoStats::add(&stats.committed_pages, raw_pages.len() as u64);
+        if job.sync {
+            file.sync_data()?;
+        }
+        Ok(raw_pages)
     }
 }
 
@@ -731,6 +809,28 @@ fn decode_cow_header(buf: &[u8], file_len: u64) -> io::Result<CowHeader> {
         bitmap_crc,
         bitmap_copy,
     })
+}
+
+fn cow_leaf_update_fits(
+    entries: &[(Vec<u8>, Vec<u8>)],
+    idx: usize,
+    new_len: usize,
+) -> io::Result<bool> {
+    if new_len > u16::MAX as usize {
+        return Ok(false);
+    }
+    let mut off = COW_PAGE_HDR;
+    for (j, (k, v)) in entries.iter().enumerate() {
+        let vlen = if j == idx { new_len } else { v.len() };
+        if k.len() > MAX_PATH_LEN + MAX_XATTR_NAME + 1 || vlen > u16::MAX as usize {
+            return Err(invalid_meta("COW leaf entry too large"));
+        }
+        off = off.saturating_add(4 + k.len() + 4 + vlen);
+        if off > COW_PAGE_SIZE {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn cow_page_fits(page: &CowPage) -> io::Result<bool> {
@@ -1012,9 +1112,13 @@ impl CowXattrVal {
                 if buf.len() != 13 {
                     return Err(invalid_meta("invalid COW blob reference"));
                 }
+                let len = u32::from_le_bytes(buf[5..9].try_into().unwrap());
+                if len == 0 || len as usize > MAX_XATTR_VALUE {
+                    return Err(invalid_meta("invalid COW blob length"));
+                }
                 Ok(CowXattrVal::Blob {
                     first: u32::from_le_bytes(buf[1..5].try_into().unwrap()),
-                    len: u32::from_le_bytes(buf[5..9].try_into().unwrap()),
+                    len,
                     crc: u32::from_le_bytes(buf[9..13].try_into().unwrap()),
                     contiguous: kind == 3 || kind == 5,
                     shared: kind == 4 || kind == 5,
@@ -1103,13 +1207,15 @@ struct CowTxUndo {
     header_dirty: bool,
     ops_since_flush: usize,
     commit_error: Option<i32>,
+    write_seq: u64,
+    inplace_undo: Vec<(u32, Vec<u8>, Vec<u8>)>,
 }
 
 pub(super) struct CowMetaStore {
     upper: File,
     file: File,
     header: CowHeader,
-    header_copy: u8,
+    header_copy: Option<u8>,
     cache: RefCell<CowCache>,
     raw_cache: RefCell<CowRawCache>,
     path_cache: RefCell<CowPathCache>,
@@ -1127,6 +1233,11 @@ pub(super) struct CowMetaStore {
     shared_refs_loaded: bool,
     header_dirty: bool,
     ops_since_flush: usize,
+    write_seq: u64,
+    committed_seq: u64,
+    durable_seq: u64,
+    inflight_covered: u64,
+    inflight_sync: bool,
     worker: Option<CommitWorker>,
     stats: Arc<CowIoStats>,
     inflight: Option<u64>,
@@ -1141,6 +1252,10 @@ pub(super) struct CowMetaStore {
     closed: bool,
     #[cfg(test)]
     fail_compaction: bool,
+    #[cfg(test)]
+    fail_commit_stage: u8,
+    #[cfg(test)]
+    fail_blob_write: bool,
 }
 
 impl CowMetaStore {
@@ -1171,7 +1286,7 @@ impl CowMetaStore {
                 bitmap_crc: 0,
                 bitmap_copy: 0,
             };
-            (header, 0u8)
+            (header, None)
         } else {
             if len < COW_HDR_B_OFF + COW_HDR_LEN as u64 {
                 return Err(invalid_meta("COW metadata headers are corrupt"));
@@ -1185,14 +1300,18 @@ impl CowMetaStore {
             let hb = decode_cow_header(&block[off..off + COW_HDR_LEN], len).ok();
             match (ha, hb) {
                 (Some(a), Some(b)) => {
-                    if a.generation >= b.generation {
-                        (a, 0u8)
+                    if a.generation > b.generation {
+                        (a, Some(0u8))
+                    } else if b.generation > a.generation {
+                        (b, Some(1u8))
+                    } else if a == b {
+                        (a, Some(0u8))
                     } else {
-                        (b, 1u8)
+                        return Err(invalid_meta("conflicting COW metadata headers"));
                     }
                 }
-                (Some(a), None) => (a, 0u8),
-                (None, Some(b)) => (b, 1u8),
+                (Some(a), None) => (a, Some(0u8)),
+                (None, Some(b)) => (b, Some(1u8)),
                 (None, None) => return Err(invalid_meta("COW metadata headers are corrupt")),
             }
         };
@@ -1219,6 +1338,11 @@ impl CowMetaStore {
             shared_refs_loaded: false,
             header_dirty: false,
             ops_since_flush: 0,
+            write_seq: 0,
+            committed_seq: 0,
+            durable_seq: 0,
+            inflight_covered: 0,
+            inflight_sync: false,
             worker: None,
             stats,
             inflight: None,
@@ -1233,12 +1357,26 @@ impl CowMetaStore {
             closed: false,
             #[cfg(test)]
             fail_compaction: false,
+            #[cfg(test)]
+            fail_commit_stage: 0,
+            #[cfg(test)]
+            fail_blob_write: false,
         })
     }
 
     #[cfg(test)]
     pub(super) fn set_fail_compaction_for_test(&mut self, fail: bool) {
         self.fail_compaction = fail;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fail_commit_stage_for_test(&mut self, stage: u8) {
+        self.fail_commit_stage = stage;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fail_blob_write_for_test(&mut self, fail: bool) {
+        self.fail_blob_write = fail;
     }
 
     #[cfg(test)]
@@ -1254,10 +1392,12 @@ impl CowMetaStore {
         cow_write_at(&self.file, off, &buf)
     }
 
+    #[cfg(test)]
     pub(super) fn live_record_count(&self) -> usize {
         self.header.live_paths as usize
     }
 
+    #[cfg(test)]
     pub(super) fn live_xattr_bytes(&self) -> u64 {
         self.header.xattr_bytes
     }
@@ -1309,13 +1449,12 @@ impl CowMetaStore {
             Ok(())
         })();
         if let Err(e) = &result {
+            if self.commit_error.is_none() {
+                error!("overlay metadata sync failed: {e}");
+            }
             self.commit_error = Some(e.raw_os_error().unwrap_or(libc::EIO));
         }
         result
-    }
-
-    pub(super) fn meta_file_clone(&self) -> io::Result<Option<File>> {
-        Ok(Some(self.file.try_clone()?))
     }
 
     pub(super) fn meta_stat(&self) -> io::Result<std::fs::Metadata> {
@@ -1327,7 +1466,57 @@ impl CowMetaStore {
     }
 
     pub(super) fn has_pending_work(&self) -> bool {
-        self.has_pending() || self.bitmap_dirty || self.inflight.is_some()
+        self.has_pending()
+            || self.bitmap_dirty
+            || self.inflight.is_some()
+            || self.durable_seq < self.write_seq
+    }
+
+    pub(super) fn sync_target(&self) -> u64 {
+        self.write_seq
+    }
+
+    pub(super) fn mark_external_sync(&mut self, target: u64) {
+        let done = target.min(self.committed_seq).min(self.write_seq);
+        self.durable_seq = self.durable_seq.max(done);
+    }
+
+    pub(super) fn prepare_sync(&mut self, target: u64) -> io::Result<CowSyncStep> {
+        if self.tx.is_some() {
+            return Err(invalid_meta("COW metadata sync inside transaction"));
+        }
+        self.poll_done()?;
+        self.drain_pending_free(usize::MAX)?;
+        self.check_commit_health()?;
+        if self.durable_seq >= target {
+            return Ok(CowSyncStep::Done);
+        }
+        if let Some(seq) = self.inflight {
+            let completion = self
+                .worker
+                .as_ref()
+                .ok_or_else(|| invalid_meta("COW metadata commit worker missing"))?
+                .completion
+                .clone();
+            return Ok(CowSyncStep::Wait { completion, seq });
+        }
+        if self.has_pending() {
+            self.enqueue_job(true)?;
+            let seq = self
+                .inflight
+                .ok_or_else(|| invalid_meta("COW metadata commit was not queued"))?;
+            let completion = self
+                .worker
+                .as_ref()
+                .ok_or_else(|| invalid_meta("COW metadata commit worker missing"))?
+                .completion
+                .clone();
+            return Ok(CowSyncStep::Wait { completion, seq });
+        }
+        if self.committed_seq < target {
+            return Err(invalid_meta("COW metadata target was not committed"));
+        }
+        Ok(CowSyncStep::SyncFile(self.file.try_clone()?))
     }
 
     #[cfg(test)]
@@ -1373,27 +1562,37 @@ impl CowMetaStore {
             header_dirty: self.header_dirty,
             ops_since_flush: self.ops_since_flush,
             commit_error: self.commit_error,
+            write_seq: self.write_seq,
+            inplace_undo: Vec::new(),
         });
         Ok(())
     }
 
     pub(super) fn commit_tx(&mut self) -> io::Result<()> {
-        if self.tx.take().is_none() {
+        let Some(tx) = self.tx.take() else {
             return Err(invalid_meta("COW metadata transaction missing"));
-        }
-        let result = self.maybe_flush();
-        if let Err(e) = &result {
-            if self.commit_error.is_none() {
-                self.commit_error = Some(e.raw_os_error().unwrap_or(libc::EIO));
+        };
+        match self.maybe_flush() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let errno = e.raw_os_error().unwrap_or(libc::EIO);
+                self.restore_tx_undo(tx);
+                if self.commit_error.is_none() {
+                    error!("overlay metadata commit failed: {e}");
+                    self.commit_error = Some(errno);
+                }
+                Err(e)
             }
         }
-        result
     }
 
     pub(super) fn rollback_tx(&mut self) {
-        let Some(tx) = self.tx.take() else {
-            return;
-        };
+        if let Some(tx) = self.tx.take() {
+            self.restore_tx_undo(tx);
+        }
+    }
+
+    fn restore_tx_undo(&mut self, tx: CowTxUndo) {
         self.header = tx.header;
         for (id, old) in tx.dirty_old {
             let mut dirty = self.dirty.borrow_mut();
@@ -1403,6 +1602,18 @@ impl CowMetaStore {
                 }
                 None => {
                     dirty.remove(&id);
+                }
+            }
+        }
+        for (id, key, old_value) in tx.inplace_undo.into_iter().rev() {
+            let mut dirty = self.dirty.borrow_mut();
+            if let Some(page_arc) = dirty.get_mut(&id) {
+                if let CowPage::Leaf { entries, .. } = Arc::make_mut(page_arc) {
+                    if let Ok(i) =
+                        entries.binary_search_by(|(k, _)| k.as_slice().cmp(key.as_slice()))
+                    {
+                        entries[i].1 = old_value;
+                    }
                 }
             }
         }
@@ -1457,12 +1668,31 @@ impl CowMetaStore {
         self.header_dirty = tx.header_dirty;
         self.ops_since_flush = tx.ops_since_flush;
         self.commit_error = tx.commit_error;
-        // Caches might hold pages or decoded values from the rolled-back
-        // generation. They are derived state and safe to rebuild lazily.
+        self.write_seq = tx.write_seq;
         self.cache = RefCell::new(CowCache::new());
         self.raw_cache = RefCell::new(CowRawCache::new());
         self.path_cache = RefCell::new(CowPathCache::new());
         self.blob_cache = RefCell::new(CowBlobCache::new());
+    }
+
+    fn with_internal_tx<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.tx.is_some() {
+            return f(self);
+        }
+        self.begin_tx()?;
+        match f(self) {
+            Ok(value) => {
+                self.commit_tx()?;
+                Ok(value)
+            }
+            Err(e) => {
+                self.rollback_tx();
+                Err(e)
+            }
+        }
     }
 
     fn tx_log_dirty(&mut self, id: u32) {
@@ -1583,6 +1813,7 @@ impl CowMetaStore {
     fn persist_header(&mut self) -> io::Result<()> {
         self.header_dirty = true;
         self.ops_since_flush = self.ops_since_flush.saturating_add(1);
+        self.write_seq = self.write_seq.saturating_add(1);
         if self.tx.is_some() {
             return Ok(());
         }
@@ -1605,9 +1836,29 @@ impl CowMetaStore {
 
     fn process_done(&mut self, done: CommitDone) -> io::Result<()> {
         self.inflight = None;
+        let covered = self.inflight_covered;
+        let was_sync = self.inflight_sync;
+        self.inflight_covered = 0;
+        self.inflight_sync = false;
         if let Err(e) = done.result {
-            self.commit_error = Some(e.raw_os_error().unwrap_or(libc::EIO));
+            let errno = e.raw_os_error().unwrap_or(libc::EIO);
+            if self.commit_error.is_none() {
+                error!("overlay metadata commit failed: {e}");
+            }
+            self.commit_error = Some(errno);
+            self.inflight_pages.clear();
+            self.inflight_blob_raw.clear();
+            self.inflight_ids.clear();
+            self.inflight_free.clear();
+            self.cache = RefCell::new(CowCache::new());
+            self.raw_cache = RefCell::new(CowRawCache::new());
+            self.path_cache = RefCell::new(CowPathCache::new());
+            self.blob_cache = RefCell::new(CowBlobCache::new());
             return Err(e);
+        }
+        self.committed_seq = self.committed_seq.max(covered);
+        if was_sync {
+            self.durable_seq = self.durable_seq.max(covered);
         }
         for (id, raw) in done.raw_pages {
             self.raw_cache.borrow_mut().insert(id, raw);
@@ -1624,23 +1875,28 @@ impl CowMetaStore {
                 to_drop.push(page);
             }
         }
-        self.send_to_reclaimer(to_drop)?;
+        self.send_to_reclaimer(to_drop);
         Ok(())
     }
 
-    fn send_to_reclaimer(&mut self, pages: Vec<Arc<CowPage>>) -> io::Result<()> {
+    fn send_to_reclaimer(&mut self, pages: Vec<Arc<CowPage>>) {
         if pages.is_empty() {
-            return Ok(());
+            return;
         }
         if self.reclaimer.is_none() {
-            self.reclaimer = Some(ReclaimWorker::spawn()?);
+            match ReclaimWorker::spawn() {
+                Ok(worker) => self.reclaimer = Some(worker),
+                Err(_) => {
+                    drop(pages);
+                    return;
+                }
+            }
         }
         if let Some(tx) = self.reclaimer.as_ref().and_then(|r| r.tx.as_ref()) {
             let _ = tx.send(pages);
         } else {
             drop(pages);
         }
-        Ok(())
     }
 
     fn drain_pending_free(&mut self, limit: usize) -> io::Result<()> {
@@ -1663,7 +1919,7 @@ impl CowMetaStore {
             }
             self.raw_cache.borrow_mut().remove(id);
         }
-        self.send_to_reclaimer(to_drop)?;
+        self.send_to_reclaimer(to_drop);
         Ok(())
     }
 
@@ -1674,26 +1930,26 @@ impl CowMetaStore {
         let Some(worker) = self.worker.as_ref() else {
             return Err(invalid_meta("COW metadata commit worker missing"));
         };
-        match worker.done_rx.try_recv() {
-            Ok(done) => self.process_done(done),
-            Err(TryRecvError::Empty) => Ok(()),
-            Err(TryRecvError::Disconnected) => {
-                Err(invalid_meta("COW metadata commit worker disconnected"))
-            }
+        if let Some(done) = worker.completion.take_done() {
+            self.process_done(done)?;
         }
+        Ok(())
     }
 
     fn wait_inflight(&mut self) -> io::Result<()> {
         self.poll_done()?;
-        if self.inflight.is_some() {
-            let done = self
+        if let Some(seq) = self.inflight {
+            let completion = self
                 .worker
                 .as_ref()
                 .ok_or_else(|| invalid_meta("COW metadata commit worker missing"))?
-                .done_rx
-                .recv()
-                .map_err(|_| invalid_meta("COW metadata commit worker disconnected"))?;
-            self.process_done(done)?;
+                .completion
+                .clone();
+            completion.wait_seq(seq);
+            self.poll_done()?;
+            if self.inflight.is_some() {
+                return Err(invalid_meta("COW metadata commit completion missing"));
+            }
         }
         Ok(())
     }
@@ -1723,39 +1979,39 @@ impl CowMetaStore {
             }
             return Ok(());
         }
-        let dirty = std::mem::take(&mut *self.dirty.borrow_mut());
-        let pending_blob = std::mem::take(&mut self.pending_blob_raw);
-        let retired = std::mem::take(&mut self.retired);
-        self.retired_set.clear();
-        let mut tree_pages = Vec::with_capacity(dirty.len());
-        let mut inflight_ids = CowSet::with_capacity_and_hasher(dirty.len() + pending_blob.len(), Default::default());
+        let prev_header = self.header.clone();
+        let prev_header_copy = self.header_copy;
+        let prev_header_dirty = self.header_dirty;
+        let prev_ops_since_flush = self.ops_since_flush;
+        let prev_bitmap_dirty = self.bitmap_dirty;
+        let prev_new_pages = self.new_pages.clone();
+        let mut inflight_ids = CowSet::with_capacity_and_hasher(
+            self.dirty.borrow().len() + self.pending_blob_raw.len(),
+            Default::default(),
+        );
         let mut commit_bitmap = self.bitmap.as_ref().unwrap().clone();
-        for (id, page) in dirty {
-            if id >= self.header.next_page
-                || id as usize >= COW_BITMAP_MAX_PAGES
-                || commit_bitmap[id as usize / 8] & (1 << (id as usize % 8)) == 0
-                || !inflight_ids.insert(id)
-            {
-                return Err(invalid_meta("COW dirty page is not allocated"));
+        {
+            let dirty = self.dirty.borrow();
+            for id in dirty.keys() {
+                if *id >= self.header.next_page
+                    || *id as usize >= COW_BITMAP_MAX_PAGES
+                    || commit_bitmap[*id as usize / 8] & (1 << (*id as usize % 8)) == 0
+                    || !inflight_ids.insert(*id)
+                {
+                    return Err(invalid_meta("COW dirty page is not allocated"));
+                }
             }
-            tree_pages.push((id, page));
-            self.new_pages.remove(&id);
-            debug_assert!(self.tx.is_none());
         }
-        let mut blob_pages = Vec::with_capacity(pending_blob.len());
-        for (id, raw) in pending_blob {
-            if id >= self.header.next_page
-                || id as usize >= COW_BITMAP_MAX_PAGES
-                || commit_bitmap[id as usize / 8] & (1 << (id as usize % 8)) == 0
-                || !inflight_ids.insert(id)
+        for id in self.pending_blob_raw.keys() {
+            if *id >= self.header.next_page
+                || *id as usize >= COW_BITMAP_MAX_PAGES
+                || commit_bitmap[*id as usize / 8] & (1 << (*id as usize % 8)) == 0
+                || !inflight_ids.insert(*id)
             {
                 return Err(invalid_meta("COW blob page is not allocated"));
             }
-            blob_pages.push((id, raw));
-            self.new_pages.remove(&id);
-            debug_assert!(self.tx.is_none());
         }
-        for id in &retired {
+        for id in &self.retired {
             if *id >= self.header.next_page
                 || *id as usize >= COW_BITMAP_MAX_PAGES
                 || inflight_ids.contains(id)
@@ -1788,18 +2044,47 @@ impl CowMetaStore {
         snapshot.bitmap_copy = toggle;
         snapshot.bitmap_crc = bitmap_crc;
         let raw_hdr = encode_cow_header(&snapshot);
-        let mut header_block = vec![0u8; COW_HDR_B_OFF as usize + COW_HDR_LEN];
-        header_block[..COW_HDR_LEN].copy_from_slice(&raw_hdr);
-        header_block[COW_HDR_B_OFF as usize..COW_HDR_B_OFF as usize + COW_HDR_LEN]
-            .copy_from_slice(&raw_hdr);
+        let (header_off, header_block, next_header_copy) = match self.header_copy {
+            None => {
+                // The first commit has no older fallback copy, so write both.
+                let mut block = vec![0u8; COW_HDR_B_OFF as usize + COW_HDR_LEN];
+                block[..COW_HDR_LEN].copy_from_slice(&raw_hdr);
+                block[COW_HDR_B_OFF as usize..COW_HDR_B_OFF as usize + COW_HDR_LEN]
+                    .copy_from_slice(&raw_hdr);
+                (COW_HDR_A_OFF, block, Some(0u8))
+            }
+            Some(active) => {
+                let next = if active == 0 { 1u8 } else { 0u8 };
+                let off = if next == 0 { COW_HDR_A_OFF } else { COW_HDR_B_OFF };
+                (off, raw_hdr.to_vec(), Some(next))
+            }
+        };
         let bitmap_off = if toggle == 0 {
             COW_BITMAP_A_OFF
         } else {
             COW_BITMAP_B_OFF
         };
+        if self.worker.is_none() {
+            self.worker = Some(CommitWorker::spawn(self.file.try_clone()?, self.stats.clone())?);
+        }
+        let dirty = std::mem::take(&mut *self.dirty.borrow_mut());
+        let pending_blob = std::mem::take(&mut self.pending_blob_raw);
+        let retired = std::mem::take(&mut self.retired);
+        self.retired_set.clear();
+        let mut tree_pages = Vec::with_capacity(dirty.len());
+        for (id, page) in dirty {
+            tree_pages.push((id, page));
+            self.new_pages.remove(&id);
+        }
+        let mut blob_pages = Vec::with_capacity(pending_blob.len());
+        for (id, raw) in pending_blob {
+            blob_pages.push((id, raw));
+            self.new_pages.remove(&id);
+        }
         self.header.generation = gen;
         self.header.bitmap_copy = toggle;
         self.header.bitmap_crc = bitmap_crc;
+        self.header_copy = next_header_copy;
         self.header_dirty = false;
         self.ops_since_flush = 0;
         self.bitmap_dirty = false;
@@ -1811,6 +2096,8 @@ impl CowMetaStore {
             self.inflight_blob_raw.insert(*id, raw.clone());
         }
         self.inflight_free = retired;
+        self.inflight_covered = self.write_seq;
+        self.inflight_sync = sync;
         self.inflight = Some(gen);
         let job = CommitJob {
             seq: gen,
@@ -1818,21 +2105,49 @@ impl CowMetaStore {
             blob_pages,
             bitmap: commit_bitmap,
             bitmap_off,
+            header_off,
             header_block,
             sync,
             #[cfg(test)]
             io_delay_us: cow_test_io_delay_us(),
+            #[cfg(test)]
+            fail_stage: self.fail_commit_stage,
         };
-        if self.worker.is_none() {
-            self.worker = Some(CommitWorker::spawn(self.file.try_clone()?, self.stats.clone())?);
-        }
         let tx = self
             .worker
             .as_ref()
             .and_then(|w| w.tx.as_ref())
             .ok_or_else(|| invalid_meta("COW commit worker stopped"))?;
-        if tx.send(job).is_err() {
+        if let Err(mpsc::SendError(job)) = tx.send(job) {
+            let CommitJob {
+                tree_pages,
+                blob_pages,
+                ..
+            } = job;
+            self.header = prev_header;
+            self.header_copy = prev_header_copy;
+            self.header_dirty = prev_header_dirty;
+            self.ops_since_flush = prev_ops_since_flush;
+            self.bitmap_dirty = prev_bitmap_dirty;
+            self.new_pages = prev_new_pages;
+            {
+                let mut dirty = self.dirty.borrow_mut();
+                for (id, page) in tree_pages {
+                    dirty.insert(id, page);
+                }
+            }
+            self.pending_blob_raw = blob_pages.into_iter().collect();
+            self.retired = self.inflight_free.clone();
+            self.retired_set = self.retired.iter().copied().collect();
+            self.inflight_ids.clear();
+            self.inflight_pages.clear();
+            self.inflight_blob_raw.clear();
+            self.inflight_free.clear();
+            self.inflight_covered = 0;
+            self.inflight_sync = false;
             self.inflight = None;
+            error!("overlay metadata commit queue failed: worker stopped");
+            self.commit_error = Some(libc::EIO);
             return Err(invalid_meta("COW commit worker stopped"));
         }
         Ok(())
@@ -1855,6 +2170,7 @@ impl CowMetaStore {
                 self.wait_inflight()?;
             }
             self.file.sync_data()?;
+            self.durable_seq = self.durable_seq.max(self.committed_seq.min(self.write_seq));
         }
         Ok(())
     }
@@ -2184,15 +2500,6 @@ impl CowMetaStore {
         Ok(())
     }
 
-    fn page_offset(&self, id: u32) -> io::Result<u64> {
-        if id == COW_ROOT_NONE || id >= self.header.next_page {
-            return Err(invalid_meta("COW page id out of range"));
-        }
-        COW_DATA_START
-            .checked_add(id as u64 * COW_PAGE_SIZE as u64)
-            .ok_or_else(|| invalid_meta("COW page offset overflow"))
-    }
-
     fn read_physical_raw(&self, id: u32) -> io::Result<Arc<Vec<u8>>> {
         self.check_commit_health()?;
         if let Some(raw) = self.inflight_blob_raw.get(&id) {
@@ -2247,16 +2554,6 @@ impl CowMetaStore {
         Ok(page)
     }
 
-    fn page_for_update(&mut self, id: u32) -> io::Result<(u32, CowPage)> {
-        if let Some(p) = self.dirty.borrow().get(&id) {
-            return Ok((id, (**p).clone()));
-        }
-        let page = (*self.read_page(id)?).clone();
-        let new_id = self.alloc_page()?;
-        self.retired.push(id);
-        Ok((new_id, page))
-    }
-
     fn store_dirty(&mut self, id: u32, page: CowPage) {
         self.dirty_insert(id, Arc::new(page));
     }
@@ -2306,6 +2603,46 @@ impl CowMetaStore {
         if !self.new_pages.contains(&leaf_id) {
             return Ok(false);
         }
+        let can_undo_entry = self
+            .tx
+            .as_ref()
+            .map_or(false, |tx| !tx.dirty_old.contains_key(&leaf_id));
+        if can_undo_entry {
+            let undo_entry = {
+                let mut dirty = self.dirty.borrow_mut();
+                let Some(page_arc) = dirty.get_mut(&leaf_id) else {
+                    return Ok(false);
+                };
+                match Arc::get_mut(page_arc) {
+                    Some(CowPage::Leaf {
+                        tree: pt,
+                        entries,
+                    }) => {
+                        if *pt != tree {
+                            return Err(invalid_meta("COW tree kind mismatch"));
+                        }
+                        let Ok(i) = entries.binary_search_by(|(k, _)| k.as_slice().cmp(key))
+                        else {
+                            return Ok(false);
+                        };
+                        if !cow_leaf_update_fits(entries, i, value.len())? {
+                            return Ok(false);
+                        }
+                        let old_value = entries[i].1.clone();
+                        entries[i].1.clear();
+                        entries[i].1.extend_from_slice(value);
+                        Some((leaf_id, key.to_vec(), old_value))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(entry) = undo_entry {
+                if let Some(tx) = self.tx.as_mut() {
+                    tx.inplace_undo.push(entry);
+                }
+                return Ok(true);
+            }
+        }
         self.tx_log_dirty(leaf_id);
         let mut dirty = self.dirty.borrow_mut();
         let Some(page_arc) = dirty.get_mut(&leaf_id) else {
@@ -2321,20 +2658,8 @@ impl CowMetaStore {
         let Ok(i) = entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) else {
             return Ok(false);
         };
-        let new_len = value.len();
-        if new_len > u16::MAX as usize {
+        if !cow_leaf_update_fits(entries, i, value.len())? {
             return Ok(false);
-        }
-        let mut off = COW_PAGE_HDR;
-        for (j, (k, v)) in entries.iter().enumerate() {
-            let vlen = if j == i { new_len } else { v.len() };
-            if k.len() > MAX_PATH_LEN + MAX_XATTR_NAME + 1 || vlen > u16::MAX as usize {
-                return Err(invalid_meta("COW leaf entry too large"));
-            }
-            off = off.saturating_add(4 + k.len() + 4 + vlen);
-            if off > COW_PAGE_SIZE {
-                return Ok(false);
-            }
         }
         entries[i].1.clear();
         entries[i].1.extend_from_slice(value);
@@ -2727,6 +3052,11 @@ impl CowMetaStore {
                     self.retire_page(page_id)?;
                     return Ok((None, None));
                 }
+                if new_children.len() == 1 {
+                    let (first, child) = new_children.pop().unwrap();
+                    self.retire_page(page_id)?;
+                    return Ok((Some(child), Some(first)));
+                }
                 let first = new_children[0].0.clone();
                 let internal = CowPage::Internal {
                     tree,
@@ -2839,6 +3169,10 @@ impl CowMetaStore {
                 self.retire_page(page_id)?;
                 if new_children.is_empty() {
                     return Ok((None, None, true));
+                }
+                if new_children.len() == 1 {
+                    let (first, child) = new_children.pop().unwrap();
+                    return Ok((Some(child), Some(first), true));
                 }
                 let first = new_children[0].0.clone();
                 let internal = CowPage::Internal {
@@ -3065,6 +3399,13 @@ impl CowMetaStore {
     }
 
     fn write_blob(&mut self, data: &[u8]) -> io::Result<(u32, u32, u32, bool)> {
+        #[cfg(test)]
+        if self.fail_blob_write {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected COW blob write failure",
+            ));
+        }
         let crc = cow_crc32(data);
         let count = if data.is_empty() {
             0
@@ -3372,6 +3713,7 @@ impl CowMetaStore {
         Ok(self.get_meta(rel)?.and_then(|m| m.redirect))
     }
 
+    #[cfg(test)]
     pub(super) fn get_override(&self, rel: &[u8]) -> io::Result<Option<Override>> {
         if !valid_meta_path(rel) {
             return Err(einval());
@@ -3425,15 +3767,15 @@ impl CowMetaStore {
         }))
     }
 
-    pub(super) fn ensure_entry_room(&mut self, rel: &[u8]) -> io::Result<bool> {
-        self.check_commit_health()?;
-        if self.lookup_raw(CowTree::Meta, rel)?.is_some() {
-            return Ok(true);
-        }
-        Ok((self.header.live_paths as usize) < MAX_META_ENTRIES)
+    pub(super) fn update_meta_fields(
+        &mut self,
+        rel: &[u8],
+        f: impl FnOnce(&mut MetaFields),
+    ) -> io::Result<()> {
+        self.with_internal_tx(|s| s.update_meta_fields_inner(rel, f))
     }
 
-    pub(super) fn update_meta_fields(
+    fn update_meta_fields_inner(
         &mut self,
         rel: &[u8],
         f: impl FnOnce(&mut MetaFields),
@@ -3522,6 +3864,10 @@ impl CowMetaStore {
     }
 
     pub(super) fn update_xattr(&mut self, rel: &[u8], op: XattrOp) -> io::Result<()> {
+        self.with_internal_tx(|s| s.update_xattr_inner(rel, op))
+    }
+
+    fn update_xattr_inner(&mut self, rel: &[u8], op: XattrOp) -> io::Result<()> {
         if !valid_meta_path(rel) {
             return Err(einval());
         }
@@ -3668,6 +4014,10 @@ impl CowMetaStore {
     /// Immutable blob extents are shared and marked so neither path frees them
     /// while the other still references them; compaction reclaims them.
     pub(super) fn copy_override_entry(&mut self, src: &[u8], dst: &[u8]) -> io::Result<()> {
+        self.with_internal_tx(|s| s.copy_override_entry_inner(src, dst))
+    }
+
+    fn copy_override_entry_inner(&mut self, src: &[u8], dst: &[u8]) -> io::Result<()> {
         self.check_commit_health()?;
         if !valid_meta_path(src) || !valid_meta_path(dst) {
             return Err(einval());
@@ -3793,9 +4143,8 @@ impl CowMetaStore {
             let key = xattr_tree_key(dst, name);
             self.insert_key(CowTree::Xattr, &key, raw)?;
         }
-        if dst_existing.is_none() {
-            self.header.live_paths = self.header.live_paths.saturating_add(1);
-        }
+        // If dst existed, remove_exact above decremented the path count.
+        self.header.live_paths = self.header.live_paths.saturating_add(1);
         self.header.meta_bytes = new_meta_bytes;
         self.header.xattr_bytes = new_xb;
         if fields.redirect.is_some() {
@@ -3813,7 +4162,13 @@ impl CowMetaStore {
         self.persist_header()
     }
 
+    #[cfg(test)]
     pub(super) fn put_override(&mut self, rel: &[u8], ov: &Override) -> io::Result<()> {
+        self.with_internal_tx(|s| s.put_override_inner(rel, ov))
+    }
+
+    #[cfg(test)]
+    fn put_override_inner(&mut self, rel: &[u8], ov: &Override) -> io::Result<()> {
         self.check_commit_health()?;
         if !valid_meta_path(rel) {
             return Err(einval());
@@ -3915,6 +4270,10 @@ impl CowMetaStore {
     }
 
     pub(super) fn remove_exact(&mut self, rel: &[u8]) -> io::Result<()> {
+        self.with_internal_tx(|s| s.remove_exact_inner(rel))
+    }
+
+    fn remove_exact_inner(&mut self, rel: &[u8]) -> io::Result<()> {
         self.check_commit_health()?;
         if !valid_meta_path(rel) {
             return Err(einval());
@@ -3965,6 +4324,10 @@ impl CowMetaStore {
     }
 
     pub(super) fn remove_tree(&mut self, rel: &[u8]) -> io::Result<()> {
+        self.with_internal_tx(|s| s.remove_tree_inner(rel))
+    }
+
+    fn remove_tree_inner(&mut self, rel: &[u8]) -> io::Result<()> {
         self.check_commit_health()?;
         if !valid_meta_path(rel) {
             return Err(einval());
@@ -4056,6 +4419,10 @@ impl CowMetaStore {
     }
 
     pub(super) fn rename_prefix(&mut self, old_rel: &[u8], new_rel: &[u8]) -> io::Result<()> {
+        self.with_internal_tx(|s| s.rename_prefix_inner(old_rel, new_rel))
+    }
+
+    fn rename_prefix_inner(&mut self, old_rel: &[u8], new_rel: &[u8]) -> io::Result<()> {
         self.check_commit_health()?;
         if !valid_meta_path(old_rel)
             || !valid_meta_path(new_rel)
@@ -4120,9 +4487,6 @@ impl CowMetaStore {
             if !valid_meta_path(&nk) {
                 return Err(einval());
             }
-            if self.lookup_raw(CowTree::Meta, &nk)?.is_some() {
-                return Err(io::Error::from_raw_os_error(libc::EEXIST));
-            }
             meta_new.push((nk, raw.clone()));
         }
         let mut xattr_new = Vec::with_capacity(xattr_old.len());
@@ -4145,10 +4509,47 @@ impl CowMetaStore {
                 return Err(einval());
             }
             let nk = xattr_tree_key(&npath, name);
-            if self.lookup_raw(CowTree::Xattr, &nk)?.is_some() {
-                return Err(io::Error::from_raw_os_error(libc::EEXIST));
-            }
             xattr_new.push((nk, raw.clone()));
+        }
+        if !meta_new.is_empty() {
+            let new_keys: CowSet<&[u8]> = meta_new.iter().map(|(k, _)| k.as_slice()).collect();
+            let dest_upper = prefix_upper(&new_rel);
+            let mut existing = Vec::new();
+            self.collect_range(
+                CowTree::Meta,
+                Some(&new_rel),
+                dest_upper.as_deref(),
+                &mut existing,
+            )?;
+            for (k, _) in existing {
+                if (k.as_slice() == new_rel || k.starts_with(&new_child))
+                    && new_keys.contains(k.as_slice())
+                {
+                    return Err(io::Error::from_raw_os_error(libc::EEXIST));
+                }
+            }
+        }
+        if !xattr_new.is_empty() {
+            let new_keys: CowSet<&[u8]> = xattr_new.iter().map(|(k, _)| k.as_slice()).collect();
+            let dest_upper = prefix_upper(&new_rel);
+            let mut existing = Vec::new();
+            self.collect_range(
+                CowTree::Xattr,
+                Some(&new_rel),
+                dest_upper.as_deref(),
+                &mut existing,
+            )?;
+            for (k, _) in existing {
+                let Some(nul) = k.iter().position(|b| *b == 0) else {
+                    continue;
+                };
+                let path = &k[..nul];
+                if (path == new_rel || path.starts_with(&new_child))
+                    && new_keys.contains(k.as_slice())
+                {
+                    return Err(io::Error::from_raw_os_error(libc::EEXIST));
+                }
+            }
         }
         let mut old_total = 0u64;
         for (k, encoded) in &meta_old {
@@ -4184,6 +4585,7 @@ impl CowMetaStore {
         self.persist_header()
     }
 
+    #[cfg(test)]
     pub(super) fn visible_entries_with_prefix(
         &mut self,
         rel: &[u8],
@@ -4310,6 +4712,7 @@ impl CowMetaStore {
         Ok(Some(children[0].1))
     }
 
+    #[cfg(test)]
     fn bulk_load_tree(
         &mut self,
         tree: CowTree,
@@ -4318,85 +4721,6 @@ impl CowMetaStore {
         let root = self.bulk_build_tree(tree, entries)?;
         self.set_root_id(tree, root.unwrap_or(COW_ROOT_NONE));
         Ok(())
-    }
-
-    fn collect_tree_pages(
-        &self,
-        tree: CowTree,
-        root: u32,
-        out: &mut HashSet<u32>,
-    ) -> io::Result<()> {
-        if root == COW_ROOT_NONE {
-            return Ok(());
-        }
-        let mut stack = vec![root];
-        let mut seen = CowSet::default();
-        while let Some(id) = stack.pop() {
-            if id >= self.header.next_page || !seen.insert(id) {
-                return Err(invalid_meta("COW tree page out of range or cyclic"));
-            }
-            out.insert(id);
-            let page = self.read_page(id)?;
-            match &*page {
-                CowPage::Leaf { tree: pt, .. } => {
-                    if *pt != tree {
-                        return Err(invalid_meta("COW tree kind mismatch"));
-                    }
-                }
-                CowPage::Internal { tree: pt, children } => {
-                    if *pt != tree {
-                        return Err(invalid_meta("COW tree kind mismatch"));
-                    }
-                    for (_, child) in children {
-                        stack.push(*child);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn collect_blob_pages(
-        &self,
-        first: u32,
-        len: u32,
-        out: &mut HashSet<u32>,
-    ) -> io::Result<()> {
-        if len == 0 || first == COW_ROOT_NONE {
-            return Ok(());
-        }
-        let count = (len as usize).div_ceil(COW_PAGE_PAYLOAD);
-        let mut page_id = first;
-        let mut buf = vec![0u8; COW_PAGE_SIZE];
-        for i in 0..count {
-            if page_id == COW_ROOT_NONE
-                || page_id >= self.header.next_page
-                || !out.insert(page_id)
-            {
-                return Err(invalid_meta("invalid COW blob chain"));
-            }
-            let off = COW_DATA_START + page_id as u64 * COW_PAGE_SIZE as u64;
-            cow_read_at(&self.file, off, &mut buf)?;
-            let (next, _) = decode_blob_page(&buf)?;
-            if i + 1 < count {
-                if next == COW_ROOT_NONE {
-                    return Err(invalid_meta("truncated COW blob chain"));
-                }
-                page_id = next;
-            }
-        }
-        Ok(())
-    }
-
-    fn drop_cached_page(&mut self, id: u32) {
-        self.dirty_remove(id);
-        self.pending_blob_remove(id);
-        self.new_pages_remove(id);
-        let removed = { self.cache.borrow_mut().remove(id) };
-        if let Some(page) = removed {
-            let _ = self.send_to_reclaimer(vec![page]);
-        }
-        self.raw_cache.borrow_mut().remove(id);
     }
 
     #[cfg(test)]
@@ -4552,6 +4876,7 @@ impl CowMetaStore {
         let build: io::Result<CowMetaStore> = (|| {
             let mut new_store = Self::from_open_file(tmp, self.upper.try_clone()?)?;
             let mut new_xattr = Vec::with_capacity(xattr_entries.len());
+            let mut blob_map: CowMap<u32, CowXattrVal> = CowMap::default();
             for (key, raw) in xattr_entries {
                 let val = CowXattrVal::decode(&raw)?;
                 let new_raw = match val {
@@ -4562,10 +4887,20 @@ impl CowMetaStore {
                         len,
                         crc,
                         contiguous,
-                        ..
+                        shared,
                     } => {
-                        let data = self.read_blob_value(first, len, crc, contiguous)?;
-                        new_store.write_xattr_value(&data)?.encode()
+                        if let Some(existing) = blob_map.get(&first) {
+                            existing.encode()
+                        } else {
+                            let data = self.read_blob_value(first, len, crc, contiguous)?;
+                            let mut value = new_store.write_xattr_value(&data)?;
+                            if let CowXattrVal::Blob { shared: target, .. } = &mut value {
+                                *target = shared;
+                            }
+                            let encoded = value.encode();
+                            blob_map.insert(first, value);
+                            encoded
+                        }
                     }
                 };
                 new_xattr.push((key, new_raw));
@@ -4624,7 +4959,9 @@ impl Drop for CowMetaStore {
             self.rollback_tx();
         }
         if !self.closed {
-            let _ = self.commit_pending(true);
+            if let Err(e) = self.commit_pending(true) {
+                error!("overlay metadata sync on drop failed: {e}");
+            }
             self.closed = true;
         }
     }
@@ -5969,6 +6306,826 @@ cache_pages={} dirty_pages={}",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn cow_transaction_rolls_back_in_place_leaf_updates() {
+        let dir = tmpdir("inplaceundo");
+        let mut store = open_at(&dir);
+        store
+            .update_meta_fields(b"p", |f| f.mode = Some(0o600))
+            .unwrap();
+        store
+            .update_xattr(
+                b"p",
+                XattrOp::Set(b"user.x".to_vec(), b"old".to_vec()),
+            )
+            .unwrap();
+        store.begin_tx().unwrap();
+        for i in 0..10u32 {
+            store
+                .update_meta_fields(b"p", |f| f.mode = Some(0o640 + i % 2))
+                .unwrap();
+            store
+                .update_xattr(
+                    b"p",
+                    XattrOp::Set(b"user.x".to_vec(), vec![i as u8; 10]),
+                )
+                .unwrap();
+        }
+        store.rollback_tx();
+        assert_eq!(
+            store.get_meta(b"p").unwrap().unwrap().mode,
+            Some(0o600)
+        );
+        assert_eq!(
+            store.get_xattr(b"p", b"user.x").unwrap().unwrap(),
+            b"old"
+        );
+        store.verify_accounting().unwrap();
+        store.check_tree_invariants(CowTree::Meta).unwrap();
+        store.check_tree_invariants(CowTree::Xattr).unwrap();
+        store
+            .update_meta_fields(b"p", |f| f.mode = Some(0o644))
+            .unwrap();
+        store.sync_meta().unwrap();
+        drop(store);
+        let store = open_at(&dir);
+        assert_eq!(
+            store.get_meta(b"p").unwrap().unwrap().mode,
+            Some(0o644)
+        );
+        assert_eq!(
+            store.get_xattr(b"p", b"user.x").unwrap().unwrap(),
+            b"old"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cow_commit_run_chunking_and_external_sync_roundtrip() {
+        let dir = tmpdir("chunk");
+        let entries_n = 140_000u32;
+        {
+            let mut store = open_at(&dir);
+            let entries: Vec<(Vec<u8>, MetaFields)> = (0..entries_n)
+                .map(|i| {
+                    (
+                        format!("d{:04}/f{:06}", i / 1000, i % 1000).into_bytes(),
+                        MetaFields {
+                            uid: Some(7),
+                            gid: Some(8),
+                            mode: Some(0o600),
+                            redirect: None,
+                        },
+                    )
+                })
+                .collect();
+            store.bulk_load_meta_for_test(entries).unwrap();
+            assert!(store.dirty.borrow().len() >= 512);
+            store.sync_meta().unwrap();
+        }
+        let mut store = open_at(&dir);
+        assert_eq!(store.live_record_count(), entries_n as usize);
+        store.check_tree_invariants(CowTree::Meta).unwrap();
+        store.verify_accounting().unwrap();
+        assert_eq!(
+            store.get_meta(b"d0000/f000000").unwrap().unwrap().mode,
+            Some(0o600)
+        );
+        assert_eq!(
+            store.get_meta(b"d0139/f000999").unwrap().unwrap().uid,
+            Some(7)
+        );
+
+        // Background async commit followed by the lock-free sync protocol:
+        // wait for the in-flight job, then fsync the metadata fd once.
+        store
+            .update_meta_fields(b"d0000/f000000", |f| f.mode = Some(0o640))
+            .unwrap();
+        let target = store.sync_target();
+        store.enqueue_job(false).unwrap();
+        loop {
+            match store.prepare_sync(target).unwrap() {
+                CowSyncStep::Wait { completion, seq } => {
+                    completion.wait_seq(seq);
+                }
+                CowSyncStep::SyncFile(file) => {
+                    file.sync_data().unwrap();
+                    store.mark_external_sync(target);
+                    break;
+                }
+                CowSyncStep::Done => break,
+            }
+        }
+        assert!(!store.has_pending_work());
+        drop(store);
+        let store = open_at(&dir);
+        assert_eq!(
+            store.get_meta(b"d0000/f000000").unwrap().unwrap().mode,
+            Some(0o640)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    impl CowMetaStore {
+        fn test_inflight_clean(&self) -> bool {
+            self.inflight.is_none()
+                && self.inflight_pages.is_empty()
+                && self.inflight_blob_raw.is_empty()
+                && self.inflight_ids.is_empty()
+                && self.inflight_free.is_empty()
+        }
+
+        fn check_tree_invariants(&self, tree: CowTree) -> io::Result<()> {
+            fn walk(
+                store: &CowMetaStore,
+                id: u32,
+                tree: CowTree,
+                seen: &mut CowSet<u32>,
+            ) -> io::Result<(Vec<u8>, Vec<u8>)> {
+                if id == COW_ROOT_NONE || id >= store.header.next_page {
+                    return Err(invalid_meta("COW tree page out of range"));
+                }
+                if !seen.insert(id) {
+                    return Err(invalid_meta("COW tree page reused or cyclic"));
+                }
+                let page = store.read_page(id)?;
+                match &*page {
+                    CowPage::Leaf {
+                        tree: pt,
+                        entries,
+                    } => {
+                        if *pt != tree {
+                            return Err(invalid_meta("COW tree kind mismatch"));
+                        }
+                        if entries.is_empty() {
+                            return Err(invalid_meta("empty COW leaf"));
+                        }
+                        for pair in entries.windows(2) {
+                            if pair[0].0 >= pair[1].0 {
+                                return Err(invalid_meta("COW leaf keys not sorted"));
+                            }
+                        }
+                        for (key, value) in entries {
+                            if key.len() > MAX_PATH_LEN + MAX_XATTR_NAME + 1 {
+                                return Err(invalid_meta("COW leaf key too long"));
+                            }
+                            if tree == CowTree::Meta {
+                                if !valid_meta_path(key) {
+                                    return Err(invalid_meta("invalid COW metadata path"));
+                                }
+                                let raw = store.decode_meta_leaf_value(value)?;
+                                decode_override_meta(&raw)?;
+                            } else {
+                                let Some(nul) = key.iter().position(|b| *b == 0) else {
+                                    return Err(invalid_meta("COW xattr key missing separator"));
+                                };
+                                if !valid_meta_path(&key[..nul])
+                                    || !valid_meta_xattr_name(&key[nul + 1..])
+                                {
+                                    return Err(invalid_meta("invalid COW xattr key"));
+                                }
+                                let val = CowXattrVal::decode(value)?;
+                                if let CowXattrVal::Blob { len, first, .. } = val {
+                                    if len as usize > MAX_XATTR_VALUE
+                                        || first >= store.header.next_page
+                                    {
+                                        return Err(invalid_meta("invalid COW blob reference"));
+                                    }
+                                }
+                            }
+                        }
+                        Ok((
+                            entries[0].0.clone(),
+                            entries[entries.len() - 1].0.clone(),
+                        ))
+                    }
+                    CowPage::Internal {
+                        tree: pt,
+                        children,
+                    } => {
+                        if *pt != tree {
+                            return Err(invalid_meta("COW tree kind mismatch"));
+                        }
+                        if children.len() < 2 {
+                            return Err(invalid_meta("COW internal node has one child"));
+                        }
+                        let mut prev_last: Option<Vec<u8>> = None;
+                        let mut first = None;
+                        let mut last = None;
+                        for (separator, child) in children {
+                            let (child_first, child_last) =
+                                walk(store, *child, tree, seen)?;
+                            if separator.as_slice() != child_first.as_slice() {
+                                return Err(invalid_meta("COW internal separator mismatch"));
+                            }
+                            if let Some(prev) = &prev_last {
+                                if prev.as_slice() >= child_first.as_slice() {
+                                    return Err(invalid_meta("COW child ranges overlap"));
+                                }
+                            }
+                            if first.is_none() {
+                                first = Some(child_first);
+                            }
+                            prev_last = Some(child_last.clone());
+                            last = Some(child_last);
+                        }
+                        Ok((first.unwrap(), last.unwrap()))
+                    }
+                }
+            }
+            let root = self.root_id(tree);
+            if root == COW_ROOT_NONE {
+                return Ok(());
+            }
+            let mut seen = CowSet::default();
+            let _ = walk(self, root, tree, &mut seen)?;
+            Ok(())
+        }
+
+        fn verify_accounting(&self) -> io::Result<()> {
+            let meta = self.collect_all_owned_current(CowTree::Meta)?;
+            let xattr = self.collect_all_owned_current(CowTree::Xattr)?;
+            let mut meta_paths = CowSet::default();
+            let mut meta_bytes = 0u64;
+            for (key, encoded) in &meta {
+                if !valid_meta_path(key) {
+                    return Err(invalid_meta("invalid COW metadata path"));
+                }
+                meta_paths.insert(key.clone());
+                let logical = self.decode_meta_leaf_value(encoded)?;
+                decode_override_meta(&logical)?;
+                meta_bytes = meta_bytes
+                    .checked_add(cow_meta_entry_bytes(key, &logical))
+                    .ok_or_else(|| invalid_meta("COW metadata accounting overflow"))?;
+            }
+            let mut xattr_bytes = 0u64;
+            for (key, raw) in &xattr {
+                let Some(nul) = key.iter().position(|b| *b == 0) else {
+                    return Err(invalid_meta("COW xattr key missing separator"));
+                };
+                let path = &key[..nul];
+                let name = &key[nul + 1..];
+                if !meta_paths.contains(path) {
+                    return Err(invalid_meta("COW xattr references a missing path"));
+                }
+                if !valid_meta_path(path) || !valid_meta_xattr_name(name) {
+                    return Err(invalid_meta("invalid COW xattr key"));
+                }
+                let val = CowXattrVal::decode(raw)?;
+                let state = match &val {
+                    CowXattrVal::Masked => XattrState::Masked,
+                    _ => XattrState::Present(name.len() + val.value_len() + 8),
+                };
+                xattr_bytes = xattr_bytes
+                    .checked_add(old_entry_bytes(state, name) as u64)
+                    .ok_or_else(|| invalid_meta("COW xattr accounting overflow"))?;
+            }
+            if self.header.live_paths as usize != meta.len()
+                || self.header.meta_bytes != meta_bytes
+                || self.header.xattr_bytes != xattr_bytes
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "COW metadata accounting mismatch: paths {}/{} meta {}/{} xattr {}/{}",
+                        self.header.live_paths,
+                        meta.len(),
+                        self.header.meta_bytes,
+                        meta_bytes,
+                        self.header.xattr_bytes,
+                        xattr_bytes
+                    ),
+                ));
+            }
+            Ok(())
+        }
+
+        fn test_reachable_pages(&self) -> io::Result<CowSet<u32>> {
+            let mut pages = CowSet::default();
+            for tree in [CowTree::Meta, CowTree::Xattr] {
+                let root = self.root_id(tree);
+                if root == COW_ROOT_NONE {
+                    continue;
+                }
+                let mut stack = vec![root];
+                let mut seen = CowSet::default();
+                while let Some(id) = stack.pop() {
+                    if id >= self.header.next_page || !seen.insert(id) || !pages.insert(id) {
+                        return Err(invalid_meta("COW tree page reused or out of range"));
+                    }
+                    let page = self.read_page(id)?;
+                    match &*page {
+                        CowPage::Leaf { tree: pt, .. } | CowPage::Internal { tree: pt, .. } => {
+                            if *pt != tree {
+                                return Err(invalid_meta("COW tree kind mismatch"));
+                            }
+                        }
+                    }
+                    if let CowPage::Internal { children, .. } = &*page {
+                        for (_, child) in children {
+                            stack.push(*child);
+                        }
+                    }
+                }
+            }
+            let mut tree_pages = pages.clone();
+            let mut blob_seen: CowMap<u32, (u32, bool)> = CowMap::default();
+            for (_, raw) in self.collect_all_owned_current(CowTree::Xattr)? {
+                if let CowXattrVal::Blob {
+                    first,
+                    len,
+                    contiguous,
+                    ..
+                } = CowXattrVal::decode(&raw)?
+                {
+                    if let Some(prev) = blob_seen.get(&first) {
+                        if *prev != (len, contiguous) {
+                            return Err(invalid_meta("COW blob extent reused with different shape"));
+                        }
+                        continue;
+                    }
+                    blob_seen.insert(first, (len, contiguous));
+                    let count = (len as usize).div_ceil(COW_PAGE_PAYLOAD);
+                    if contiguous {
+                        for i in 0..count {
+                            let id = first + i as u32;
+                            if tree_pages.contains(&id) || !pages.insert(id) {
+                                return Err(invalid_meta("COW blob page overlap"));
+                            }
+                        }
+                    } else {
+                        let mut page_id = first;
+                        for i in 0..count {
+                            if tree_pages.contains(&page_id) || !pages.insert(page_id) {
+                                return Err(invalid_meta("COW blob page overlap"));
+                            }
+                            if i + 1 < count {
+                                let raw = self.read_physical_raw(page_id)?;
+                                let (next, _) = decode_blob_page(&raw)?;
+                                page_id = next;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = &mut tree_pages;
+            Ok(pages)
+        }
+    }
+
+    #[test]
+    fn cow_atomic_mutation_failure_rolls_back_without_partial_state() {
+        let dir = tmpdir("atomic");
+        let mut store = open_at(&dir);
+        store
+            .update_meta_fields(b"keep", |f| f.mode = Some(0o600))
+            .unwrap();
+        store
+            .update_xattr(b"keep", XattrOp::Set(b"user.k".to_vec(), b"v".to_vec()))
+            .unwrap();
+        store.sync_meta().unwrap();
+        let path = dir.join(".sandswap-meta");
+        let before_bytes = std::fs::read(&path).unwrap();
+        let before_usage = store.usage_for_test();
+        store.set_fail_blob_write_for_test(true);
+        assert!(store
+            .update_xattr(
+                b"new",
+                XattrOp::Set(b"user.big".to_vec(), vec![7u8; 2000])
+            )
+            .is_err());
+        assert_eq!(store.usage_for_test(), before_usage);
+        assert!(store.get_meta(b"new").unwrap().is_none());
+        assert_eq!(store.get_xattr(b"new", b"user.big").unwrap(), None);
+        assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
+        assert!(store.test_inflight_clean());
+        store.set_fail_blob_write_for_test(false);
+        store.check_tree_invariants(CowTree::Meta).unwrap();
+        store.check_tree_invariants(CowTree::Xattr).unwrap();
+        store.verify_accounting().unwrap();
+        store
+            .update_xattr(
+                b"new",
+                XattrOp::Set(b"user.big".to_vec(), vec![7u8; 2000]),
+            )
+            .unwrap();
+        store.verify_accounting().unwrap();
+        store.sync_meta().unwrap();
+        drop(store);
+        let store = open_at(&dir);
+        assert_eq!(store.get_xattr(b"new", b"user.big").unwrap().unwrap().len(), 2000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cow_commit_stage_failure_recovers_previous_generation() {
+        for stage in 1..=4u8 {
+            let dir = tmpdir(&format!("stage{stage}"));
+            let mut store = open_at(&dir);
+            store
+                .update_meta_fields(b"etc/hosts", |f| {
+                    f.mode = Some(0o600);
+                    f.uid = Some(7);
+                })
+                .unwrap();
+            store
+                .update_xattr(
+                    b"etc/hosts",
+                    XattrOp::Set(b"user.k".to_vec(), b"old".to_vec()),
+                )
+                .unwrap();
+            store.sync_meta().unwrap();
+            store.set_fail_commit_stage_for_test(stage);
+            store
+                .update_meta_fields(b"etc/hosts", |f| {
+                    f.mode = Some(0o640);
+                    f.uid = Some(8);
+                })
+                .unwrap();
+            store
+                .update_xattr(
+                    b"etc/hosts",
+                    XattrOp::Set(b"user.k".to_vec(), b"new".to_vec()),
+                )
+                .unwrap();
+            assert!(store.sync_meta().is_err());
+            assert!(store.check_health().is_err());
+            assert!(store
+                .update_meta_fields(b"etc/hosts", |f| f.mode = Some(0o644))
+                .is_err());
+            assert!(store.test_inflight_clean());
+            drop(store);
+            let mut store = open_at(&dir);
+            let meta = store.get_meta(b"etc/hosts").unwrap().unwrap();
+            if stage <= 3 {
+                assert_eq!((meta.mode, meta.uid), (Some(0o600), Some(7)));
+                assert_eq!(
+                    store.get_xattr(b"etc/hosts", b"user.k").unwrap().unwrap(),
+                    b"old"
+                );
+            } else {
+                assert_eq!((meta.mode, meta.uid), (Some(0o640), Some(8)));
+                assert_eq!(
+                    store.get_xattr(b"etc/hosts", b"user.k").unwrap().unwrap(),
+                    b"new"
+                );
+            }
+            store.check_tree_invariants(CowTree::Meta).unwrap();
+            store.check_tree_invariants(CowTree::Xattr).unwrap();
+            store.verify_accounting().unwrap();
+            store
+                .update_meta_fields(b"etc/after", |f| f.mode = Some(0o644))
+                .unwrap();
+            store.sync_meta().unwrap();
+            drop(store);
+            let store = open_at(&dir);
+            assert_eq!(store.get_meta(b"etc/after").unwrap().unwrap().mode, Some(0o644));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn cow_shared_blobs_three_links_overwrite_and_compaction_dedup() {
+        let dir = tmpdir("shared3");
+        let big = vec![0x5Au8; 20_000];
+        let big2 = vec![0xA5u8; 12_000];
+        let mut store = open_at(&dir);
+        store
+            .update_meta_fields(b"a", |f| {
+                f.uid = Some(1);
+                f.mode = Some(0o600);
+            })
+            .unwrap();
+        store
+            .update_xattr(b"a", XattrOp::Set(b"user.big".to_vec(), big.clone()))
+            .unwrap();
+        store.copy_override_entry(b"a", b"b").unwrap();
+        store.copy_override_entry(b"a", b"c").unwrap();
+        store
+            .update_meta_fields(b"d", |f| f.mode = Some(0o644))
+            .unwrap();
+        store
+            .update_xattr(b"d", XattrOp::Set(b"user.big".to_vec(), big2.clone()))
+            .unwrap();
+        // Overwrite an existing destination, replacing its old metadata/blob.
+        store.copy_override_entry(b"a", b"d").unwrap();
+        store.sync_meta().unwrap();
+        for p in [b"a".as_slice(), b"b", b"c", b"d"] {
+            assert_eq!(
+                store.get_xattr(p, b"user.big").unwrap().unwrap(),
+                big,
+                "path {:?}",
+                p
+            );
+            let m = store.get_meta(p).unwrap().unwrap();
+            assert_eq!((m.uid, m.mode), (Some(1), Some(0o600)));
+        }
+        store.compact().unwrap();
+        let stats = store.test_page_stats().unwrap();
+        let reachable = store.test_reachable_pages().unwrap();
+        assert_eq!(stats.1, reachable.len(), "compaction left unreachable pages");
+        assert_eq!(stats.0 as usize, reachable.len(), "compaction page high-water");
+        store.sync_meta().unwrap();
+        drop(store);
+        let mut store = open_at(&dir);
+        for p in [b"a".as_slice(), b"b", b"c", b"d"] {
+            assert_eq!(store.get_xattr(p, b"user.big").unwrap().unwrap(), big);
+        }
+        // Removing links one by one must keep the shared extent alive until
+        // the last reference is retired.
+        store.remove_exact(b"a").unwrap();
+        store.remove_exact(b"b").unwrap();
+        store.sync_meta().unwrap();
+        drop(store);
+        let mut store = open_at(&dir);
+        assert_eq!(store.get_xattr(b"c", b"user.big").unwrap().unwrap(), big);
+        assert_eq!(store.get_xattr(b"d", b"user.big").unwrap().unwrap(), big);
+        store.remove_exact(b"c").unwrap();
+        store.sync_meta().unwrap();
+        drop(store);
+        let mut store = open_at(&dir);
+        assert_eq!(store.get_xattr(b"d", b"user.big").unwrap().unwrap(), big);
+        store.remove_exact(b"d").unwrap();
+        store.compact().unwrap();
+        assert!(store.get_meta(b"d").unwrap().is_none());
+        assert_eq!(store.usage_for_test(), (0, 0, 0));
+        store.verify_accounting().unwrap();
+        let reachable = store.test_reachable_pages().unwrap();
+        assert!(reachable.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cow_exact_remove_prefix_visibility_and_zero_value_xattrs() {
+        let dir = tmpdir("exact");
+        let mut store = open_at(&dir);
+        for p in [b"a".as_slice(), b"a/x", b"a0", b"ab"] {
+            store
+                .update_meta_fields(p, |f| f.mode = Some(0o600))
+                .unwrap();
+            store
+                .update_xattr(p, XattrOp::Set(b"user.v".to_vec(), p.to_vec()))
+                .unwrap();
+        }
+        let visible = store.visible_entries_with_prefix(b"a").unwrap();
+        let keys: Vec<Vec<u8>> = visible.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, vec![b"a".to_vec(), b"a/x".to_vec()]);
+        assert_eq!(store.visible_count().unwrap(), 4);
+        store.remove_exact(b"a").unwrap();
+        assert!(store.get_meta(b"a").unwrap().is_none());
+        assert_eq!(store.get_xattr(b"a", b"user.v").unwrap(), None);
+        assert_eq!(
+            store.get_xattr(b"a/x", b"user.v").unwrap().unwrap(),
+            b"a/x"
+        );
+        assert_eq!(
+            store.get_xattr(b"a0", b"user.v").unwrap().unwrap(),
+            b"a0"
+        );
+        assert_eq!(
+            store.get_xattr(b"ab", b"user.v").unwrap().unwrap(),
+            b"ab"
+        );
+        // A mask-only path is deleted when its last virtual xattr is forgotten.
+        store
+            .update_xattr(b"temp", XattrOp::Set(b"user.x".to_vec(), vec![1; 1000]))
+            .unwrap();
+        store
+            .update_xattr(b"temp", XattrOp::Forget(b"user.x".to_vec()))
+            .unwrap();
+        assert!(store.get_meta(b"temp").unwrap().is_none());
+        assert_eq!(store.get_xattr(b"temp", b"user.x").unwrap(), None);
+        assert!(store
+            .update_xattr(b"temp", XattrOp::Forget(b"user.x".to_vec()))
+            .is_err());
+        store
+            .update_xattr(b"temp", XattrOp::Mask(b"user.masked".to_vec()))
+            .unwrap();
+        assert!(store.get_meta(b"temp").unwrap().is_some());
+        store
+            .update_xattr(b"temp", XattrOp::Forget(b"user.masked".to_vec()))
+            .unwrap();
+        assert!(store.get_meta(b"temp").unwrap().is_none());
+        store.verify_accounting().unwrap();
+        store.check_tree_invariants(CowTree::Meta).unwrap();
+        store.check_tree_invariants(CowTree::Xattr).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cow_randomized_operations_preserve_model_tree_and_accounting() {
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        struct ModelEntry {
+            uid: Option<u32>,
+            gid: Option<u32>,
+            mode: Option<u32>,
+            xattrs: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        }
+        fn entry_empty(e: &ModelEntry) -> bool {
+            e.uid.is_none() && e.gid.is_none() && e.mode.is_none() && e.xattrs.is_empty()
+        }
+        let dir = tmpdir("model");
+        let mut store = open_at(&dir);
+        let mut model: std::collections::BTreeMap<Vec<u8>, ModelEntry> =
+            std::collections::BTreeMap::new();
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = |max: u32| -> u32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            if max == 0 { 0 } else { (state % max as u64) as u32 }
+        };
+        let roots = [b"a", b"b", b"c"];
+        for step in 0..700u32 {
+            let root = roots[rnd(3) as usize];
+            let suffix = rnd(8);
+            let rel = if rnd(2) == 0 {
+                root.to_vec()
+            } else {
+                [root.as_slice(), b"/", format!("f{suffix}").as_bytes()].concat()
+            };
+            let op = rnd(9);
+            match op {
+                0 => {
+                    let mode = 0o600 + rnd(8);
+                    let uid = rnd(100);
+                    let gid = rnd(100);
+                    store
+                        .update_meta_fields(&rel, |f| {
+                            f.mode = Some(mode);
+                            f.uid = Some(uid + 1);
+                            f.gid = Some(gid + 1);
+                        })
+                        .unwrap();
+                    let e = model.entry(rel.clone()).or_default();
+                    e.mode = Some(mode);
+                    e.uid = Some(uid + 1);
+                    e.gid = Some(gid + 1);
+                }
+                1 | 2 => {
+                    let name = format!("user.x{}", rnd(5)).into_bytes();
+                    let len = if rnd(4) == 0 { 700 + rnd(1000) as usize } else { 1 + rnd(30) as usize };
+                    let value = vec![(step as u8).wrapping_add(rnd(200) as u8); len];
+                    store
+                        .update_xattr(
+                            &rel,
+                            XattrOp::Set(name.clone(), value.clone()),
+                        )
+                        .unwrap();
+                    let e = model.entry(rel.clone()).or_default();
+                    e.xattrs.insert(name, Some(value));
+                }
+                3 => {
+                    let name = format!("user.x{}", rnd(5)).into_bytes();
+                    store
+                        .update_xattr(&rel, XattrOp::Mask(name.clone()))
+                        .unwrap();
+                    let e = model.entry(rel.clone()).or_default();
+                    e.xattrs.insert(name, None);
+                }
+                4 => {
+                    let name = format!("user.x{}", rnd(5)).into_bytes();
+                    if model
+                        .get(&rel)
+                        .and_then(|e| e.xattrs.get(&name))
+                        .is_some_and(|v| v.is_some())
+                    {
+                        store
+                            .update_xattr(&rel, XattrOp::Forget(name.clone()))
+                            .unwrap();
+                        let e = model.get_mut(&rel).unwrap();
+                        e.xattrs.remove(&name);
+                        if entry_empty(e) {
+                            model.remove(&rel);
+                        }
+                    }
+                }
+                5 => {
+                    let existed = model.remove(&rel).is_some();
+                    if existed || store.get_meta(&rel).unwrap().is_some() {
+                        store.remove_exact(&rel).unwrap();
+                    }
+                    if !existed {
+                        // Store may have an entry for a path whose model was
+                        // removed only through a subtree operation; mirror store.
+                        model.remove(&rel);
+                    }
+                }
+                6 => {
+                    let prefix = root.to_vec();
+                    store.remove_tree(&prefix).unwrap();
+                    model.retain(|k, _| k.as_slice() != prefix.as_slice() && !k.starts_with(&[prefix.as_slice(), b"/"].concat()));
+                }
+                7 => {
+                    let old_root = roots[rnd(3) as usize];
+                    let new_root = roots[rnd(3) as usize];
+                    if old_root != new_root {
+                        let old_rel = old_root.to_vec();
+                        let new_rel = new_root.to_vec();
+                        let old_prefix = [old_root.as_slice(), b"/"].concat();
+                        let new_prefix = [new_root.as_slice(), b"/"].concat();
+                        let old_names: Vec<Vec<u8>> = model
+                            .keys()
+                            .filter(|k| k.as_slice() == old_root || k.starts_with(&old_prefix))
+                            .cloned()
+                            .collect();
+                        let conflicts = old_names.iter().any(|k| {
+                            let mapped = [new_root.as_slice(), &k[old_root.len()..]].concat();
+                            model.contains_key(&mapped)
+                        });
+                        if conflicts {
+                            assert_eq!(
+                                store.rename_prefix(&old_rel, &new_rel).unwrap_err().raw_os_error(),
+                                Some(libc::EEXIST)
+                            );
+                        } else {
+                            store.rename_prefix(&old_rel, &new_rel).unwrap();
+                            let moved: Vec<(Vec<u8>, ModelEntry)> = old_names
+                                .iter()
+                                .map(|k| {
+                                    let e = model.remove(k).unwrap();
+                                    let mapped =
+                                        [new_root.as_slice(), &k[old_root.len()..]].concat();
+                                    (mapped, e)
+                                })
+                                .collect();
+                            model.extend(moved);
+                        }
+                    }
+                }
+                _ => {
+                    let src = roots[rnd(3) as usize];
+                    let dst = roots[rnd(3) as usize];
+                    if src != dst {
+                        let src_rel = src.to_vec();
+                        let dst_rel = dst.to_vec();
+                        let src_prefix = [src.as_slice(), b"/"].concat();
+                        let dst_prefix = [dst.as_slice(), b"/"].concat();
+                        let src_entry = model.get(&src_rel).cloned();
+                        // Only copy entries whose destination subtree can be
+                        // replaced without conflicting with another copy.
+                        if let Some(e) = src_entry {
+                            if !model.keys().any(|k| {
+                                k.as_slice() != dst_rel.as_slice() && k.starts_with(&dst_prefix)
+                            }) {
+                                store.copy_override_entry(&src_rel, &dst_rel).unwrap();
+                                model.remove(&dst_rel);
+                                let dst_entry = ModelEntry {
+                                    uid: e.uid,
+                                    gid: e.gid,
+                                    mode: e.mode,
+                                    xattrs: e.xattrs,
+                                };
+                                model.insert(dst_rel, dst_entry);
+                            }
+                        }
+                    }
+                }
+            }
+            if step % 37 == 0 {
+                for tree in [CowTree::Meta, CowTree::Xattr] {
+                    store.check_tree_invariants(tree).unwrap();
+                }
+                store.verify_accounting().unwrap();
+                for (key, e) in &model {
+                    let got = store.get_override(key).unwrap().unwrap();
+                    assert_eq!(got.uid, e.uid, "uid {:?}", key);
+                    assert_eq!(got.gid, e.gid, "gid {:?}", key);
+                    assert_eq!(got.mode, e.mode, "mode {:?}", key);
+                    let want_x: HashMap<Vec<u8>, Vec<u8>> = e
+                        .xattrs
+                        .iter()
+                        .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
+                        .collect();
+                    assert_eq!(got.xattrs, want_x, "xattrs {:?}", key);
+                    let want_masked: std::collections::HashSet<Vec<u8>> = e
+                        .xattrs
+                        .iter()
+                        .filter_map(|(k, v)| v.is_none().then(|| k.clone()))
+                        .collect();
+                    assert_eq!(got.xattr_removed, want_masked, "masked {:?}", key);
+                }
+                for key in model.keys() {
+                    assert!(store.get_meta(key).unwrap().is_some());
+                }
+            }
+            if step % 180 == 0 && step > 0 {
+                store.sync_meta().unwrap();
+                store.compact().unwrap();
+                drop(store);
+                store = open_at(&dir);
+                assert!(store.get_meta(b"__absent__").unwrap().is_none());
+            }
+        }
+        store.sync_meta().unwrap();
+        store.compact().unwrap();
+        store.verify_accounting().unwrap();
+        let stats = store.test_page_stats().unwrap();
+        let reachable = store.test_reachable_pages().unwrap();
+        assert_eq!(stats.1, reachable.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     impl CowMetaStore {
         fn hdr_test_corrupt_root(&self) {
             let root = self.header.root_meta;
@@ -6048,6 +7205,93 @@ mod security_tests {
         bytes[..COW_HDR_LEN].copy_from_slice(&raw);
         let off = COW_HDR_B_OFF as usize;
         bytes[off..off + COW_HDR_LEN].copy_from_slice(&raw);
+    }
+
+    #[test]
+    fn cow_header_and_bitmap_alternation_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("sandswap-cow-alt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let upper = File::open(&dir).unwrap();
+            let mut store = CowMetaStore::open(&upper).unwrap();
+            store
+                .update_meta_fields(b"etc/hosts", |f| f.mode = Some(0o600))
+                .unwrap();
+            store.sync_meta().unwrap();
+            store
+                .update_meta_fields(b"etc/hosts", |f| f.mode = Some(0o640))
+                .unwrap();
+            store.sync_meta().unwrap();
+        }
+        let path = dir.join(".sandswap-meta");
+        let bytes = std::fs::read(&path).unwrap();
+        let len = bytes.len() as u64;
+        let ha = decode_cow_header(&bytes[..COW_HDR_LEN], len).unwrap();
+        let off = COW_HDR_B_OFF as usize;
+        let hb = decode_cow_header(&bytes[off..off + COW_HDR_LEN], len).unwrap();
+        assert_ne!(ha.generation, hb.generation);
+        let active_off = if ha.generation > hb.generation { 0 } else { off };
+        let active = if ha.generation > hb.generation { ha } else { hb };
+
+        // Corrupt the newest header copy: the older generation stays readable.
+        let mut broken = bytes.clone();
+        broken[active_off] ^= 0xff;
+        std::fs::write(&path, &broken).unwrap();
+        let upper = File::open(&dir).unwrap();
+        let mut store = CowMetaStore::open(&upper).unwrap();
+        assert_eq!(
+            store.get_meta(b"etc/hosts").unwrap().unwrap().mode,
+            Some(0o600)
+        );
+        store
+            .update_meta_fields(b"etc/hosts", |f| f.mode = Some(0o644))
+            .unwrap();
+        store.sync_meta().unwrap();
+        drop(store);
+        let store = CowMetaStore::open(&File::open(&dir).unwrap()).unwrap();
+        assert_eq!(
+            store.get_meta(b"etc/hosts").unwrap().unwrap().mode,
+            Some(0o644)
+        );
+
+        // Two valid headers with the same generation but different contents
+        // are ambiguous and must fail closed.
+        let mut conflict = bytes.clone();
+        let mut ta = decode_cow_header(&bytes[..COW_HDR_LEN], len).unwrap();
+        let mut tb = decode_cow_header(&bytes[off..off + COW_HDR_LEN], len).unwrap();
+        tb.generation = ta.generation;
+        ta.live_paths = ta.live_paths.max(1);
+        let raw_a = encode_cow_header(&ta);
+        let raw_b = encode_cow_header(&tb);
+        conflict[..COW_HDR_LEN].copy_from_slice(&raw_a);
+        conflict[off..off + COW_HDR_LEN].copy_from_slice(&raw_b);
+        std::fs::write(&path, &conflict).unwrap();
+        let err = match CowMetaStore::open(&File::open(&dir).unwrap()) {
+            Ok(_) => panic!("conflicting headers must fail closed"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Corrupting the active bitmap copy fails mutations closed.
+        let mut bad_bitmap = bytes.clone();
+        let boff = if active.bitmap_copy == 0 {
+            COW_BITMAP_A_OFF as usize
+        } else {
+            COW_BITMAP_B_OFF as usize
+        };
+        bad_bitmap[boff] ^= 0xff;
+        std::fs::write(&path, &bad_bitmap).unwrap();
+        let mut store = CowMetaStore::open(&File::open(&dir).unwrap()).unwrap();
+        assert!(store.get_meta(b"etc/hosts").unwrap().is_some());
+        assert_eq!(
+            store
+                .update_meta_fields(b"etc/hosts", |f| f.mode = Some(0o644))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
