@@ -465,11 +465,9 @@ cross-agent workspace isolation, environment variables.
 ### 6.2 `overlay-rw.sh` — writable upper (`overlay-rw`) battery
 
 Run `sudo bash e2e/overlay-rw.sh` on a KVM host with GCC and static libc.
-The suite builds a static guest probe to check hidden metadata files,
-`O_TRUNC` owner and mode preservation, directory moves with xattrs, and
-`ENOSPC` followed by quota reclamation. It verifies the resulting state
-after dirty WAL release and reattach, then again after restarting the
-two test VMMs.
+The suite builds a static guest probe to check metadata persistence, virtual
+xattrs/ACLs, hard links, open-unlink snapshots, `O_TRUNC`, directory moves,
+quota reclaim, hidden metadata, and cold-remount/VMM-restart recovery.
 
 The suite also validates the metadata-only create
 (`rootfs-upper/` + template stamp), system-path writes landing in the

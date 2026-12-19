@@ -292,6 +292,9 @@ spec:
             seccompProfile:
               type: Localhost
               localhostProfile: sandswap/sandlot-seccomp.json  # Allows AF_VSOCK (domain=40) + standard RuntimeDefault syscalls
+            appArmorProfile:
+              type: Localhost
+              localhostProfile: sandswap-sandlot  # k3s default denies vsock; sandlot is the warden's vsock client
           args:
             - --vm-mode=boxout
             - --boxout-socket=/run/sandswap-boxout/boxout.sock

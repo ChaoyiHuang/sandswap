@@ -137,10 +137,14 @@ MARK2="$(date '+%Y-%m-%d %H:%M:%S')"
 tc_log_section "Phase 4: fence fires (waiting ≤ $((DRILL_FENCE + 60))s)"
 FENCED=0
 for _ in $(seq 1 $((DRILL_FENCE + 60))); do
-    if gw_log_since "$MARK2" | grep -q "self-fencing"; then FENCED=1; break; fi
+    fence_log="$(gw_log_since "$MARK2")"
+    if grep -q "self-fencing" <<<"$fence_log" && grep -q "released all mounts" <<<"$fence_log"; then
+        FENCED=1
+        break
+    fi
     sleep 1
 done
-if [[ "$FENCED" == "1" ]] && gw_log_since "$MARK2" | grep -q "released all mounts"; then
+if [[ "$FENCED" == "1" ]]; then
     tc_pass "self-fence fired and released all mounts ($(date '+%T'))"
 else
     tc_fail "self-fence did NOT fire within ${DRILL_FENCE}+60s — check: journalctl -u $GW_UNIT --since '$MARK2' | grep -i fence"

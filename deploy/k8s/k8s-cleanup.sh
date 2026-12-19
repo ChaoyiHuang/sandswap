@@ -321,14 +321,22 @@ else
     echo "  ✓ No stream client certificate to remove"
 fi
 
-# ── 6. Remove seccomp profile ────────────────────────────────────────
-echo "[6/9] Seccomp profile"
+# ── 6. Remove seccomp + boxout AppArmor profiles ──────────────────────
+echo "[6/9] Seccomp + AppArmor profiles"
 SECCOMP_DIR="/var/lib/kubelet/seccomp/sandswap"
 if [[ -d "$SECCOMP_DIR" ]]; then
     rm -rf "$SECCOMP_DIR"
     echo "  ✓ Removed $SECCOMP_DIR"
 else
     echo "  ✓ No seccomp profile to remove"
+fi
+APPARMOR_PROFILE="/etc/apparmor.d/sandswap-sandlot"
+if [[ -f "$APPARMOR_PROFILE" ]]; then
+    apparmor_parser -R "$APPARMOR_PROFILE" 2>/dev/null || true
+    rm -f "$APPARMOR_PROFILE"
+    echo "  ✓ Removed $APPARMOR_PROFILE"
+else
+    echo "  ✓ No AppArmor profile to remove"
 fi
 
 # ── 7. Unmount overlays + remove runtime state ────────────────────────

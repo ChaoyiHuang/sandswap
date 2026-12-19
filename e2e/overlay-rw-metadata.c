@@ -1,4 +1,14 @@
+// Copyright 2026 Chaoyi Huang. All rights reserved.
+//
 // SPDX-License-Identifier: BUSL-1.1
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file at the root of this repository.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+//
 // Guest probe for overlay-rw.sh. Exercise the actual FUSE interface without
 // depending on an Ubuntu image, a package mirror or the metadata wire format.
 #include <dirent.h>
@@ -18,6 +28,9 @@
 
 static const char *lower = "/etc/ovl-truncate";
 static const char *moved = "/ovl-after/file";
+static const char *hard_src = "/ovl-hard-src";
+static const char *hard_link = "/ovl-hard-link";
+static const char *open_path = "/ovl-open";
 static const char *names[] = {".sandswap-meta", ".sandswap-meta.tmp"};
 
 static void check_hidden(void)
@@ -61,6 +74,48 @@ static void write_metadata(void)
     CHECK(setxattr(src, "user.move", "kept", 4, 0) == 0);
     CHECK(rename("/ovl-before", "/ovl-after") == 0);
 
+    // Hard links copy virtual metadata and share immutable xattr blobs;
+    // later mutations and unlink of one name must not disturb the other.
+    static char hard_data[8192];
+    for (size_t j = 0; j < sizeof(hard_data); ++j)
+        hard_data[j] = (char)(j * 7 + 3);
+    fd = open(hard_src, O_CREAT | O_EXCL | O_RDWR, 0640);
+    CHECK(fd >= 0);
+    CHECK(write(fd, "hard", 4) == 4 && close(fd) == 0);
+    CHECK(chmod(hard_src, 0640) == 0);
+    CHECK(chown(hard_src, 0, 4321) == 0);
+    CHECK(setxattr(hard_src, "user.hard", hard_data, sizeof(hard_data), 0) == 0);
+    CHECK(link(hard_src, hard_link) == 0);
+    CHECK(stat(hard_link, &st) == 0);
+    CHECK((st.st_mode & 07777) == 0640 && st.st_gid == 4321);
+    char hard_read[sizeof(hard_data)];
+    CHECK(getxattr(hard_link, "user.hard", hard_read, sizeof(hard_read)) == (ssize_t)sizeof(hard_data));
+    CHECK(memcmp(hard_data, hard_read, sizeof(hard_data)) == 0);
+    CHECK(chmod(hard_link, 0600) == 0);
+    CHECK(setxattr(hard_link, "user.linkonly", "L", 1, XATTR_CREATE) == 0);
+    CHECK(unlink(hard_src) == 0);
+
+    // An open-but-unlinked inode keeps its frozen metadata snapshot after a
+    // same-name file is recreated; fd operations stay confined to that inode.
+    fd = open(open_path, O_CREAT | O_EXCL | O_RDWR, 0660);
+    CHECK(fd >= 0);
+    CHECK(fchmod(fd, 0640) == 0);
+    CHECK(fchown(fd, 0, 5678) == 0);
+    struct stat fst;
+    CHECK(fstat(fd, &fst) == 0);
+    CHECK((fst.st_mode & 07777) == 0640 && fst.st_gid == 5678);
+    CHECK(unlink(open_path) == 0);
+    CHECK(fstat(fd, &fst) == 0);
+    CHECK((fst.st_mode & 07777) == 0640 && fst.st_gid == 5678);
+    int newfd = open(open_path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(newfd >= 0 && close(newfd) == 0);
+    CHECK(stat(open_path, &st) == 0);
+    CHECK((st.st_mode & 07777) == 0600 && st.st_gid == 0);
+    CHECK(fchmod(fd, 0400) == 0);
+    CHECK(fstat(fd, &fst) == 0 && (fst.st_mode & 07777) == 0400);
+    CHECK(stat(open_path, &st) == 0 && (st.st_mode & 07777) == 0600);
+    CHECK(close(fd) == 0);
+
     // Fill the aggregate xattr budget, then reuse the bytes of one
     // removed name. A monotonic leak of masked names fails this check.
     static char data[32768];
@@ -76,7 +131,7 @@ static void write_metadata(void)
     CHECK(removexattr(moved, "user.fill000") == 0);
     data[0] = 'x';
     CHECK(setxattr(moved, "user.reclaim", data, sizeof(data), XATTR_CREATE) == 0);
-    // Leave a final small, unsynced record to exercise dirty-WAL release.
+    // Leave a final small, unsynced record to exercise dirty metadata release.
     CHECK(chmod(moved, 0640) == 0);
 }
 
@@ -101,6 +156,19 @@ static void verify_metadata(void)
     CHECK(getxattr(moved, "user.fill000", NULL, 0) == -1 && errno == ENODATA);
     CHECK(getxattr(moved, "user.reclaim", data, sizeof(data)) == sizeof(data));
     CHECK(data[0] == 'x');
+    CHECK(stat(hard_src, &st) == -1 && errno == ENOENT);
+    CHECK(stat(hard_link, &st) == 0);
+    CHECK((st.st_mode & 07777) == 0600 && st.st_gid == 4321);
+    static char hard_data_check[8192];
+    for (size_t j = 0; j < sizeof(hard_data_check); ++j)
+        hard_data_check[j] = (char)(j * 7 + 3);
+    char hard_read[sizeof(hard_data_check)];
+    CHECK(getxattr(hard_link, "user.hard", hard_read, sizeof(hard_read)) == (ssize_t)sizeof(hard_data_check));
+    CHECK(memcmp(hard_data_check, hard_read, sizeof(hard_read)) == 0);
+    char only[2] = {0};
+    CHECK(getxattr(hard_link, "user.linkonly", only, sizeof(only)) == 1 && only[0] == 'L');
+    CHECK(stat(open_path, &st) == 0);
+    CHECK((st.st_mode & 07777) == 0600 && st.st_uid == 0 && st.st_gid == 0);
 }
 
 int main(int argc, char **argv)

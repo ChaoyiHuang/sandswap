@@ -267,6 +267,11 @@ fn virtio_fs_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
             libc::SYS_getrandom,
             vec![],
         ), // rustix/rand in the FUSE server (id generation, tokio internals)
+        // COW metadata/reclaim worker threads inherit this filter.
+        #[cfg(target_env = "gnu")]
+        (libc::SYS_rseq, vec![]),
+        (libc::SYS_membarrier, vec![]),
+        (libc::SYS_sched_yield, vec![]),
         (
             libc::SYS_tgkill,
             vec![],
@@ -358,11 +363,12 @@ fn virtio_fs_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
         (libc::SYS_openat2, vec![]),
         (libc::SYS_open_by_handle_at, vec![]),
         (libc::SYS_prctl, vec![]),
-        // Positioned file I/O: the passthrough uses the vectored forms.
-        // The overlay-rw copy-up fallback uses plain read/write (see
-        // sandswapfs.rs), so pread64/pwrite64 are not needed on this thread.
+        // Positioned file I/O: the passthrough uses the vectored forms; the
+        // overlay-rw COW metadata store and its commit worker use pread/pwrite.
+        (libc::SYS_pread64, vec![]),
         (libc::SYS_preadv, vec![]),
         (libc::SYS_prlimit64, vec![]),
+        (libc::SYS_pwrite64, vec![]),
         (libc::SYS_pwritev, vec![]),
         (libc::SYS_pwritev2, vec![]),
         (libc::SYS_read, vec![]),
@@ -577,12 +583,12 @@ mod tests {
     }
 
     #[test]
-    fn virtio_fs_rules_do_not_need_pread64_pwrite64() {
+    fn virtio_fs_rules_allow_cow_positioned_io() {
         let rules = virtio_fs_thread_rules();
         for (name, nr) in [("pread64", libc::SYS_pread64), ("pwrite64", libc::SYS_pwrite64)] {
             assert!(
-                !rules.iter().any(|(r, _)| *r == nr),
-                "{name} ({nr}) is not needed by the in-process FUSE server; the overlay copy-up fallback uses read/write"
+                rules.iter().any(|(r, _)| *r == nr),
+                "{name} ({nr}) is required by the overlay-rw COW metadata store"
             );
         }
     }
