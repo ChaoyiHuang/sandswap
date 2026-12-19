@@ -251,11 +251,18 @@ done
 MODE=$(ovl_exec "$A_KEY" "$A_ID" "stat -c %a /etc/ovl-many/f299")
 MODE_OUT=$(resp_stdout "$MODE" | tr -d '[:space:]')
 [[ "$MODE_OUT" == "600" ]] && pass "chmod survives the cold remount" || fail "chmod lost after remount: $MODE"
-META_BYTES=$(stat -c %s "$A_VOL/rootfs-upper/.sandswap-meta" 2>/dev/null || echo 0)
+# COW metadata commits asynchronously; wait for the idle release to flush.
+tc_wait_pool_ready 2
+META_PATH="$A_VOL/rootfs-upper/.sandswap-meta"
+if [[ -e "$META_PATH" ]]; then
+    META_BYTES=$(stat -c %s "$META_PATH")
+else
+    META_BYTES=0
+fi
 if [[ "$META_BYTES" -gt 0 && "$META_BYTES" -lt $((12 * 1024 * 1024)) ]]; then
     pass "metadata bounded ($META_BYTES bytes)"
 else
-    fail "metadata size unexpected: $META_BYTES"
+    fail "metadata size unexpected: $META_BYTES (upper: $(ls -A "$A_VOL/rootfs-upper" 2>/dev/null | tr '\n' ' '))"
 fi
 
 # ══════════════════════════════════════════════════════════════════
@@ -466,6 +473,9 @@ if [[ "$OVERLAY_RW_APT" == "1" && -d "$OUTPUT/rootfs-ubuntu" ]]; then
         BIG=$(ovl_exec "$APT_KEY" "$APT_ID" "export DEBIAN_FRONTEND=noninteractive; apt-get install -y build-essential >/tmp/big.log 2>&1 && cc --version | head -1" 300)
         echo "$(resp_stdout "$BIG")" | grep -qi "gcc\|cc (" && pass "larger package set (build-essential) installs" \
             || fail "build-essential install failed: $BIG"
+        # COW metadata compacts at explicit sync/release; wait for the idle
+        # SandFS to settle before checking the bounded file size.
+        tc_wait_pool_ready 2
         META_AFTER=$(stat -c %s "$APT_VOL/rootfs-upper/.sandswap-meta" 2>/dev/null || echo 0)
         [[ "$META_AFTER" -lt $((12 * 1024 * 1024)) ]] && pass "metadata bounded after package churn ($META_AFTER bytes)" \
             || fail "metadata grew past its cap: $META_AFTER"

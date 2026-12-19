@@ -3192,6 +3192,37 @@ fn rename_over_detaches_destination_with_saved_attributes() {
 }
 
 #[test]
+fn deleted_open_inode_getattr_works_without_handle() {
+    let (_, mut ov) = fixture();
+    let root = ov.root_id;
+    let (old, handle, _) = ov
+        .create(root, b"file", 0o640, libc::O_RDWR as u32, 0, 10, 11)
+        .unwrap();
+    let handle = handle.unwrap();
+    ov.unlink(root, b"file").unwrap();
+    let (st, _) = ov.getattr(old.inode, None).unwrap();
+    assert_eq!(
+        (st.st_mode & 0o7777, st.st_uid, st.st_gid),
+        (0o640, 10, 11)
+    );
+    let (new, _, _) = ov
+        .create(root, b"file", 0o600, libc::O_RDWR as u32, 0, 20, 21)
+        .unwrap();
+    let (st, _) = ov.getattr(old.inode, None).unwrap();
+    assert_eq!(
+        (st.st_mode & 0o7777, st.st_uid, st.st_gid),
+        (0o640, 10, 11)
+    );
+    assert_eq!(ov.getattr(new.inode, None).unwrap().0.st_mode & 0o7777, 0o600);
+    // Once the only handle is closed, the deleted nodeid is no longer usable.
+    ov.handles.remove(&handle);
+    assert_eq!(
+        ov.getattr(old.inode, None).unwrap_err().raw_os_error(),
+        Some(libc::ENOENT)
+    );
+}
+
+#[test]
 fn unlinked_setattr_only_changes_the_matching_open_file() {
     let (vol, mut ov) = fixture();
     let root = ov.root_id;
@@ -3208,7 +3239,8 @@ fn unlinked_setattr_only_changes_the_matching_open_file() {
     attr.st_size = 7;
     attr.st_mtime = 1234567;
     let valid = SetattrValid::MODE | SetattrValid::UID | SetattrValid::SIZE | SetattrValid::MTIME;
-    expect_errno(ov.setattr(old.inode, attr, None, valid), libc::ENOENT);
+    let st = ov.setattr(old.inode, attr, None, valid).unwrap().0;
+    assert_eq!((st.st_mode & 0o7777, st.st_uid), (0o400, 42));
     expect_errno(ov.setattr(old.inode, attr, other, valid), libc::EBADF);
     expect_errno(ov.ensure_upper(old.inode, false), libc::ENOENT);
     expect_errno(ov.link(old.inode, root, b"other"), libc::ENOENT);

@@ -835,14 +835,29 @@ impl Overlay {
     }
 
     fn file_handle(&self, inode: u64, handle: Option<u64>) -> io::Result<(&File, bool)> {
-        match self.handles.get(&handle.ok_or_else(enoent)?) {
-            Some(OHandle::File {
-                file,
-                inode: id,
-                upper,
-            }) if *id == inode => Ok((file, *upper)),
-            _ => Err(io::Error::from_raw_os_error(libc::EBADF)),
+        if let Some(handle) = handle {
+            return match self.handles.get(&handle) {
+                Some(OHandle::File {
+                    file,
+                    inode: id,
+                    upper,
+                }) if *id == inode => Ok((file, *upper)),
+                _ => Err(io::Error::from_raw_os_error(libc::EBADF)),
+            };
         }
+        // fchmod/fstat on an open-but-unlinked fd may reach FUSE without an
+        // fh; any remaining handle to this exact inode identifies the file.
+        self.handles
+            .values()
+            .find_map(|h| match h {
+                OHandle::File {
+                    file,
+                    inode: id,
+                    upper,
+                } if *id == inode => Some((file, *upper)),
+                _ => None,
+            })
+            .ok_or_else(enoent)
     }
 
     fn inode_mut(&mut self, id: u64) -> io::Result<&mut OInode> {
@@ -1656,9 +1671,6 @@ impl Overlay {
         valid: SetattrValid,
     ) -> io::Result<(libc::stat64, Duration)> {
         let ino = self.inode(inode)?.clone();
-        if ino.deleted && handle.is_none() {
-            return Err(enoent());
-        }
         if ino.kind == libc::S_IFLNK
             && valid.intersects(
                 SetattrValid::MODE | SetattrValid::SIZE | SetattrValid::CTIME,

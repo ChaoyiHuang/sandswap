@@ -309,11 +309,8 @@ impl ReclaimWorker {
             .name("cow-meta-reclaim".into())
             .spawn(move || {
                 while let Ok(pages) = rx.recv() {
-                    for (i, page) in pages.into_iter().enumerate() {
+                    for page in pages {
                         drop(page);
-                        if i % 64 == 63 {
-                            std::thread::sleep(std::time::Duration::from_micros(200));
-                        }
                     }
                 }
             })?;
