@@ -3177,7 +3177,11 @@ fn rename_over_detaches_destination_with_saved_attributes() {
         (old.st_uid, old.st_gid, old.st_mode & 0o7777, old.st_size),
         (10, 11, 0o640, 15)
     );
-    expect_errno(ov.getattr(dst.inode, None), libc::ENOENT);
+    let st = ov.getattr(dst.inode, None).unwrap().0;
+    assert_eq!(
+        (st.st_uid, st.st_gid, st.st_mode & 0o7777, st.st_size),
+        (10, 11, 0o640, 15)
+    );
     let mut attr = old;
     attr.st_size = 9;
     ov.setattr(dst.inode, attr, handle, SetattrValid::SIZE)
