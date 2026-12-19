@@ -3951,6 +3951,7 @@ impl CowMetaStore {
         let mut entries = Vec::new();
         self.collect_range(CowTree::Xattr, Some(&lo), Some(&hi), &mut entries)?;
         let mut removed_xb = 0u64;
+        let mut keys = Vec::with_capacity(entries.len());
         for (key, raw) in entries {
             let val = CowXattrVal::decode(&raw)?;
             if let Some(name) = key.as_slice().strip_prefix(lo.as_slice()) {
@@ -3972,8 +3973,9 @@ impl CowMetaStore {
             {
                 self.retire_blob_chain(first, len, contiguous, shared)?;
             }
-            self.remove_key(CowTree::Xattr, &key)?;
+            keys.push(key);
         }
+        self.remove_keys_batch(CowTree::Xattr, keys)?;
         self.header.xattr_bytes = self.header.xattr_bytes.saturating_sub(removed_xb);
         self.persist_header()
     }

@@ -1722,11 +1722,7 @@ impl Overlay {
                 },
             )?;
         } else if has_fields {
-            let rel = ino.rel.clone();
-            self.with_meta(
-                move |meta| Self::apply_fields(meta, &rel, fields),
-                |_| Ok(()),
-            )?;
+            Self::apply_fields(&mut self.meta, &ino.rel, fields)?;
         }
         if let Some(tv) = times.filter(|_| ino.in_upper || resize) {
             let (dir, name) = open_parent(&self.upper, &ino.rel)?;
@@ -1971,13 +1967,20 @@ impl Overlay {
         Ok(saved)
     }
 
-    fn detach_inode(&mut self, rel: &[u8], saved: MetaFields) {
+    fn inode_has_open_handle(&self, inode: u64) -> bool {
+        self.handles.values().any(|h| match h {
+            OHandle::File { inode: hi, .. } | OHandle::Dir { inode: hi, .. } => *hi == inode,
+        })
+    }
+
+    fn detach_inode(&mut self, rel: &[u8], saved: Option<MetaFields>) {
         if let Some(id) = self.by_path.remove(rel) {
             if let Some(ino) = self.inodes.get_mut(&id) {
                 ino.deleted = true;
                 ino.in_upper = false;
                 ino.in_lower = false;
-                ino.saved = Some((saved, ino_for_path(rel) ^ 0x9e37_79b9_7f4a_7c15 ^ id));
+                ino.saved =
+                    saved.map(|saved| (saved, ino_for_path(rel) ^ 0x9e37_79b9_7f4a_7c15 ^ id));
             }
         }
     }
@@ -1998,12 +2001,17 @@ impl Overlay {
         if up.is_none() && low.is_none() {
             return Err(enoent());
         }
-        let saved = self.saved_attributes(&rel)?;
+        let id = self.by_path.get(&rel).copied();
+        let saved = if id.map_or(false, |id| self.inode_has_open_handle(id)) {
+            Some(self.saved_attributes(&rel)?)
+        } else {
+            None
+        };
         if low.is_some() {
             ensure_upper_dir(self, &parent_rel)?;
         }
         self.with_meta(
-            |meta| meta.remove_tree(&rel),
+            |meta| meta.remove_exact(&rel),
             |upper| {
                 with_whiteout(upper, &parent_rel, name, low.is_some(), || {
                     if up.is_some() {
@@ -2013,7 +2021,9 @@ impl Overlay {
                 })
             },
         )?;
-        self.detach_inode(&rel, saved);
+        if id.is_some() {
+            self.detach_inode(&rel, saved);
+        }
         Ok(())
     }
 
@@ -2056,7 +2066,12 @@ impl Overlay {
         if self.merged_dir_has_visible_entries(&rel)? {
             return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
         }
-        let saved = self.saved_attributes(&rel)?;
+        let id = self.by_path.get(&rel).copied();
+        let saved = if id.map_or(false, |id| self.inode_has_open_handle(id)) {
+            Some(self.saved_attributes(&rel)?)
+        } else {
+            None
+        };
         if low.is_some() {
             ensure_upper_dir(self, &parent_rel)?;
         }
@@ -2071,7 +2086,9 @@ impl Overlay {
                 })
             },
         )?;
-        self.detach_inode(&rel, saved);
+        if id.is_some() {
+            self.detach_inode(&rel, saved);
+        }
         Ok(())
     }
 
@@ -2116,7 +2133,10 @@ impl Overlay {
         if old_is_dir && new_rel.starts_with(&[old_rel.as_slice(), b"/"].concat()) {
             return Err(einval());
         }
-        let replaced = if self.by_path.contains_key(&new_rel) {
+        let replaced_id = self.by_path.get(&new_rel).copied();
+        let replaced_saved = if replaced_id
+            .map_or(false, |id| self.inode_has_open_handle(id))
+        {
             Some(self.saved_attributes(&new_rel)?)
         } else {
             None
@@ -2206,8 +2226,8 @@ impl Overlay {
             })
         },
         )?;
-        if let Some(saved) = replaced {
-            self.detach_inode(&new_rel, saved);
+        if replaced_id.is_some() {
+            self.detach_inode(&new_rel, replaced_saved);
         }
         // Resolve layer flags from the committed move without another
         // fallible metadata read after publication. A redirect keeps the
