@@ -46,7 +46,9 @@ An agent's reasoning takes seconds while commands run in milliseconds
 run](examples/claude-code/README.md#step-9--see-where-the-time-went): 54.61 s
 of LLM time against 0.3 s of tool calls in 7-turn agent loop), reading or
 writing a Python source file took just 1.3ms, average Sandswap overhead per
-tool call is 1.37ms, affordable.
+tool call is 1.37ms, affordable. For longer tasks, Sandswap also supports
+running background tasks for whatever duration is needed alongside synchronous
+tool calls.
 
 Agents can use Sandswap sandboxes through the HTTPS and MCP interfaces.
 Every path is engineered for ultra-low latency, and isolation security is
