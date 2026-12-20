@@ -212,8 +212,9 @@ Field semantics:
 The storage-plane vocabulary, routed only to `prov`-advertising
 connections. Common fields: `command_id` (correlation) and `deadline_ms`
 (per-op deadline; 0 = the node's configured default, 300 s — template
-pulls can move GBs). Every op is idempotent (a transport failure retries
-the next connected instance); the node re-validates every argument (ids
+pulls can move GBs). Ops other than `SwapTemplate` retry on the next
+connected instance after a transport failure; `SwapTemplate` is never
+replayed (see below). The node re-validates every argument (ids
 and refs as single path elements) and resolves all paths itself. The one
 exception is `VerifyVolume`'s read-only `rootfs_path` check, where the
 node validates the supplied directory against its own volumes root and
@@ -233,7 +234,7 @@ re-signs it).
 | `SaveAsTemplate` | `sandfs_id`, `template_ref`, `description`, `vcpus`, `memory_mb` | Flat sandfs volume → local template (0 sizes = the source sandfs's values). |
 | `ListTemplates` | — | Local template store listing. |
 | `StatTemplate` | `template_ref` | Ref existence + modes + declared min resources — no materialization. |
-| `SwapTemplate` | `sandfs_id`, `template_ref`, `home_policy` (`keep`/`archive`/`reset`) | Re-point a DETACHED overlay volume at a new template: validate/auto-pull the ref, apply the `/home` policy (workspace never touched), atomically rewrite the `.template` marker, return the new min resources. Idempotent per (ref, policy). |
+| `SwapTemplate` | `sandfs_id`, `template_ref`, `home_policy` (`keep`/`archive`/`reset`) | Re-point a DETACHED overlay volume at a new template: validate/auto-pull the ref, apply the `/home` policy (workspace never touched), atomically rewrite the `.template` marker, return the new min resources. Not idempotent: `overlay-rw` (`home_policy=reset` required) resets `rootfs-upper/` and `/home` on every call, including same-ref; ordinary `overlay` applies `keep`/`archive` only on a ref change and resets `/home` for `reset` even on same-ref. |
 | `DeleteTemplate` | `template_ref`, `mode` (empty = auto-detect), `force` | Remove a ref and reachability-GC its unreferenced layers. Refuses with `TEMPLATE_IN_USE` (+ `in_use_count`/`in_use_sample`) while any volume's marker names the ref; flat templates skip the marker scan. `force` skips the in-use check. |
 | `VerifyVolume` | `sandfs_id`, `rootfs_path` | READ-ONLY identity check behind the gateway's `rootfs-path` repoint: the directory must be contained under the volumes root and carry a signed `.sandfs-id` stamp naming `sandfs_id` exactly (an unsigned or non-verifying stamp is refused). Never creates or modifies anything. A mismatch is the named class `VOLUME_IDENTITY_MISMATCH`. |
 
