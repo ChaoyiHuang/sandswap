@@ -48,6 +48,54 @@ func TestNetlinkAddrAddDel(t *testing.T) {
 	}
 }
 
+// TestNetlinkDelAnycastRoute pins the routed-IPv6 host-route fix: adding the
+// TAP gateway's <subnet>::1/64 makes the kernel install a local anycast route
+// for <subnet>::, which is the guest's boot address (all-zero IID). Leaving
+// that route in place sends return traffic to the host stack instead of out
+// the TAP, so rtDelAnycastRoute must remove exactly that route while keeping
+// the connected /64 route intact. A second delete (route already absent) is
+// a no-op.
+func TestNetlinkDelAnycastRoute(t *testing.T) {
+	baselineNFTAvailable(t)
+	iface := newBaselineTestIFace(t)
+	// The connected public /64 route is only installed for an UP interface.
+	if out, err := exec.Command("ip", "link", "set", iface, "up").CombinedOutput(); err != nil {
+		t.Fatalf("ip link set %s up: %v (%s)", iface, err, strings.TrimSpace(string(out)))
+	}
+	idx, err := net.InterfaceByName(iface)
+	if err != nil {
+		t.Fatalf("interface: %v", err)
+	}
+	subnetIP := net.ParseIP("fd00:5341:4e44:77::")
+	hostIP := net.ParseIP("fd00:5341:4e44:77::1")
+	if err := rtAddrAdd(uint32(idx.Index), hostIP, 64); err != nil {
+		t.Fatalf("rtAddrAdd host /64: %v", err)
+	}
+	t.Cleanup(func() { _ = rtAddrDel(uint32(idx.Index), hostIP, 64) })
+
+	localOut, _ := exec.Command("ip", "-6", "route", "show", "table", "local").CombinedOutput()
+	anycastLine := "anycast fd00:5341:4e44:77:: dev " + iface
+	if !strings.Contains(string(localOut), anycastLine) {
+		t.Fatalf("kernel did not install expected anycast route %q:\n%s", anycastLine, localOut)
+	}
+
+	if err := rtDelAnycastRoute(uint32(idx.Index), subnetIP); err != nil {
+		t.Fatalf("rtDelAnycastRoute: %v", err)
+	}
+	localOut, _ = exec.Command("ip", "-6", "route", "show", "table", "local").CombinedOutput()
+	if strings.Contains(string(localOut), anycastLine) {
+		t.Fatalf("anycast route still present after delete:\n%s", localOut)
+	}
+	mainOut, _ := exec.Command("ip", "-6", "route", "show", "dev", iface).CombinedOutput()
+	if !strings.Contains(string(mainOut), "fd00:5341:4e44:77::/64") {
+		t.Fatalf("connected /64 route must remain after anycast delete:\n%s", mainOut)
+	}
+	// Absent route is success (idempotent).
+	if err := rtDelAnycastRoute(uint32(idx.Index), subnetIP); err != nil {
+		t.Fatalf("second rtDelAnycastRoute must be a no-op: %v", err)
+	}
+}
+
 // TestNetlinkSetElem drives the stamp flip exactly as routed6 does per
 // mount: a CLI-created static snat-to-map rule, then set-element add/delete
 // over the hand-rolled nfnetlink path.

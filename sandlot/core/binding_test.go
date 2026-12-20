@@ -14,6 +14,7 @@ package core
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	pb "common/proto/stream"
@@ -251,5 +252,114 @@ func TestBindingParallelSameIdentityOneGeneration(t *testing.T) {
 	}
 	if remount.State != bindreg.StateMounted || remount.MountEpoch <= swapped.MountEpoch {
 		t.Fatalf("re-mount after revoke must be a fresh mounted generation: %+v (prev epoch %d)", remount, swapped.MountEpoch)
+	}
+}
+
+// stampRecorder is a network provider that implements the optional egress
+// mount hooks without a real TAP, recording every mount transition and
+// identity stamp.
+type stampRecorder struct {
+	mu       sync.Mutex
+	mounts   int
+	unmounts int
+	stamps   []stampCall
+}
+
+type stampCall struct {
+	vmID, agentID, sandfsID string
+	epoch                   uint64
+}
+
+func (p *stampRecorder) Provision(context.Context, string) (vmm.VMNetSpec, error) {
+	return vmm.VMNetSpec{}, nil
+}
+func (p *stampRecorder) Release(context.Context, string) error                { return nil }
+func (p *stampRecorder) Reclaim(context.Context, string, vmm.VMNetSpec) error { return nil }
+func (p *stampRecorder) SetMountState(_ context.Context, _ string, mounted bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if mounted {
+		p.mounts++
+	} else {
+		p.unmounts++
+	}
+}
+func (p *stampRecorder) SetMountIdentity(_ context.Context, vmID, agentID, sandfsID string, epoch uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stamps = append(p.stamps, stampCall{vmID: vmID, agentID: agentID, sandfsID: sandfsID, epoch: epoch})
+}
+func (p *stampRecorder) snapshot() (int, int, []stampCall) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.mounts, p.unmounts, append([]stampCall(nil), p.stamps...)
+}
+
+// TestCarrierBStampWithoutBindingRegion pins the independence of Carrier B:
+// a node may run routed-IPv6 + IID template with the Carrier A binding region
+// disabled. Stamping must still run on every mount/switch with a fresh epoch,
+// and the same generation semantics (parallel same-identity re-entry does not
+// restamp; revoke unmounts; remount bumps the epoch) must hold.
+func TestCarrierBStampWithoutBindingRegion(t *testing.T) {
+	h := newCoreTestHandler() // no binding region (h.bind == nil)
+	rec := &stampRecorder{}
+	h.net = rec
+	st := addTestVM(h, "vm-a", "medium", false)
+	h.initBindingSlot(st) // seeds the epoch even with no binding region
+	if st.bindEpoch.Load() == 0 {
+		t.Fatal("initBindingSlot must seed bindEpoch without a binding region")
+	}
+
+	st.mountMu.Lock()
+	h.publishBindingLocked(st, "agent-1", "sfs-1")
+	h.publishBindingLocked(st, "agent-1", "sfs-1") // parallel same-identity re-entry
+	st.mountMu.Unlock()
+	mounts, unmounts, stamps := rec.snapshot()
+	if mounts != 2 {
+		t.Fatalf("mount gate called %d times, want 2 (publish re-entry + continuation)", mounts)
+	}
+	if unmounts != 0 {
+		t.Fatalf("unexpected unmount gate calls: %d", unmounts)
+	}
+	if len(stamps) != 1 {
+		t.Fatalf("stamps = %+v, want exactly one (same-identity re-entry must not restamp)", stamps)
+	}
+	first := stamps[0]
+	if first.vmID != "vm-a" || first.agentID != "agent-1" || first.sandfsID != "sfs-1" {
+		t.Fatalf("first stamp = %+v", first)
+	}
+	if first.epoch == 0 {
+		t.Fatalf("stamp epoch must be non-zero")
+	}
+
+	// Switch identity: a new stamp with a strictly greater epoch.
+	st.mountMu.Lock()
+	h.publishBindingLocked(st, "agent-2", "sfs-2")
+	st.mountMu.Unlock()
+	_, _, stamps = rec.snapshot()
+	if len(stamps) != 2 {
+		t.Fatalf("stamps after switch = %+v, want 2", stamps)
+	}
+	if stamps[1].agentID != "agent-2" || stamps[1].sandfsID != "sfs-2" || stamps[1].epoch <= first.epoch {
+		t.Fatalf("switch stamp = %+v, must name agent-2/sfs-2 with epoch > %d", stamps[1], first.epoch)
+	}
+	switchedEpoch := stamps[1].epoch
+
+	// Revoke unmounts (and clears the identity record), so remounting the SAME
+	// identity gets a fresh generation.
+	h.revokeBinding(st)
+	_, unmounts, _ = rec.snapshot()
+	if unmounts != 1 {
+		t.Fatalf("unmount gate calls after revoke = %d, want 1", unmounts)
+	}
+	st.mountMu.Lock()
+	h.publishBindingLocked(st, "agent-2", "sfs-2")
+	st.mountMu.Unlock()
+	_, _, stamps = rec.snapshot()
+	if len(stamps) != 3 {
+		t.Fatalf("stamps after remount = %+v, want 3", stamps)
+	}
+	if stamps[2].epoch <= switchedEpoch {
+		t.Fatalf("remount epoch %d must exceed revoke-prior epoch %d", stamps[2].epoch, switchedEpoch)
 	}
 }
