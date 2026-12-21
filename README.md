@@ -55,7 +55,10 @@ Every path is engineered for ultra-low latency, and isolation security is
 never traded for speed. Sandswap makes each tinyVM's traffic identity
 unforgeable; egress credentials and network policy are implemented by a
 third-party enforcer through the
-[egress enabler contract](docs/how-it-works/egress-enabler.md). The same
+[egress enabler contract](docs/how-it-works/egress-enabler.md). See the
+[agentgateway integration
+example](https://github.com/ChaoyiHuang/agentgateway/blob/sandswap/docs/sandswap-pilot-report.md)
+for a real pilot implementing egress traffic policy for sandboxes. The same
 architecture extends to serverless scenarios as well.
 
 Refer to the [Load Benchmark Report](docs/benchmark/baremetal-load.md),
