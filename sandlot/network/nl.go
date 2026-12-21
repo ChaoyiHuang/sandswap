@@ -224,11 +224,17 @@ func waitNetlinkError(fd int, ackSeq uint32) error {
 				continue // unrelated traffic: skip
 			}
 			if msgType == unix.NLMSG_ERROR {
-				errno := binary.LittleEndian.Uint32(buf[off+unix.NLMSG_HDRLEN:])
-				if errno == 0 {
+				// The payload is a signed int32 error code: negative errno on
+				// failure, 0 for the success ack. Convert to the positive
+				// unix.Errno form so errors.Is(err, unix.EEXIST/ESRCH/...) works.
+				code := int32(binary.LittleEndian.Uint32(buf[off+unix.NLMSG_HDRLEN:]))
+				if code == 0 {
 					return nil // ack: success
 				}
-				return fmt.Errorf("netlink error (seq %d): %w", ackSeq, unix.Errno(errno))
+				if code < 0 {
+					code = -code
+				}
+				return fmt.Errorf("netlink error (seq %d): %w", ackSeq, unix.Errno(code))
 			}
 			off += nlAlign(length)
 		}
@@ -269,6 +275,36 @@ func rtAddrAdd(ifindex uint32, ip net.IP, prefixlen int) error {
 // rtAddrDel removes ip/prefixlen from the interface (RTM_DELADDR).
 func rtAddrDel(ifindex uint32, ip net.IP, prefixlen int) error {
 	return rtAddrOp(unix.RTM_DELADDR, 0, ifindex, ip, prefixlen)
+}
+
+// rtDelAnycastRoute removes the subnet-router anycast local route the kernel
+// creates automatically for <subnet>:: when an IPv6 /64 address is added on
+// the host side of a TAP. The guest's boot address is that same <subnet>::
+// (fixed all-zero boot IID), so leaving the anycast route in the host's local
+// table makes the host deliver return traffic addressed to the guest to its
+// own stack instead of forwarding it out the TAP — TCP handshakes stall.
+// Absent route (ESRCH/ENOENT, e.g. non-/64 or already removed) is success.
+func rtDelAnycastRoute(ifindex uint32, addr net.IP) error {
+	rtm := unix.RtMsg{
+		Family:   unix.AF_INET6,
+		Dst_len:  128,
+		Table:    unix.RT_TABLE_LOCAL,
+		Protocol: unix.RTPROT_KERNEL,
+		Scope:    unix.RT_SCOPE_UNIVERSE,
+		Type:     unix.RTN_ANYCAST,
+	}
+	payload := unsafe.Slice((*byte)(unsafe.Pointer(&rtm)), int(unsafe.Sizeof(rtm)))
+	var attrs []byte
+	attrs = nlAttr(attrs, unix.RTA_DST, false, addr.To16())
+	var idxBuf [4]byte
+	binary.LittleEndian.PutUint32(idxBuf[:], ifindex)
+	attrs = nlAttr(attrs, unix.RTA_OIF, false, idxBuf[:])
+	msg := nlMsg(unix.RTM_DELROUTE, unix.NLM_F_REQUEST|unix.NLM_F_ACK, nlSeqBase, payload, attrs)
+	err := nlTalk(unix.NETLINK_ROUTE, msg)
+	if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	return err
 }
 
 func rtAddrOp(msgType uint16, flags uint16, ifindex uint32, ip net.IP, prefixlen int) error {

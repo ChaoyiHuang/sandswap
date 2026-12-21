@@ -208,3 +208,48 @@ func TestSetVMToVMDenyCoversRouted6(t *testing.T) {
 		t.Fatalf("deny posture did not reach the routed6 chain:\n%s", joined)
 	}
 }
+
+// TestReclaimRemovesHostAnycastRoute pins the re-adopt replay of the
+// anycast-route removal: a survivor TAP keeps its /64 host address, so the
+// kernel's anycast route for the guest boot address must be removed again
+// when sandlot restarts and re-adopts the VM.
+func TestReclaimRemovesHostAnycastRoute(t *testing.T) {
+	baselineNFTAvailable(t)
+	var batches []string
+	restoreRunNFT(t, func(batch string) error {
+		batches = append(batches, batch)
+		return nil
+	})
+	const vmID = "pool-medium-9"
+	tap := tapNameFor(vmID)
+	cleanup := func() { _ = exec.Command("ip", "link", "del", tap).Run() }
+	cleanup()
+	if out, err := exec.Command("ip", "link", "add", tap, "type", "dummy").CombinedOutput(); err != nil {
+		t.Skipf("dummy iface unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	t.Cleanup(cleanup)
+
+	var deleted []string
+	origDel := rtDelAnycastRouteFn
+	rtDelAnycastRouteFn = func(_ uint32, addr net.IP) error {
+		deleted = append(deleted, addr.String())
+		return nil
+	}
+	t.Cleanup(func() { rtDelAnycastRouteFn = origDel })
+
+	r, err := NewRoutedIPv6("fd00:5341:4e44::/48", "", nil, NewBaseline(true), nil)
+	if err != nil {
+		t.Fatalf("NewRoutedIPv6: %v", err)
+	}
+	guest := "fd00:5341:4e44:7::"
+	spec := vmmSpecForReclaim(vmID, guest)
+	spec.NetConfig["tap"] = tap
+	spec.NetConfig["mac"] = "02:aa:bb:cc:dd:ee"
+	if err := r.Reclaim(t.Context(), vmID, spec); err != nil {
+		t.Fatalf("Reclaim: %v", err)
+	}
+	if len(deleted) != 1 || deleted[0] != "fd00:5341:4e44:7::" {
+		t.Fatalf("Reclaim anycast deletions = %v, want [fd00:5341:4e44:7::]", deleted)
+	}
+	_ = batches
+}

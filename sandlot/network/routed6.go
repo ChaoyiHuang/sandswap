@@ -95,6 +95,11 @@ const identityStampComment = "sandswap-identity-stamp"
 // requires kernel ≥ 5.2 for inet-family NAT).
 const stampTableName = "sandswap_routed6"
 
+// rtDelAnycastRouteFn removes the host's automatic subnet-router anycast
+// route for a TAP's /64 (see rtDelAnycastRoute). A variable so unit tests can
+// stub the netlink call without a real interface.
+var rtDelAnycastRouteFn = rtDelAnycastRoute
+
 // routed6ForwardChain is the inet-family FORWARD chain carrying the routed-IPv6
 // VM-to-VM posture. The Baseline's bridge-family rule only sees L2-bridged
 // frames; routed TAPs are standalone L3 interfaces, so their guest→guest
@@ -393,6 +398,15 @@ func (r *RoutedIPv6) Provision(_ context.Context, vmID string) (vmm.VMNetSpec, e
 		_ = destroyTAP(tapName)
 		r.releaseSubnet(sub)
 		return vmm.VMNetSpec{}, fmt.Errorf("addradd %s: %w", tapName, err)
+	}
+	// Adding the host's <subnet>::1/64 makes Linux install a local anycast
+	// route for <subnet>::, which is the guest's boot address. Remove it so
+	// return traffic to the guest is forwarded out the TAP instead of being
+	// delivered to the host stack.
+	if err := rtDelAnycastRouteFn(uint32(idx), subnet.IP); err != nil {
+		_ = destroyTAP(tapName)
+		r.releaseSubnet(sub)
+		return vmm.VMNetSpec{}, fmt.Errorf("remove anycast route %s: %w", tapName, err)
 	}
 
 	mac := randomLocalMAC()
@@ -734,6 +748,13 @@ func (r *RoutedIPv6) Reclaim(_ context.Context, vmID string, spec vmm.VMNetSpec)
 	}
 	if tap != "" && tapExistsFn(tap) {
 		subnet := r.guestSubnet(sub)
+		if idx, ierr := tapIndex(tap); ierr == nil {
+			// Re-adopted TAP: replay the anycast-route removal in case it was
+			// created before this fix or re-added by the kernel.
+			if err := rtDelAnycastRouteFn(uint32(idx), subnet.IP); err != nil {
+				r.logger.Printf("routed6 reclaim %s: remove anycast route %s: %v", vmID, tap, err)
+			}
+		}
 		mac, _ := spec.NetConfig["mac"].(string)
 		if r.baseline != nil {
 			if err := r.baseline.AttachTap(tap, "", guest.String(), mac); err != nil {

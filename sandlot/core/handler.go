@@ -218,10 +218,11 @@ type VMState struct {
 	bindEpoch atomic.Uint64
 
 	// bindAgentID/bindSandfsID are the identity of the last SUCCESSFUL
-	// publish on this attachment. Used to collapse same-identity re-entry
-	// (parallel cold execs on one sandfs before the first marks Volumes)
-	// into the existing generation instead of churning epoch + stamp per
-	// exec. Guarded by mountMu; cleared by revoke and by publish failure.
+	// publish (or Carrier B stamp when the binding region is disabled) on
+	// this attachment. Used to collapse same-identity re-entry (parallel cold
+	// execs on one sandfs before the first marks Volumes) into the existing
+	// generation instead of churning epoch + stamp per exec. Guarded by
+	// mountMu; cleared by revoke and by publish failure.
 	bindAgentID, bindSandfsID string
 
 	vmMonitorState // embedded: crash-detection and health-probe state

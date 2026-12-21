@@ -59,15 +59,20 @@ func tapNameFromConfig(cfg vmm.Config) string {
 // key and stays stable for the TAP's lifetime. A VM whose TAP is missing is
 // offline and simply never publishes.
 func (h *Handler) initBindingSlot(state *VMState) {
-	if h.bind == nil || state == nil {
+	if state == nil {
 		return
 	}
 	// Seed the epoch counter from wall-clock so generations never repeat on
 	// one attachment: without this, a sandlot restart (or a destroyed VM whose
 	// ifindex is immediately recycled) would restart at epoch 1 and a vendor
 	// cache keyed on (ifindex, epoch) could match a PREVIOUS tenant's entry —
-	// exactly the misattribution the epoch field exists to prevent.
+	// exactly the misattribution the epoch field exists to prevent. The epoch
+	// also drives the Carrier B IID template's epoch field, so seed it even
+	// when the Carrier A binding region is disabled.
 	state.bindEpoch.Store(epochSeed())
+	if h.bind == nil {
+		return
+	}
 	tap := tapNameFromConfig(state.Cfg)
 	if tap == "" {
 		// Diagnostic: a VM with a net spec but no resolvable tap never gets a
@@ -141,10 +146,24 @@ func epochSeed() uint64 { return uint64(time.Now().UnixNano()) >> 10 }
 // after a failed publish) always gets a fresh generation.
 func (h *Handler) publishBindingLocked(state *VMState, agentID, sandfsID string) {
 	h.setNetMountGate(state, true)
+	if state == nil {
+		return
+	}
 	if state.bindAgentID == agentID && state.bindSandfsID == sandfsID {
 		return // same generation already live on this attachment
 	}
+	stamper, canStamp := h.net.(vmm.IdentityStamper)
 	if h.bind == nil {
+		// Carrier B (identity-in-address) is independent of Carrier A: a node
+		// may run routed-IPv6 + IID template with the binding region disabled.
+		// The stamp must still happen on every mount/switch, with a fresh
+		// epoch for the same generation semantics.
+		if !canStamp {
+			return // enabler fully off: zero behavior change
+		}
+		epoch := state.bindEpoch.Add(1)
+		stamper.SetMountIdentity(context.Background(), state.VM.ID, agentID, sandfsID, epoch)
+		state.bindAgentID, state.bindSandfsID = agentID, sandfsID
 		return
 	}
 	idx := state.tapIfindex.Load()
@@ -176,10 +195,8 @@ func (h *Handler) publishBindingLocked(state *VMState, agentID, sandfsID string)
 	// stamp follows the region publish carrying the same epoch) but
 	// µs-class and bounded — the network provider's netlink paths never
 	// block unboundedly and never spawn processes.
-	if h.net != nil {
-		if s, ok := h.net.(vmm.IdentityStamper); ok {
-			s.SetMountIdentity(context.Background(), state.VM.ID, agentID, sandfsID, epoch)
-		}
+	if canStamp {
+		stamper.SetMountIdentity(context.Background(), state.VM.ID, agentID, sandfsID, epoch)
 	}
 }
 
