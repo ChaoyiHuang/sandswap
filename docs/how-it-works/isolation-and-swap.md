@@ -24,7 +24,7 @@ Neighbors: which gateway owns which SandFS is
 [Ownership & DNS](ownership-and-dns.md); what happens when a component
 fails mid-swap is [Resilience](resilience.md); pool states, verified
 creation and recycling are [tinyVM Lifecycle](vm-lifecycle.md); threats
-that are *not* the in-VM isolation boundary (the host, the network, a
+that are *not* the in-tinyVM isolation boundary (the host, the network, a
 compromised gateway) are [Threat Model](threat-model.md).
 
 ## 1. One tinyVM, one SandFS at a time
@@ -77,9 +77,9 @@ strictly ordered sequence of RPCs among them.
 
 | Actor | Runs | Owns during a swap |
 |---|---|---|
-| **sandlot** | host, per node | decides the attachment, serializes per-VM bookkeeping, drives the VMM and warden RPCs in order |
-| **sandvmm** (VMM) | host, per VM | the virtio-fs device and its `allowed_dirs` filter — which host directories are visible to the guest *at all* |
-| **warden** (PID 1) | in-VM | the guest-side mount stack, the process cgroup, and every teardown step that must run from inside |
+| **sandlot** | per node daemon | decides the attachment, serializes per-VM bookkeeping, drives the VMM and warden RPCs in order |
+| **sandvmm** (VMM) | per tinyVM | the virtio-fs device and its `allowed_dirs` filter — which host directories are visible to the guest *at all* |
+| **warden** (PID 1) | in-tinyVM | the guest-side mount stack, the process cgroup, and every teardown step that must run from inside |
 
 The two sides of the swap are deliberately independent:
 
@@ -478,9 +478,9 @@ set composable and each piece independently testable:
 
 | Layer | Where | Components | What it enforces |
 |---|---|---|---|
-| 1 | in-VM | warden (PID 1) + the guest kernel | what a guest process can *name* — the chroot/mount stack, the per-exec fence, the warden's self-hardening, and the hardened kernel underneath |
-| 2 | host, per VM | sandvmm | what *exists* for the guest at all — the virtio-fs `allowed_dirs` filter, and what even a compromised VMM is still bounded to |
-| 3 | host, per node | sandlot (exec/prov) | the strictly ordered swap — one sandfs ↔ one VM — and the storage plane's derived volume names |
+| 1 | in-tinyVM | warden (PID 1) + the guest kernel | what a guest process can *name* — the chroot/mount stack, the per-exec fence, the warden's self-hardening, and the hardened kernel underneath |
+| 2 | per tinyVM | sandvmm | what *exists* for the guest at all — the virtio-fs `allowed_dirs` filter, and what even a compromised VMM is still bounded to |
+| 3 | per node daemon | sandlot (exec/prov) | the strictly ordered swap — one sandfs ↔ one VM — and the storage plane's derived volume names |
 | 4 | the machine | the host | what no component can weaken from inside — mount flags, device ownership, the tenant network baseline, and the service-identity split |
 
 ### 5.1 Layer 1: the warden (PID 1) and the guest kernel
@@ -704,7 +704,7 @@ written as if a hostile peer could connect:
 #### 5.1.5 The guest kernel underneath
 
 Everything the warden enforces sits on the guest kernel, and the kernel is
-the executor of every in-VM clear — the kill sweep, the unmount, the cache
+the executor of every in-tinyVM clear — the kill sweep, the unmount, the cache
 drop — so an implant in it would survive the tenant switch and read the
 next attachment's volume. The kernel-side half of this layer is a story of
 its own, told in [Guest Kernel Hardening](guest-kernel-hardening.md): the
