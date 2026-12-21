@@ -31,19 +31,21 @@ static const char *moved = "/ovl-after/file";
 static const char *hard_src = "/ovl-hard-src";
 static const char *hard_link = "/ovl-hard-link";
 static const char *open_path = "/ovl-open";
-static const char *names[] = {".sandswap-meta", ".sandswap-meta.tmp"};
+static const char *names[] = {".sandswap-meta", ".sandswap-meta.tmp", ".sandswap-tmp-meta-pending"};
 
 static void check_hidden(void)
 {
     DIR *dir = opendir("/");
     CHECK(dir);
+    const size_t count = sizeof(names) / sizeof(names[0]);
     struct dirent *entry;
     errno = 0;
     while ((entry = readdir(dir))) {
-        CHECK(strcmp(entry->d_name, names[0]) && strcmp(entry->d_name, names[1]));
+        for (size_t i = 0; i < count; ++i)
+            CHECK(strcmp(entry->d_name, names[i]));
     }
     CHECK(errno == 0);
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < count; ++i) {
         struct stat st;
         CHECK(fstatat(dirfd(dir), names[i], &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT);
         CHECK(openat(dirfd(dir), names[i], O_RDONLY) == -1 && errno == ENOENT);
@@ -55,6 +57,7 @@ static void write_metadata(void)
 {
     CHECK(chown(lower, 0, 1234) == 0);
     CHECK(chmod(lower, 0600) == 0);
+    check_hidden();
     int fd = open(lower, O_CREAT | O_TRUNC | O_WRONLY, 0666);
     CHECK(fd >= 0 && close(fd) == 0);
 

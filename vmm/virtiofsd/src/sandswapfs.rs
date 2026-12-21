@@ -82,6 +82,8 @@ fn synthetic_statfs() -> libc::statvfs64 {
 }
 const META_NAME: &[u8] = b".sandswap-meta";
 const META_TMP_NAME: &[u8] = b".sandswap-meta.tmp";
+// Use the already reserved TMP_PREFIX so an upgrade cannot hide a guest file.
+const META_PENDING_NAME: &[u8] = b".sandswap-tmp-meta-pending";
 #[path = "sandswapfs_cow.rs"]
 mod cow;
 
@@ -988,6 +990,7 @@ impl Overlay {
     // commit on another activation.
     fn verify_prepared_meta(&self, volume_dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
+        cow::CowMetaStore::verify_clean_upper(&self.upper)?;
         let upper = self.upper.metadata()?;
         let current = std::fs::symlink_metadata(volume_dir.join("rootfs-upper"))?;
         let named = stat_at(&self.upper, META_NAME)?;
@@ -1020,6 +1023,14 @@ impl Overlay {
             self.meta.rollback_tx();
             return Err(e);
         }
+        let new_guard = match self.meta.guard_publication() {
+            Ok(created) => created,
+            Err(e) => {
+                self.meta.rollback_tx();
+                self.meta.record_sync_error(&e);
+                return Err(e);
+            }
+        };
         match op(&self.upper) {
             Ok(value) => {
                 self.meta.commit_tx()?;
@@ -1027,6 +1038,9 @@ impl Overlay {
             }
             Err(e) => {
                 self.meta.rollback_tx();
+                if new_guard {
+                    self.meta.remove_publication_guard()?;
+                }
                 Err(e)
             }
         }
@@ -1751,7 +1765,10 @@ impl Overlay {
                 },
             )?;
         } else if has_fields {
-            Self::apply_fields(&mut self.meta, &ino.rel, fields)?;
+            self.with_meta(
+                |meta| Self::apply_fields(meta, &ino.rel, fields),
+                |_| Ok(()),
+            )?;
         }
         if let Some(tv) = times.filter(|_| ino.in_upper || resize) {
             let (dir, name) = open_parent(&self.upper, &ino.rel)?;
@@ -3127,20 +3144,6 @@ impl SandswapFs {
             };
             match step {
                 cow::CowSyncStep::Wait { completion, seq } => completion.wait_seq(seq),
-                cow::CowSyncStep::SyncFile(meta) => {
-                    let r = unsafe { libc::fdatasync(meta.as_raw_fd()) };
-                    if r < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    if let Ok(mut st) = self.state.lock() {
-                        if let Some(ov) = st.overlay.as_mut() {
-                            if ov.root_id == identity {
-                                ov.meta.mark_external_sync(target);
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
                 cow::CowSyncStep::Done => return Ok(()),
             }
         }

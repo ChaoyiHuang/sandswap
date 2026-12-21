@@ -488,15 +488,14 @@ func (p *Provisioner) EnsureVolume(ctx context.Context, sandfsID, mode, template
 				slog.Warn("provision: cleared a provisioning marker beside a valid identity stamp (tenant-planted or interrupted finalize)",
 					"sandfsID", sandfsID, "volume", volumeLogRef(volPath))
 			}
-			// overlay-rw: heal the upper from the ACTUAL .template marker
-			// (not this call's requested ref); ensureRootUpper resets a
-			// mismatched stamp.
+			// Verify the upper against the volume's actual template, even
+			// when the retry names a different ref.
 			if st.Mode == "overlay-rw" {
 				refData, ok, merr := sandfs.ReadMarkerFile(filepath.Join(volPath, ".template"))
 				if merr != nil || !ok {
 					return nil, fmt.Errorf("%w: overlay-rw volume %s has no readable .template marker: %v", ErrVolumeIdentityMismatch, volPath, merr)
 				}
-				if err := p.ensureRootUpper(ctx, volPath, strings.TrimSpace(string(refData))); err != nil {
+				if err := ensureRootUpper(volPath, strings.TrimSpace(string(refData))); err != nil {
 					return nil, err
 				}
 			}
@@ -568,7 +567,7 @@ func (p *Provisioner) EnsureVolume(ctx context.Context, sandfsID, mode, template
 	// overlay-rw: create/stamp the writable upper before the volume is
 	// marked complete.
 	if mode == "overlay-rw" {
-		if err := p.ensureRootUpper(ctx, volPath, templateRef); err != nil {
+		if err := ensureRootUpper(volPath, templateRef); err != nil {
 			return nil, fmt.Errorf("create sandfs: %w", err)
 		}
 	}
@@ -995,7 +994,7 @@ func (p *Provisioner) SwapTemplate(ctx context.Context, sandfsID, templateRef, h
 			if err := p.applyHomePolicy(ctx, volPath, homePolicy); err != nil {
 				return nil, err
 			}
-			if err := p.ensureRootUpper(ctx, volPath, templateRef); err != nil {
+			if err := ensureRootUpper(volPath, templateRef); err != nil {
 				return nil, fmt.Errorf("reset root upper for %s: %w", templateRef, err)
 			}
 			p.cleanupRootUpperStashes(ctx, volPath)
@@ -1057,7 +1056,7 @@ func (p *Provisioner) SwapTemplate(ctx context.Context, sandfsID, templateRef, h
 		return nil, err
 	}
 	if isOverlayRW {
-		if err := p.ensureRootUpper(ctx, volPath, templateRef); err != nil {
+		if err := ensureRootUpper(volPath, templateRef); err != nil {
 			return nil, fmt.Errorf("recreate root upper for %s: %w", templateRef, err)
 		}
 		// The swap is committed at this point: stale stashes (including this
@@ -1476,9 +1475,9 @@ const (
 	rootUpperStampName = ".sandswap-template"
 )
 
-// ensureRootUpper creates or heals <vol>/rootfs-upper for templateRef:
-// create if absent, keep if the stamp matches, otherwise reset.
-func (p *Provisioner) ensureRootUpper(ctx context.Context, volPath, templateRef string) error {
+// Only SwapTemplate may discard an existing upper. A create retry must
+// leave installed files intact even if the stamp cannot be verified.
+func ensureRootUpper(volPath, templateRef string) error {
 	upper := filepath.Join(volPath, rootUpperDirName)
 	stampPath := filepath.Join(upper, rootUpperStampName)
 	fi, err := os.Lstat(upper)
@@ -1487,18 +1486,17 @@ func (p *Provisioner) ensureRootUpper(ctx context.Context, volPath, templateRef 
 		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("root upper %s is not a real directory", upper)
 		}
-		data, ok, rerr := sandfs.ReadMarkerFile(stampPath)
-		if rerr == nil && ok && strings.TrimSpace(string(data)) == templateRef {
-			if cerr := os.Chmod(upper, 0o2770|os.ModeSetgid); cerr != nil {
-				return fmt.Errorf("chmod root upper %s: %w", upper, cerr)
-			}
-			return nil
+		data, ok, err := sandfs.ReadMarkerFile(stampPath)
+		if err != nil {
+			return fmt.Errorf("read root upper stamp %s: %w", stampPath, err)
 		}
-		slog.Warn("provision: resetting root upper with a missing or mismatched template stamp",
-			"volume", volumeLogRef(volPath), "template", templateRef)
-		if _, rerr := removeAllOrRename(ctx, upper); rerr != nil {
-			return fmt.Errorf("reset root upper %s: %w", upper, rerr)
+		if !ok || strings.TrimSpace(string(data)) != templateRef {
+			return fmt.Errorf("%w: invalid or mismatched root upper stamp %s", ErrVolumeIdentityMismatch, stampPath)
 		}
+		if err := os.Chmod(upper, 0o2770|os.ModeSetgid); err != nil {
+			return fmt.Errorf("chmod root upper %s: %w", upper, err)
+		}
+		return nil
 	case !os.IsNotExist(err):
 		return fmt.Errorf("lstat root upper %s: %w", upper, err)
 	}

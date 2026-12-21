@@ -98,6 +98,49 @@ func TestOverlayRWCreateLayoutAndStamp(t *testing.T) {
 	}
 }
 
+func TestOverlayRWRetryPreservesUnverifiedUpper(t *testing.T) {
+	for _, tc := range []string{"unreadable", "invalid", "missing", "mismatch"} {
+		t.Run(tc, func(t *testing.T) {
+			p, vol := newOverlayRWFixture(t)
+			upper := filepath.Join(vol, rootUpperDirName)
+			stamp := filepath.Join(upper, rootUpperStampName)
+			installed := filepath.Join(upper, "installed")
+			if err := os.WriteFile(installed, []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			switch tc {
+			case "unreadable":
+				if err := os.Chmod(stamp, 0); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.ReadFile(stamp); err == nil {
+					t.Skip("runner can read mode 000 files")
+				}
+			case "invalid":
+				if err := os.Remove(stamp); err != nil {
+					t.Fatal(err)
+				}
+				err = os.Mkdir(stamp, 0o700)
+			case "missing":
+				err = os.Remove(stamp)
+			case "mismatch":
+				err = os.WriteFile(stamp, []byte("app:v2"), 0o644)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = p.EnsureVolume(context.Background(), "sandfs-rw", "overlay-rw", "app:v1")
+			if err == nil || (tc == "unreadable" && !errors.Is(err, os.ErrPermission)) {
+				t.Errorf("unexpected retry error: %v", err)
+			}
+			if got, err := os.ReadFile(installed); err != nil || string(got) != "keep" {
+				t.Fatalf("retry lost installed file: %q, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestOverlayRWSwapIsWorkspaceOnly(t *testing.T) {
 	p, vol := newOverlayRWFixture(t)
 
