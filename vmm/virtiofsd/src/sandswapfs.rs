@@ -1038,7 +1038,9 @@ impl Overlay {
             }
             Err(e) => {
                 self.meta.rollback_tx();
-                if new_guard {
+                if uncertain_publication(&e) {
+                    self.meta.publication_failed(&e);
+                } else if new_guard {
                     self.meta.remove_publication_guard()?;
                 }
                 Err(e)
@@ -1486,7 +1488,7 @@ impl Overlay {
                 } else {
                     unlink_at(upper, rel, 0)
                 };
-                log_cleanup(cleanup);
+                require_rollback(cleanup)?;
                 return Err(e);
             }
             Ok(())
@@ -1607,7 +1609,9 @@ impl Overlay {
                 rename_at(upper, &tmp, rel, libc::RENAME_NOREPLACE)
             })();
             if result.is_err() {
-                log_cleanup(unlink_at(upper, &tmp, 0));
+                if let Err(e) = unlink_at(upper, &tmp, 0) {
+                    warn!("overlay temporary file cleanup failed: {e}");
+                }
             }
             result
         },
@@ -1765,10 +1769,7 @@ impl Overlay {
                 },
             )?;
         } else if has_fields {
-            self.with_meta(
-                |meta| Self::apply_fields(meta, &ino.rel, fields),
-                |_| Ok(()),
-            )?;
+            Self::apply_fields(&mut self.meta, &ino.rel, fields)?;
         }
         if let Some(tv) = times.filter(|_| ino.in_upper || resize) {
             let (dir, name) = open_parent(&self.upper, &ino.rel)?;
@@ -1874,7 +1875,7 @@ impl Overlay {
                     )?;
                     if unsafe { libc::fchmod(f.as_raw_fd(), host) } < 0 {
                         let e = io::Error::last_os_error();
-                        log_cleanup(unlink_at(upper, &rel, 0));
+                        require_rollback(unlink_at(upper, &rel, 0))?;
                         return Err(e);
                     }
                     Ok(())
@@ -1920,7 +1921,7 @@ impl Overlay {
             |upper| {
                 make_upper_dir(upper, &rel, host)?;
                 if let Err(e) = mark_opaque(upper, &rel) {
-                    log_cleanup(remove_tree(upper, &rel));
+                    require_rollback(remove_tree(upper, &rel))?;
                     return Err(e);
                 }
                 Ok(())
@@ -1998,7 +1999,7 @@ impl Overlay {
             |upper| {
                 mknod_at(upper, &rel, host, rdev)?;
                 if let Err(e) = chmod_at(upper, &rel, host) {
-                    log_cleanup(unlink_at(upper, &rel, 0));
+                    require_rollback(unlink_at(upper, &rel, 0))?;
                     return Err(e);
                 }
                 Ok(())
@@ -2126,7 +2127,8 @@ impl Overlay {
             |upper| {
                 with_whiteout(upper, &parent_rel, name, low.is_some(), || {
                     if up.is_some() {
-                        remove_tree(upper, &rel)?;
+                        // A recursive failure may already have deleted whiteouts.
+                        require_rollback(remove_tree(upper, &rel))?;
                     }
                     Ok(())
                 })
@@ -2264,7 +2266,8 @@ impl Overlay {
                         }
                         let result = rename_at(upper, &old_rel, &new_rel, flags);
                         if result.is_err() && need_opaque {
-                            log_cleanup(unlink_at(upper, &join_rel(&old_rel, OPAQUE_NAME), 0));
+                            let opaque = join_rel(&old_rel, OPAQUE_NAME);
+                            require_rollback(unlink_at(upper, &opaque, 0))?;
                         }
                         result
                     })
@@ -2571,7 +2574,7 @@ fn with_staged_entry(
         rename_at(upper, path, tmp, libc::RENAME_NOREPLACE)
     })?;
     if let Err(e) = op() {
-        log_cleanup(rename_at(upper, &backup, path, libc::RENAME_NOREPLACE));
+        require_rollback(rename_at(upper, &backup, path, libc::RENAME_NOREPLACE))?;
         return Err(e);
     }
     // The new name is already visible. A cleanup failure leaves only a
@@ -2610,7 +2613,7 @@ fn with_whiteout(
         Ok(_) => {
             let result = op();
             if result.is_err() {
-                log_cleanup(unlink_at(upper, &rel, 0));
+                require_rollback(remove_whiteout(upper, parent_rel, name))?;
             }
             result
         }
@@ -2622,7 +2625,7 @@ fn with_whiteout(
 fn make_upper_dir(upper: &File, rel: &[u8], host: u32) -> io::Result<()> {
     mkdir_at(upper, rel, 0o770)?;
     if let Err(e) = chmod_at(upper, rel, host) {
-        log_cleanup(unlink_at(upper, rel, libc::AT_REMOVEDIR));
+        require_rollback(unlink_at(upper, rel, libc::AT_REMOVEDIR))?;
         return Err(e);
     }
     Ok(())
@@ -2657,7 +2660,12 @@ fn ensure_upper_dir(ov: &mut Overlay, rel: &[u8]) -> io::Result<()> {
         // Scaffolding for whiteouts must remain possible at both limits.
         // A non-opaque merged directory inherits the immutable lower mode.
         ov.check_meta()?;
-        make_upper_dir(&ov.upper, &cur, host)?;
+        if let Err(e) = make_upper_dir(&ov.upper, &cur, host) {
+            if uncertain_publication(&e) {
+                ov.meta.publication_failed(&e);
+            }
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -2692,10 +2700,20 @@ fn chmod_at(root: &File, rel: &[u8], mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn log_cleanup(result: io::Result<()>) {
-    if let Err(e) = result {
+// A failed undo must reach with_meta even through nested staging helpers.
+fn require_rollback(result: io::Result<()>) -> io::Result<()> {
+    result.map_err(|e| {
         error!("overlay namespace rollback failed: {e}");
-    }
+        io::Error::from_raw_os_error(libc::EIO)
+    })
+}
+
+// A remote operation can also take effect despite an I/O or transport error.
+fn uncertain_publication(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        None | Some(libc::EIO | libc::ESTALE | libc::ETIMEDOUT)
+    )
 }
 
 // Reserve with O_EXCL or RENAME_NOREPLACE. A stale sibling from a

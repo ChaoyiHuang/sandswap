@@ -1246,6 +1246,157 @@ fn published_file_never_reopens_with_host_permissions_after_failed_commit() {
 }
 
 #[test]
+fn existing_guard_refuses_publication_before_host_create() {
+    let (vol, mut ov) = fixture();
+    let upper = vol.join("rootfs-upper");
+    let marker = upper.join(".sandswap-tmp-meta-pending");
+    std::fs::write(&marker, b"prior").unwrap();
+    let usage = ov.meta.usage_for_test();
+    expect_errno(
+        ov.create(ov.root_id, b"private", 0o600, libc::O_RDWR as u32, 0, 1, 2),
+        libc::EEXIST,
+    );
+    assert_eq!(ov.meta.usage_for_test(), usage);
+    assert!(!upper.join("private").exists());
+    expect_errno(ov.finish_meta(), libc::EEXIST);
+    drop(ov);
+    assert_eq!(std::fs::read(marker).unwrap(), b"prior");
+    assert!(Overlay::from_volume_dir(&vol).is_err());
+    std::fs::remove_dir_all(vol).unwrap();
+}
+
+#[test]
+fn failed_host_rollback_blocks_sync_revoke_and_reopen() {
+    let (vol, mut ov) = fixture();
+    let upper = vol.join("rootfs-upper");
+    let usage = ov.meta.usage_for_test();
+    // Force whiteout removal to fail, then make unlinkat of the new entry
+    // fail too by publishing a directory in place of the expected file.
+    std::fs::create_dir(upper.join(".wh.private")).unwrap();
+    expect_errno(
+        ov.publish_entry(
+            b"private",
+            |meta| meta.update_meta_fields(b"private", |m| m.mode = Some(0o600)),
+            false,
+            |dir| mkdir_at(dir, b"private", 0o770),
+        ),
+        libc::EIO,
+    );
+    assert!(upper.join("private").is_dir());
+    assert_eq!(ov.meta.usage_for_test(), usage);
+    expect_errno(root_lookup(&mut ov, b"private"), libc::EIO);
+    expect_errno(ov.sync_meta(), libc::EIO);
+    expect_errno(ov.finish_meta(), libc::EIO);
+    let fs = test_router(&vol);
+    fs.state.lock().unwrap().overlay = Some(ov);
+    expect_errno(fs.revoke_agent_state(), libc::EIO);
+    assert!(upper.join(".sandswap-tmp-meta-pending").exists());
+    assert!(Overlay::from_volume_dir(&vol).is_err());
+    std::fs::remove_dir_all(vol).unwrap();
+}
+
+#[test]
+fn guard_removal_and_compaction_errors_survive_revoke() {
+    for compact in [false, true] {
+        let (vol, mut ov) = fixture();
+        let marker = vol.join("rootfs-upper/.sandswap-tmp-meta-pending");
+        let (e, h, _) = ov
+            .create(ov.root_id, b"private", 0o600, libc::O_RDWR as u32, 0, 1, 2)
+            .unwrap();
+        assert!(marker.exists());
+        let errno = if compact {
+            ov.meta.break_directory_sync_for_test();
+            expect_errno(ov.compact_meta(), libc::EBADF);
+            libc::EBADF
+        } else {
+            std::fs::remove_file(&marker).unwrap();
+            std::fs::create_dir(&marker).unwrap();
+            libc::EISDIR
+        };
+        expect_errno(ov.sync_meta(), errno);
+        expect_errno(ov.finish_meta(), errno);
+        let fs = test_router(&vol);
+        fs.state.lock().unwrap().overlay = Some(ov);
+        let ctx = Context {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
+        expect_errno(fs.fsync(ctx, e.inode, false, OVL_BIT | h.unwrap()), errno);
+        expect_errno(fs.revoke_agent_state(), errno);
+        assert!(marker.exists());
+        assert!(Overlay::from_volume_dir(&vol).is_err());
+        std::fs::remove_dir_all(vol).unwrap();
+    }
+}
+
+#[test]
+fn guard_is_private_until_compaction_completes() {
+    let (vol, mut ov) = fixture();
+    let root = ov.root_id;
+    let marker = vol.join("rootfs-upper/.sandswap-tmp-meta-pending");
+    ov.create(root, b"private", 0o600, libc::O_RDWR as u32, 0, 1, 2)
+        .unwrap();
+    let dh = ov.opendir(root).unwrap();
+    let entries = ov.readdir(dh, 0).unwrap();
+    assert!(!entries
+        .entries
+        .iter()
+        .any(|e| e.name.to_bytes() == META_PENDING_NAME));
+    expect_errno(ov.unlink(root, META_PENDING_NAME), libc::EPERM);
+    expect_errno(
+        ov.rename(root, b"private", root, META_PENDING_NAME, 0),
+        libc::ENOENT,
+    );
+    expect_errno(
+        ov.create(root, META_PENDING_NAME, 0o600, libc::O_RDWR as u32, 0, 1, 2),
+        libc::ENOENT,
+    );
+    assert!(marker.exists());
+    ov.compact_meta().unwrap();
+    assert!(!marker.exists());
+    drop(ov);
+    let mut fresh = Overlay::from_volume_dir(&vol).unwrap();
+    let st = root_lookup(&mut fresh, b"private").unwrap().attr;
+    assert_eq!((st.st_mode & 0o7777, st.st_uid, st.st_gid), (0o600, 1, 2));
+    drop(fresh);
+    std::fs::remove_dir_all(vol).unwrap();
+}
+
+#[test]
+fn virtual_chmod_chown_sync_without_publication_guard() {
+    let (vol, mut ov) = fixture();
+    let marker = vol.join("rootfs-upper/.sandswap-tmp-meta-pending");
+    let valid = SetattrValid::MODE | SetattrValid::UID | SetattrValid::GID;
+    let (entry, _, _) = ov
+        .create(ov.root_id, b"file", 0o644, libc::O_RDWR as u32, 0, 0, 0)
+        .unwrap();
+    ov.sync_meta().unwrap();
+    let mut attr = entry.attr;
+    attr.st_mode = 0o600;
+    attr.st_uid = 1;
+    attr.st_gid = 2;
+    ov.setattr(entry.inode, attr, None, valid).unwrap();
+    assert!(!marker.exists());
+    ov.sync_meta().unwrap();
+    drop(ov);
+
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let entry = root_lookup(&mut ov, b"file").unwrap();
+    let mut st = entry.attr;
+    assert_eq!((st.st_mode & 0o7777, st.st_uid, st.st_gid), (0o600, 1, 2));
+    st.st_mode = 0o640;
+    ov.meta.set_fail_commit_stage_for_test(4);
+    ov.setattr(entry.inode, st, None, SetattrValid::MODE).unwrap();
+    assert!(!marker.exists());
+    assert!(ov.sync_meta().is_err());
+    ov.meta.set_fail_commit_stage_for_test(0);
+    expect_errno(ov.finish_meta(), libc::EIO);
+    drop(ov);
+    std::fs::remove_dir_all(vol).unwrap();
+}
+
+#[test]
 fn earlier_sync_and_failed_edit_cannot_clear_a_later_publication() {
     let (vol, mut ov) = fixture();
     let prepared = prepared_for_test(&vol);
@@ -1295,6 +1446,7 @@ fn earlier_sync_and_failed_edit_cannot_clear_a_later_publication() {
         (st.st_mode & 0o7777, st.st_uid, st.st_gid),
         (0o600, 1234, 1234)
     );
+    drop(fresh);
     std::fs::remove_dir_all(vol).unwrap();
 }
 
@@ -1483,12 +1635,15 @@ fn empty_metadata_activation_is_lazy_and_initializes_on_first_write() {
     let _ = std::fs::remove_dir_all(vol);
 }
 #[test]
-fn tombstone_on_empty_metadata_initializes_the_header() {
+fn missing_metadata_removals_leave_the_store_clean() {
     let (vol, mut ov) = fixture();
     let meta = vol.join("rootfs-upper/.sandswap-meta");
     assert_eq!(std::fs::metadata(&meta).unwrap().len(), 0);
+    ov.meta.remove_exact(b"etc/missing").unwrap();
     ov.meta.remove_tree(b"etc/missing").unwrap();
+    assert!(!ov.meta.has_pending_work());
     drop(ov);
+    assert_eq!(std::fs::metadata(&meta).unwrap().len(), 0);
     let ov = Overlay::from_volume_dir(&vol).unwrap();
     assert!(!ov_has(&ov, b"etc/missing"));
     drop(ov);
@@ -3433,7 +3588,7 @@ fn malformed_whiteout_rolls_back_created_objects_and_metadata() {
 }
 
 #[test]
-fn temp_collision_and_failed_cleanup_keep_primary_error() {
+fn temp_collision_and_failed_rename_rollback() {
     use std::ffi::OsStr;
     let (vol, ov) = fixture();
     let upper = vol.join("rootfs-upper");
@@ -3465,14 +3620,23 @@ fn temp_collision_and_failed_cleanup_keep_primary_error() {
         libc::EINVAL,
     );
     std::fs::write(upper.join("dest"), b"old").unwrap();
-    expect_errno(
-        with_staged_entry(&ov.upper, Some(b"dest"), false, || {
-            std::fs::write(upper.join("dest"), b"other")?;
-            Err(einval())
-        }),
-        libc::EINVAL,
-    );
-    assert_eq!(std::fs::read(upper.join("dest")).unwrap(), b"other");
+    let mut staged = false;
+    let result = with_staged_entry(&ov.upper, Some(b"dest"), false, || {
+        staged = true;
+        std::fs::write(upper.join("dest"), b"other")?;
+        Err(einval())
+    });
+    if staged {
+        expect_errno(result, libc::EIO);
+        assert_eq!(std::fs::read(upper.join("dest")).unwrap(), b"other");
+    } else {
+        // NFS can reject RENAME_NOREPLACE before the first move.
+        let e = result.unwrap_err();
+        assert!(err_is(&e, libc::EINVAL) || err_is(&e, libc::EOPNOTSUPP));
+        let probe = rename_at(&ov.upper, &tmp, b"unused", libc::RENAME_NOREPLACE);
+        assert_eq!(probe.unwrap_err().raw_os_error(), e.raw_os_error());
+        assert_eq!(std::fs::read(upper.join("dest")).unwrap(), b"old");
+    }
 }
 
 

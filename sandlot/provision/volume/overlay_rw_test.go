@@ -15,8 +15,10 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"sandlot/provision/template"
@@ -100,7 +102,25 @@ func TestOverlayRWCreateLayoutAndStamp(t *testing.T) {
 
 func TestOverlayRWRetryPreservesUnverifiedUpper(t *testing.T) {
 	for _, tc := range []string{"unreadable", "invalid", "missing", "mismatch"} {
-		t.Run(tc, func(t *testing.T) {
+		check := func(t *testing.T, ref string) {
+			// Root bypasses mode 000. Pass the test executable by fd since
+			// the go-build directory may itself be root-only.
+			if tc == "unreadable" && os.Geteuid() == 0 {
+				bin, err := os.Open(os.Args[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer bin.Close()
+				cmd := exec.Command("/proc/self/fd/3", "-test.run="+t.Name())
+				cmd.ExtraFiles = []*os.File{bin}
+				cmd.Dir = "/tmp"
+				cmd.Env = append(os.Environ(), "TMPDIR=/tmp")
+				cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("unprivileged retry: %v\n%s", err, out)
+				}
+				return
+			}
 			p, vol := newOverlayRWFixture(t)
 			upper := filepath.Join(vol, rootUpperDirName)
 			stamp := filepath.Join(upper, rootUpperStampName)
@@ -111,12 +131,7 @@ func TestOverlayRWRetryPreservesUnverifiedUpper(t *testing.T) {
 			var err error
 			switch tc {
 			case "unreadable":
-				if err := os.Chmod(stamp, 0); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := os.ReadFile(stamp); err == nil {
-					t.Skip("runner can read mode 000 files")
-				}
+				err = os.Chmod(stamp, 0)
 			case "invalid":
 				if err := os.Remove(stamp); err != nil {
 					t.Fatal(err)
@@ -130,14 +145,43 @@ func TestOverlayRWRetryPreservesUnverifiedUpper(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = p.EnsureVolume(context.Background(), "sandfs-rw", "overlay-rw", "app:v1")
+			_, err = p.EnsureVolume(context.Background(), "sandfs-rw", "overlay-rw", ref)
 			if err == nil || (tc == "unreadable" && !errors.Is(err, os.ErrPermission)) {
 				t.Errorf("unexpected retry error: %v", err)
 			}
 			if got, err := os.ReadFile(installed); err != nil || string(got) != "keep" {
 				t.Fatalf("retry lost installed file: %q, %v", got, err)
 			}
-		})
+			if _, err := p.SwapTemplate(context.Background(), "sandfs-rw", ref, HomeReset); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(installed); !os.IsNotExist(err) {
+				t.Fatalf("swap did not reset the upper: %v", err)
+			}
+			if markerRef(t, vol) != ref || rootUpperStamp(t, vol) != ref {
+				t.Fatalf("swap did not stamp %s", ref)
+			}
+		}
+		for _, ref := range []string{"app:v1", "app:v2"} {
+			t.Run(tc+"/"+ref, func(t *testing.T) { check(t, ref) })
+		}
+	}
+}
+
+func TestOverlayRWRetryUsesInstalledTemplate(t *testing.T) {
+	p, vol := newOverlayRWFixture(t)
+	installed := filepath.Join(vol, rootUpperDirName, "installed")
+	if err := os.WriteFile(installed, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.EnsureVolume(context.Background(), "sandfs-rw", "overlay-rw", "app:v2"); err != nil {
+		t.Fatal(err)
+	}
+	if markerRef(t, vol) != "app:v1" || rootUpperStamp(t, vol) != "app:v1" {
+		t.Fatal("retry switched the installed template")
+	}
+	if got, err := os.ReadFile(installed); err != nil || string(got) != "keep" {
+		t.Fatalf("retry lost installed file: %q, %v", got, err)
 	}
 }
 

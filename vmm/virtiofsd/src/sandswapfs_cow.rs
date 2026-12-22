@@ -1487,25 +1487,28 @@ impl CowMetaStore {
         }
     }
 
-    // The host may publish a wider mode before the worker commits the guest
-    // permissions. Persist one intent per dirty interval before exposing it.
+    // The host may publish a wider mode before the worker commits guest
+    // permissions. Link the existing inode once per dirty interval. Like the
+    // upper's whiteouts, this relies on ordered namespace recovery: a later
+    // publication must not survive a crash without the preceding link.
     pub(super) fn guard_publication(&mut self) -> io::Result<bool> {
         if self.publication_pending || self.write_seq == self.durable_seq {
             return Ok(false);
         }
-        open_in_root(
-            &self.upper,
-            META_PENDING_NAME,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-            Some(0o600),
-        )?;
-        if let Err(e) = self.upper.sync_all() {
-            // No host operation has run yet.
-            let _ = unlink_at(&self.upper, META_PENDING_NAME, 0);
-            return Err(e);
-        }
+        link_at(&self.upper, META_NAME, &self.upper, META_PENDING_NAME)?;
         self.publication_pending = true;
         Ok(true)
+    }
+
+    // A failed rollback can also affect a whiteout or a merged parent
+    // without a metadata edit. Block reuse even in that case.
+    pub(super) fn publication_failed(&mut self, e: &io::Error) {
+        self.record_sync_error(e);
+        if !self.publication_pending {
+            if let Err(err) = link_at(&self.upper, META_NAME, &self.upper, META_PENDING_NAME) {
+                error!("failed to mark inconsistent overlay upper: {err}");
+            }
+        }
     }
 
     // A sync can finish after a later mutation. Only the owner of the
@@ -1520,8 +1523,8 @@ impl CowMetaStore {
 
     pub(super) fn remove_publication_guard(&mut self) -> io::Result<()> {
         debug_assert!(self.publication_pending);
-        let result =
-            unlink_at(&self.upper, META_PENDING_NAME, 0).and_then(|()| self.upper.sync_all());
+        // Losing this unlink on crash can only cause a conservative refusal.
+        let result = unlink_at(&self.upper, META_PENDING_NAME, 0);
         if let Err(e) = &result {
             self.record_sync_error(e);
         } else {
@@ -1575,6 +1578,13 @@ impl CowMetaStore {
     pub(super) fn flush_async_for_test(&mut self) -> io::Result<()> {
         self.enqueue_job(false)?;
         self.wait_inflight()
+    }
+
+    #[cfg(test)]
+    pub(super) fn break_directory_sync_for_test(&mut self) {
+        // renameat still works on O_PATH, but the following fsync must fail.
+        self.upper =
+            open_in_root(&self.upper, b"", libc::O_PATH | libc::O_DIRECTORY, None).unwrap();
     }
 
     #[cfg(test)]
@@ -4375,6 +4385,9 @@ impl CowMetaStore {
         let (lo, hi) = xattr_range_bounds(rel);
         let mut entries = Vec::new();
         self.collect_range(CowTree::Xattr, Some(&lo), Some(&hi), &mut entries)?;
+        if existing.is_none() && entries.is_empty() {
+            return Ok(());
+        }
         let mut removed_xb = 0u64;
         let mut keys = Vec::with_capacity(entries.len());
         for (key, raw) in entries {
@@ -4441,6 +4454,9 @@ impl CowMetaStore {
             }
             None => false,
         });
+        if meta_entries.is_empty() && xattr_entries.is_empty() {
+            return Ok(());
+        }
         let mut removed_meta_bytes = 0u64;
         for (key, encoded) in &meta_entries {
             let logical = self.decode_meta_leaf_value(encoded)?;
@@ -5082,10 +5098,7 @@ mod tests {
             .update_meta_fields(b"file", |m| m.mode = Some(0o600))
             .unwrap();
         store.sync_meta().unwrap();
-        // Reproduce the old descriptor bug. renameat works on O_PATH,
-        // but the post-rename directory fsync must return EBADF.
-        store.upper =
-            open_in_root(&store.upper, b"", libc::O_PATH | libc::O_DIRECTORY, None).unwrap();
+        store.break_directory_sync_for_test();
         assert_eq!(
             store.compact().unwrap_err().raw_os_error(),
             Some(libc::EBADF)

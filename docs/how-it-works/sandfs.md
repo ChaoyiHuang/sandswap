@@ -99,21 +99,11 @@ release flushes pending changes (release also compacts the store). Limits per
 SandFS are 524,288 live paths, 64 MiB encoded entries, and 4 MiB xattrs;
 over-limit changes return `ENOSPC`.
 
-A create retry checks the existing upper's template stamp. An unreadable,
-missing, or mismatched stamp stops the retry and leaves the upper intact.
-An explicit template swap still resets the upper, even for the same ref.
-
-Before publishing a change that depends on virtual permissions, the VMM
-creates and syncs a hidden `.sandswap-tmp-meta-pending` marker in the upper.
-Changes share that marker until all pending metadata is durable. Creating
-and removing the marker each require a directory sync. A failed metadata
-sync continues to fail subsequent syncs and blocks the VM switch.
-
-Activation refuses an outstanding marker or a damaged header in either
-slot of a nonempty metadata store. The remaining header could predate a
-permission change. Keep the volume offline and restore the upper and its
-metadata together from a consistent backup. Deleting the marker by hand
-can expose files with the wrong owner or mode.
+A create retry leaves the upper intact and fails if it cannot verify the
+template stamp. Only an explicit template swap resets the upper.
+Metadata sync errors block VM reuse. If an interrupted update leaves guest
+permissions unverifiable, activation fails. Restore the upper and its
+metadata together from a consistent backup.
 
 ## 2. What persists where
 
