@@ -1502,13 +1502,23 @@ impl CowMetaStore {
 
     // A failed rollback can also affect a whiteout or a merged parent
     // without a metadata edit. Block reuse even in that case.
-    pub(super) fn publication_failed(&mut self, e: &io::Error) {
+    pub(super) fn publication_failed(&mut self, e: &io::Error) -> io::Result<()> {
         self.record_sync_error(e);
         if !self.publication_pending {
             if let Err(err) = link_at(&self.upper, META_NAME, &self.upper, META_PENDING_NAME) {
-                error!("failed to mark inconsistent overlay upper: {err}");
+                // Even a missing metadata inode must not make the next open
+                // accept a partially modified upper as a fresh volume.
+                error!("failed to link overlay guard after {e}: {err}");
+                open_in_root(
+                    &self.upper,
+                    META_PENDING_NAME,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+                    Some(0o600),
+                )?;
             }
+            self.publication_pending = true;
         }
+        Ok(())
     }
 
     // A sync can finish after a later mutation. Only the owner of the

@@ -1039,7 +1039,7 @@ impl Overlay {
             Err(e) => {
                 self.meta.rollback_tx();
                 if uncertain_publication(&e) {
-                    self.meta.publication_failed(&e);
+                    self.meta.publication_failed(&e)?;
                 } else if new_guard {
                     self.meta.remove_publication_guard()?;
                 }
@@ -2624,6 +2624,8 @@ fn with_whiteout(
 
 fn make_upper_dir(upper: &File, rel: &[u8], host: u32) -> io::Result<()> {
     mkdir_at(upper, rel, 0o770)?;
+    #[cfg(test)]
+    tests::fail_dir_op_if_requested()?;
     if let Err(e) = chmod_at(upper, rel, host) {
         require_rollback(unlink_at(upper, rel, libc::AT_REMOVEDIR))?;
         return Err(e);
@@ -2662,7 +2664,7 @@ fn ensure_upper_dir(ov: &mut Overlay, rel: &[u8]) -> io::Result<()> {
         ov.check_meta()?;
         if let Err(e) = make_upper_dir(&ov.upper, &cur, host) {
             if uncertain_publication(&e) {
-                ov.meta.publication_failed(&e);
+                ov.meta.publication_failed(&e)?;
             }
             return Err(e);
         }
@@ -2708,11 +2710,17 @@ fn require_rollback(result: io::Result<()>) -> io::Result<()> {
     })
 }
 
-// A remote operation can also take effect despite an I/O or transport error.
+// A remote server can apply a change before the client loses the reply.
+// Treat interrupted waits and transport errors like an ambiguous I/O failure.
 fn uncertain_publication(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
-        None | Some(libc::EIO | libc::ESTALE | libc::ETIMEDOUT)
+        None | Some(
+            libc::EIO | libc::EREMOTEIO | libc::ESTALE | libc::ETIMEDOUT | libc::EINTR
+                | libc::ENOTCONN | libc::ECONNRESET | libc::ECONNABORTED | libc::ECONNREFUSED
+                | libc::EPIPE | libc::ENETDOWN | libc::ENETRESET | libc::ENETUNREACH
+                | libc::EHOSTDOWN | libc::EHOSTUNREACH
+        )
     )
 }
 
@@ -2815,6 +2823,8 @@ fn remove_tree(root: &File, rel: &[u8]) -> io::Result<()> {
             _ => unlink_at(root, &child, 0)?,
         }
     }
+    #[cfg(test)]
+    tests::fail_dir_op_if_requested()?;
     unlink_at(root, rel, libc::AT_REMOVEDIR)
 }
 

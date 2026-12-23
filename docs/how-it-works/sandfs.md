@@ -99,11 +99,11 @@ release flushes pending changes (release also compacts the store). Limits per
 SandFS are 524,288 live paths, 64 MiB encoded entries, and 4 MiB xattrs;
 over-limit changes return `ENOSPC`.
 
-A create retry leaves the upper intact and fails if it cannot verify the
-template stamp. Only an explicit template swap resets the upper.
-Metadata sync errors block VM reuse. If an interrupted update leaves guest
-permissions unverifiable, activation fails. Restore the upper and its
-metadata together from a consistent backup.
+If a create retry cannot verify the template stamp, it fails and leaves
+the upper intact. Sync failures block VM reuse. Activation fails if guest
+permissions cannot be verified. Restore the upper and metadata together
+from backup or reset the upper with an explicit template swap. A swap keeps
+`/workspace`. Reinstall packages and reapply system changes afterward.
 
 ## 2. What persists where
 

@@ -7,8 +7,8 @@ parent: Integration
 # Storage Backends
 
 Where the volumes and templates trees live — the storage plane behind every
-SandFS. The full contract any backend must satisfy is rows 1–12 of
-[Storage](../operations/storage.md); the design principle behind it is
+SandFS. The [storage contract](../operations/storage.md#1-the-storage-contract)
+lists the requirements for each mode. The design principle behind it is
 [Design Principle 8](../how-it-works/design-principles.md): **sandlots see
 shared directories, not a storage backend**. This page is the practical
 options menu.
@@ -48,15 +48,8 @@ it high-performance.
   avoids the `RENAME_WHITEOUT` / `trusted.*` xattr requirements that make
   *writable* OverlayFS unusable on network filesystems. This is the one
   overlay property that makes virtually any network filesystem usable as a
-  template store. `overlay-rw` keeps the same read-only lower and adds a
-  per-SandFS `rootfs-upper/` without host xattrs or host writable OverlayFS.
-  The upper requires hard links and ordered recovery across directories.
-  Until metadata is durable, a recovered namespace change must retain its
-  preceding guard link, even when the change is in a subdirectory. POSIX
-  alone does not guarantee this ordering. Verify it with the storage
-  provider and use synchronous NFS exports. The backend must also honor
-  file `fdatasync` and directory `fsync` after a compaction rename or on
-  guest directory sync. A failed compaction sync blocks VM reuse.
+  template store. For the writable upper in `overlay-rw`, see
+  [storage contract row 15](../operations/storage.md#1-the-storage-contract).
 - **Performance.** Target ≤ 5 ms access latency. Not on the exec hot path
   (mount/umount run off the response path), but template operations and
   agent file I/O traverse it.
@@ -73,7 +66,7 @@ it high-performance.
 | Local disk (NVMe SSD) | single node | best performance; development and single-node shapes; flat and overlay both work |
 | NFS (classic, on-prem) | shared, multi-node | the export must give the prov identity unrestricted writes — see [Install — Bare Metal → Shared filesystem](../deployment/install-baremetal.md#8-shared-filesystem) |
 | Cloud managed file services | shared, multi-node, HA | Tencent CFS, Aliyun NAS / CPFS, AWS EFS / FSx, GCP Filestore, Azure Files (NFS) — NFS-protocol or native POSIX clients; managed services usually allow the writes the prov identity needs by default |
-| Distributed / parallel filesystems | shared, multi-node, HA | CephFS, Lustre, GPFS / IBM Spectrum Scale, GlusterFS, JuiceFS, SeaweedFS — verify the upper recovery and sync requirements above for `overlay-rw` |
+| Distributed / parallel filesystems | shared, multi-node, HA | CephFS, Lustre, GPFS / IBM Spectrum Scale, GlusterFS, JuiceFS, SeaweedFS |
 | Pre-mounted | any | ops mounts whatever the site standard is; the deploy scripts only verify the agreed path |
 
 Multi-AZ replication and HA clustering remove the storage SPOF for
