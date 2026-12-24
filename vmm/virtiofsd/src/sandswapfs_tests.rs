@@ -3765,21 +3765,46 @@ fn temp_collision_and_failed_rename_rollback() {
             })
         },
     );
-    if staged {
-        expect_errno(result, libc::EIO);
-        assert_eq!(std::fs::read(upper.join("dest")).unwrap(), b"other");
-        assert_guard_blocks_reuse(vol, ov, libc::EIO);
-    } else {
-        // NFS can reject RENAME_NOREPLACE before the first move.
-        let e = result.unwrap_err();
-        assert!(err_is(&e, libc::EINVAL) || err_is(&e, libc::EOPNOTSUPP));
-        let probe = rename_at(&ov.upper, &tmp, b"unused", libc::RENAME_NOREPLACE);
-        assert_eq!(probe.unwrap_err().raw_os_error(), e.raw_os_error());
-        assert_eq!(std::fs::read(upper.join("dest")).unwrap(), b"old");
-        ov.finish_meta().unwrap();
-        drop(ov);
-        std::fs::remove_dir_all(vol).unwrap();
-    }
+    assert!(staged);
+    expect_errno(result, libc::EIO);
+    assert_eq!(std::fs::read(upper.join("dest")).unwrap(), b"other");
+    assert_guard_blocks_reuse(vol, ov, libc::EIO);
+}
+
+#[test]
+fn rename_no_replace_fallback_covers_files_dirs_and_collisions() {
+    let (vol, mut ov) = fixture();
+    let upper = vol.join("rootfs-upper");
+    std::fs::write(upper.join("src"), b"new").unwrap();
+    rename_no_replace_fallback(&ov.upper, b"src", b"dst").unwrap();
+    assert!(!upper.join("src").exists());
+
+    std::fs::write(upper.join("src"), b"other").unwrap();
+    expect_errno(
+        rename_no_replace_fallback(&ov.upper, b"src", b"dst"),
+        libc::EEXIST,
+    );
+    assert_eq!(std::fs::read(upper.join("src")).unwrap(), b"other");
+    assert_eq!(std::fs::read(upper.join("dst")).unwrap(), b"new");
+
+    std::fs::create_dir(upper.join("dir")).unwrap();
+    std::fs::write(upper.join("dir/file"), b"kept").unwrap();
+    rename_no_replace_fallback(&ov.upper, b"dir", b"moved").unwrap();
+    assert!(!upper.join("dir").exists());
+    std::fs::create_dir(upper.join("empty")).unwrap();
+    expect_errno(
+        rename_no_replace_fallback(&ov.upper, b"moved", b"empty"),
+        libc::EEXIST,
+    );
+    assert!(upper.join("empty").is_dir());
+    assert_eq!(std::fs::read(upper.join("moved/file")).unwrap(), b"kept");
+
+    let root = ov.root_id;
+    ov.rename(root, b"src", root, b"renamed", libc::RENAME_NOREPLACE)
+        .unwrap();
+    assert_eq!(std::fs::read(upper.join("renamed")).unwrap(), b"other");
+    drop(ov);
+    std::fs::remove_dir_all(vol).unwrap();
 }
 
 

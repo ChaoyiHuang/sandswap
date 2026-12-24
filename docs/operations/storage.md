@@ -162,7 +162,8 @@ against that mount. It does not simulate storage power loss.
   trap 'rm -rf -- "$TMPDIR"' EXIT
   cargo test --locked --release -p virtiofsd --lib -- --test-threads=1 \
     guard publication latches compaction_directory chmod_chown host_rollback \
-    missing_metadata temp_collision malformed_whiteout fsyncdir_persists published_file_never
+    missing_metadata temp_collision malformed_whiteout fsyncdir_persists published_file_never \
+    rename_no_replace create_trunc_ignores_mode
 )
 ```
 

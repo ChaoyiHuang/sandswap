@@ -337,6 +337,39 @@ fn rename_at(root: &File, old_rel: &[u8], new_rel: &[u8], flags: u32) -> io::Res
     Ok(())
 }
 
+fn rename_no_replace(root: &File, old: &[u8], new: &[u8]) -> io::Result<()> {
+    rename_at(root, old, new, libc::RENAME_NOREPLACE).or_else(|e| match e.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => {
+            rename_no_replace_fallback(root, old, new)
+        }
+        _ => Err(e),
+    })
+}
+
+// Some NFS mounts reject RENAME_NOREPLACE. The overlay lock serializes
+// writers to this upper, including the directory check and rename below.
+fn rename_no_replace_fallback(root: &File, old: &[u8], new: &[u8]) -> io::Result<()> {
+    if stat_at(root, old)?.st_mode & libc::S_IFMT == libc::S_IFDIR {
+        return match stat_at(root, new) {
+            Ok(_) => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+            Err(e) if err_is(&e, libc::ENOENT) => rename_at(root, old, new, 0),
+            Err(e) => Err(e),
+        };
+    }
+
+    link_at(root, old, root, new)?;
+    if let Err(e) = unlink_at(root, old, 0) {
+        // A lost reply can leave new as the only link. Keep it and let
+        // with_meta block reuse instead of deleting the last copy.
+        if uncertain_publication(&e) || err_is(&e, libc::ENOENT) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        require_rollback(unlink_at(root, new, 0))?;
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn symlink_at(root: &File, rel: &[u8], target: &CStr) -> io::Result<()> {
     let (dir, name) = open_parent(root, rel)?;
     let r = unsafe { libc::symlinkat(target.as_ptr(), dir.as_raw_fd(), name.as_ptr()) };
@@ -1606,7 +1639,7 @@ impl Overlay {
                         return Err(io::Error::last_os_error());
                     }
                 }
-                rename_at(upper, &tmp, rel, libc::RENAME_NOREPLACE)
+                rename_no_replace(upper, &tmp, rel)
             })();
             if result.is_err() {
                 if let Err(e) = unlink_at(upper, &tmp, 0) {
@@ -2264,7 +2297,11 @@ impl Overlay {
                         if need_opaque {
                             mark_opaque(upper, &old_rel)?;
                         }
-                        let result = rename_at(upper, &old_rel, &new_rel, flags);
+                        let result = if flags == libc::RENAME_NOREPLACE {
+                            rename_no_replace(upper, &old_rel, &new_rel)
+                        } else {
+                            rename_at(upper, &old_rel, &new_rel, flags)
+                        };
                         if result.is_err() && need_opaque {
                             let opaque = join_rel(&old_rel, OPAQUE_NAME);
                             require_rollback(unlink_at(upper, &opaque, 0))?;
@@ -2570,11 +2607,9 @@ fn with_staged_entry(
     if !directory && stat_at(upper, path)?.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err(einval());
     }
-    let (backup, ()) = reserve_temp(path, |tmp| {
-        rename_at(upper, path, tmp, libc::RENAME_NOREPLACE)
-    })?;
+    let (backup, ()) = reserve_temp(path, |tmp| rename_no_replace(upper, path, tmp))?;
     if let Err(e) = op() {
-        require_rollback(rename_at(upper, &backup, path, libc::RENAME_NOREPLACE))?;
+        require_rollback(rename_no_replace(upper, &backup, path))?;
         return Err(e);
     }
     // The new name is already visible. A cleanup failure leaves only a
