@@ -279,6 +279,7 @@ impl CowIoStats {
     }
 }
 
+#[derive(Default)]
 struct CommitJob {
     seq: u64,
     tree_pages: Vec<(u32, Arc<CowPage>)>,
@@ -386,7 +387,6 @@ impl CommitCompletion {
 
 pub(super) enum CowSyncStep {
     Wait { completion: Arc<CommitCompletion>, seq: u64 },
-    SyncFile(File),
     Done,
 }
 
@@ -526,8 +526,10 @@ impl CommitWorker {
                 "injected COW commit failure before fsync",
             ));
         }
-        CowIoStats::add(&stats.commits, 1);
-        CowIoStats::add(&stats.committed_pages, raw_pages.len() as u64);
+        if !job.header_block.is_empty() {
+            CowIoStats::add(&stats.commits, 1);
+            CowIoStats::add(&stats.committed_pages, raw_pages.len() as u64);
+        }
         if job.sync {
             file.sync_data()?;
         }
@@ -1247,6 +1249,8 @@ pub(super) struct CowMetaStore {
     pending_free: Vec<u32>,
     reclaimer: Option<ReclaimWorker>,
     commit_error: Option<i32>,
+    publication_pending: bool,
+    job_seq: u64,
     tx: Option<CowTxUndo>,
     closed: bool,
     #[cfg(test)]
@@ -1258,14 +1262,25 @@ pub(super) struct CowMetaStore {
 }
 
 impl CowMetaStore {
+    pub(super) fn verify_clean_upper(upper: &File) -> io::Result<()> {
+        match stat_at(upper, META_PENDING_NAME) {
+            Err(e) if err_is(&e, libc::ENOENT) => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(invalid_meta("unresolved overlay metadata publication")),
+        }
+    }
+
     pub(super) fn open(upper: &File) -> io::Result<Self> {
+        Self::verify_clean_upper(upper)?;
+        // The overlay's O_PATH descriptor pins the directory but cannot fsync it.
+        let dir = open_in_root(upper, b"", libc::O_RDONLY | libc::O_DIRECTORY, None)?;
         let file = open_in_root(
             upper,
             META_NAME,
             libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW,
             Some(0o660),
         )?;
-        Self::from_open_file(file, upper.try_clone()?)
+        Self::from_open_file(file, dir)
     }
 
     fn from_open_file(file: File, upper: File) -> io::Result<Self> {
@@ -1294,24 +1309,18 @@ impl CowMetaStore {
             cow_read_at(&file, 0, &mut block)?;
             CowIoStats::add(&stats.remote_reads, 1);
             CowIoStats::add(&stats.remote_read_bytes, block.len() as u64);
-            let ha = decode_cow_header(&block[..COW_HDR_LEN], len).ok();
+            // Either slot may hold the last acknowledged chmod. A single
+            // valid header cannot prove that it describes the latest state.
+            let a = decode_cow_header(&block[..COW_HDR_LEN], len)?;
             let off = COW_HDR_B_OFF as usize;
-            let hb = decode_cow_header(&block[off..off + COW_HDR_LEN], len).ok();
-            match (ha, hb) {
-                (Some(a), Some(b)) => {
-                    if a.generation > b.generation {
-                        (a, Some(0u8))
-                    } else if b.generation > a.generation {
-                        (b, Some(1u8))
-                    } else if a == b {
-                        (a, Some(0u8))
-                    } else {
-                        return Err(invalid_meta("conflicting COW metadata headers"));
-                    }
-                }
-                (Some(a), None) => (a, Some(0u8)),
-                (None, Some(b)) => (b, Some(1u8)),
-                (None, None) => return Err(invalid_meta("COW metadata headers are corrupt")),
+            let b = decode_cow_header(&block[off..off + COW_HDR_LEN], len)?;
+            if a.generation.abs_diff(b.generation) > 1 || (a.generation == b.generation && a != b) {
+                return Err(invalid_meta("conflicting COW metadata headers"));
+            }
+            if a.generation >= b.generation {
+                (a, Some(0u8))
+            } else {
+                (b, Some(1u8))
             }
         };
         let initial_next = header.next_page as usize;
@@ -1352,6 +1361,8 @@ impl CowMetaStore {
             pending_free: Vec::new(),
             reclaimer: None,
             commit_error: None,
+            publication_pending: false,
+            job_seq: 0,
             tx: None,
             closed: false,
             #[cfg(test)]
@@ -1448,10 +1459,7 @@ impl CowMetaStore {
             Ok(())
         })();
         if let Err(e) = &result {
-            if self.commit_error.is_none() {
-                error!("overlay metadata sync failed: {e}");
-            }
-            self.commit_error = Some(e.raw_os_error().unwrap_or(libc::EIO));
+            self.record_sync_error(e);
         }
         result
     }
@@ -1465,22 +1473,89 @@ impl CowMetaStore {
     }
 
     pub(super) fn has_pending_work(&self) -> bool {
-        self.has_pending()
+        self.publication_pending
+            || self.has_pending()
             || self.bitmap_dirty
             || self.inflight.is_some()
             || self.durable_seq < self.write_seq
+    }
+
+    pub(super) fn record_sync_error(&mut self, e: &io::Error) {
+        if self.commit_error.is_none() {
+            error!("overlay metadata sync failed: {e}");
+            self.commit_error = Some(e.raw_os_error().unwrap_or(libc::EIO));
+        }
+    }
+
+    // The host may publish a wider mode before the worker commits guest
+    // permissions. Link the existing inode once per dirty interval. Like the
+    // upper's whiteouts, this relies on ordered namespace recovery: a later
+    // publication must not survive a crash without the preceding link.
+    pub(super) fn guard_publication(&mut self) -> io::Result<bool> {
+        if self.publication_pending || self.write_seq == self.durable_seq {
+            return Ok(false);
+        }
+        link_at(&self.upper, META_NAME, &self.upper, META_PENDING_NAME)?;
+        self.publication_pending = true;
+        Ok(true)
+    }
+
+    // A failed rollback can also affect a whiteout or a merged parent
+    // without a metadata edit. Block reuse even in that case.
+    pub(super) fn publication_failed(&mut self, e: &io::Error) -> io::Result<()> {
+        self.record_sync_error(e);
+        if !self.publication_pending {
+            if let Err(err) = link_at(&self.upper, META_NAME, &self.upper, META_PENDING_NAME) {
+                // Even a missing metadata inode must not make the next open
+                // accept a partially modified upper as a fresh volume.
+                error!("failed to link overlay guard after {e}: {err}");
+                open_in_root(
+                    &self.upper,
+                    META_PENDING_NAME,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+                    Some(0o600),
+                )?;
+            }
+            self.publication_pending = true;
+        }
+        Ok(())
+    }
+
+    // A sync can finish after a later mutation. Only the owner of the
+    // marker can remove it, and only once all published changes are durable.
+    fn clear_guard_if_durable(&mut self) -> io::Result<()> {
+        self.check_commit_health()?;
+        if !self.publication_pending || self.durable_seq < self.write_seq {
+            return Ok(());
+        }
+        self.remove_publication_guard()
+    }
+
+    pub(super) fn remove_publication_guard(&mut self) -> io::Result<()> {
+        debug_assert!(self.publication_pending);
+        // Losing this unlink on crash can only cause a conservative refusal.
+        let result = unlink_at(&self.upper, META_PENDING_NAME, 0);
+        if let Err(e) = &result {
+            self.record_sync_error(e);
+        } else {
+            self.publication_pending = false;
+        }
+        result
     }
 
     pub(super) fn sync_target(&self) -> u64 {
         self.write_seq
     }
 
-    pub(super) fn mark_external_sync(&mut self, target: u64) {
-        let done = target.min(self.committed_seq).min(self.write_seq);
-        self.durable_seq = self.durable_seq.max(done);
+    pub(super) fn prepare_sync(&mut self, target: u64) -> io::Result<CowSyncStep> {
+        let result = self.prepare_sync_inner(target);
+        if let Err(e) = &result {
+            self.record_sync_error(e);
+        }
+        result
     }
 
-    pub(super) fn prepare_sync(&mut self, target: u64) -> io::Result<CowSyncStep> {
+    fn prepare_sync_inner(&mut self, target: u64) -> io::Result<CowSyncStep> {
         if self.tx.is_some() {
             return Err(invalid_meta("COW metadata sync inside transaction"));
         }
@@ -1488,34 +1563,38 @@ impl CowMetaStore {
         self.drain_pending_free(usize::MAX)?;
         self.check_commit_health()?;
         if self.durable_seq >= target {
+            self.clear_guard_if_durable()?;
             return Ok(CowSyncStep::Done);
         }
-        if let Some(seq) = self.inflight {
-            let completion = self
-                .worker
-                .as_ref()
-                .ok_or_else(|| invalid_meta("COW metadata commit worker missing"))?
-                .completion
-                .clone();
-            return Ok(CowSyncStep::Wait { completion, seq });
-        }
-        if self.has_pending() {
+        if self.inflight.is_none() {
+            if !self.has_pending() && self.committed_seq < target {
+                return Err(invalid_meta("COW metadata target was not committed"));
+            }
             self.enqueue_job(true)?;
-            let seq = self
-                .inflight
-                .ok_or_else(|| invalid_meta("COW metadata commit was not queued"))?;
-            let completion = self
-                .worker
-                .as_ref()
-                .ok_or_else(|| invalid_meta("COW metadata commit worker missing"))?
-                .completion
-                .clone();
-            return Ok(CowSyncStep::Wait { completion, seq });
         }
-        if self.committed_seq < target {
-            return Err(invalid_meta("COW metadata target was not committed"));
-        }
-        Ok(CowSyncStep::SyncFile(self.file.try_clone()?))
+        let seq = self
+            .inflight
+            .ok_or_else(|| invalid_meta("COW metadata commit was not queued"))?;
+        let completion = self
+            .worker
+            .as_ref()
+            .ok_or_else(|| invalid_meta("COW metadata commit worker missing"))?
+            .completion
+            .clone();
+        Ok(CowSyncStep::Wait { completion, seq })
+    }
+
+    #[cfg(test)]
+    pub(super) fn flush_async_for_test(&mut self) -> io::Result<()> {
+        self.enqueue_job(false)?;
+        self.wait_inflight()
+    }
+
+    #[cfg(test)]
+    pub(super) fn break_directory_sync_for_test(&mut self) {
+        // renameat still works on O_PATH, but the following fsync must fail.
+        self.upper =
+            open_in_root(&self.upper, b"", libc::O_PATH | libc::O_DIRECTORY, None).unwrap();
     }
 
     #[cfg(test)]
@@ -1972,9 +2051,30 @@ impl CowMetaStore {
         }
         self.drain_pending_free(usize::MAX)?;
         self.ensure_bitmap()?;
+        // A background commit and its later fdatasync share a generation,
+        // but each needs a distinct completion for concurrent fsync/revoke.
+        self.job_seq = self
+            .job_seq
+            .checked_add(1)
+            .ok_or_else(|| invalid_meta("COW commit sequence overflow"))?;
         if !self.has_pending() {
-            if sync {
-                self.file.sync_data()?;
+            if sync && self.committed_seq > self.durable_seq {
+                let tx = self
+                    .worker
+                    .as_ref()
+                    .and_then(|w| w.tx.as_ref())
+                    .ok_or_else(|| invalid_meta("COW commit worker stopped"))?;
+                tx.send(CommitJob {
+                    seq: self.job_seq,
+                    sync: true,
+                    #[cfg(test)]
+                    fail_stage: self.fail_commit_stage,
+                    ..Default::default()
+                })
+                .map_err(|_| invalid_meta("COW commit worker stopped"))?;
+                self.inflight = Some(self.job_seq);
+                self.inflight_covered = self.committed_seq;
+                self.inflight_sync = true;
             }
             return Ok(());
         }
@@ -2045,7 +2145,7 @@ impl CowMetaStore {
         let raw_hdr = encode_cow_header(&snapshot);
         let (header_off, header_block, next_header_copy) = match self.header_copy {
             None => {
-                // The first commit has no older fallback copy, so write both.
+                // The first commit initializes both required slots.
                 let mut block = vec![0u8; COW_HDR_B_OFF as usize + COW_HDR_LEN];
                 block[..COW_HDR_LEN].copy_from_slice(&raw_hdr);
                 block[COW_HDR_B_OFF as usize..COW_HDR_B_OFF as usize + COW_HDR_LEN]
@@ -2097,9 +2197,9 @@ impl CowMetaStore {
         self.inflight_free = retired;
         self.inflight_covered = self.write_seq;
         self.inflight_sync = sync;
-        self.inflight = Some(gen);
+        self.inflight = Some(self.job_seq);
         let job = CommitJob {
-            seq: gen,
+            seq: self.job_seq,
             tree_pages,
             blob_pages,
             bitmap: commit_bitmap,
@@ -2170,6 +2270,9 @@ impl CowMetaStore {
             }
             self.file.sync_data()?;
             self.durable_seq = self.durable_seq.max(self.committed_seq.min(self.write_seq));
+        }
+        if sync {
+            self.clear_guard_if_durable()?;
         }
         Ok(())
     }
@@ -4292,6 +4395,9 @@ impl CowMetaStore {
         let (lo, hi) = xattr_range_bounds(rel);
         let mut entries = Vec::new();
         self.collect_range(CowTree::Xattr, Some(&lo), Some(&hi), &mut entries)?;
+        if existing.is_none() && entries.is_empty() {
+            return Ok(());
+        }
         let mut removed_xb = 0u64;
         let mut keys = Vec::with_capacity(entries.len());
         for (key, raw) in entries {
@@ -4358,6 +4464,9 @@ impl CowMetaStore {
             }
             None => false,
         });
+        if meta_entries.is_empty() && xattr_entries.is_empty() {
+            return Ok(());
+        }
         let mut removed_meta_bytes = 0u64;
         for (key, encoded) in &meta_entries {
             let logical = self.decode_meta_leaf_value(encoded)?;
@@ -4936,7 +5045,9 @@ impl CowMetaStore {
             let _ = unlink_at(&self.upper, META_TMP_NAME, 0);
             return Err(e);
         }
-        let _ = self.upper.sync_all();
+        // The rename already took effect. Keep using the new inode even
+        // when fsync fails, and poison this activation on a directory error.
+        new_store.publication_pending = self.publication_pending;
         #[cfg(test)]
         {
             new_store.fail_compaction = self.fail_compaction;
@@ -4947,7 +5058,11 @@ impl CowMetaStore {
         let mut old_self = old_self;
         old_self.closed = true;
         drop(old_self);
-        Ok(())
+        if let Err(e) = self.upper.sync_all() {
+            self.record_sync_error(&e);
+            return Err(e);
+        }
+        self.clear_guard_if_durable()
     }
 
 }
@@ -4957,7 +5072,7 @@ impl Drop for CowMetaStore {
         if self.tx.is_some() {
             self.rollback_tx();
         }
-        if !self.closed {
+        if !self.closed && self.has_pending_work() {
             if let Err(e) = self.commit_pending(true) {
                 error!("overlay metadata sync on drop failed: {e}");
             }
@@ -4983,6 +5098,31 @@ mod tests {
     fn open_at(dir: &Path) -> CowMetaStore {
         let upper = File::open(dir).unwrap();
         CowMetaStore::open(&upper).unwrap()
+    }
+
+    #[test]
+    fn compaction_directory_fsync_failure_poisons_the_live_store() {
+        let dir = tmpdir("compact-dir-sync");
+        let mut store = open_at(&dir);
+        store
+            .update_meta_fields(b"file", |m| m.mode = Some(0o600))
+            .unwrap();
+        store.sync_meta().unwrap();
+        store.break_directory_sync_for_test();
+        assert_eq!(
+            store.compact().unwrap_err().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        assert_eq!(
+            store.sync_meta().unwrap_err().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        drop(store);
+        assert_eq!(
+            open_at(&dir).get_meta(b"file").unwrap().unwrap().mode,
+            Some(0o600)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -6360,7 +6500,7 @@ cache_pages={} dirty_pages={}",
     }
 
     #[test]
-    fn cow_commit_run_chunking_and_external_sync_roundtrip() {
+    fn cow_commit_run_chunking_and_worker_sync_roundtrip() {
         let dir = tmpdir("chunk");
         let entries_n = 140_000u32;
         {
@@ -6406,11 +6546,6 @@ cache_pages={} dirty_pages={}",
             match store.prepare_sync(target).unwrap() {
                 CowSyncStep::Wait { completion, seq } => {
                     completion.wait_seq(seq);
-                }
-                CowSyncStep::SyncFile(file) => {
-                    file.sync_data().unwrap();
-                    store.mark_external_sync(target);
-                    break;
                 }
                 CowSyncStep::Done => break,
             }
@@ -7215,11 +7350,11 @@ mod security_tests {
             let upper = File::open(&dir).unwrap();
             let mut store = CowMetaStore::open(&upper).unwrap();
             store
-                .update_meta_fields(b"etc/hosts", |f| f.mode = Some(0o600))
+                .update_meta_fields(b"etc/hosts", |f| f.mode = Some(0o644))
                 .unwrap();
             store.sync_meta().unwrap();
             store
-                .update_meta_fields(b"etc/hosts", |f| f.mode = Some(0o640))
+                .update_meta_fields(b"etc/hosts", |f| f.mode = Some(0o600))
                 .unwrap();
             store.sync_meta().unwrap();
         }
@@ -7230,47 +7365,41 @@ mod security_tests {
         let off = COW_HDR_B_OFF as usize;
         let hb = decode_cow_header(&bytes[off..off + COW_HDR_LEN], len).unwrap();
         assert_ne!(ha.generation, hb.generation);
-        let active_off = if ha.generation > hb.generation { 0 } else { off };
-        let active = if ha.generation > hb.generation { ha } else { hb };
-
-        // Corrupt the newest header copy: the older generation stays readable.
-        let mut broken = bytes.clone();
-        broken[active_off] ^= 0xff;
-        std::fs::write(&path, &broken).unwrap();
+        let active = if ha.generation > hb.generation {
+            &ha
+        } else {
+            &hb
+        };
         let upper = File::open(&dir).unwrap();
-        let mut store = CowMetaStore::open(&upper).unwrap();
+        let store = CowMetaStore::open(&upper).unwrap();
         assert_eq!(
             store.get_meta(b"etc/hosts").unwrap().unwrap().mode,
             Some(0o600)
         );
-        store
-            .update_meta_fields(b"etc/hosts", |f| f.mode = Some(0o644))
-            .unwrap();
-        store.sync_meta().unwrap();
         drop(store);
-        let store = CowMetaStore::open(&File::open(&dir).unwrap()).unwrap();
-        assert_eq!(
-            store.get_meta(b"etc/hosts").unwrap().unwrap().mode,
-            Some(0o644)
-        );
 
-        // Two valid headers with the same generation but different contents
-        // are ambiguous and must fail closed.
-        let mut conflict = bytes.clone();
-        let mut ta = decode_cow_header(&bytes[..COW_HDR_LEN], len).unwrap();
-        let mut tb = decode_cow_header(&bytes[off..off + COW_HDR_LEN], len).unwrap();
-        tb.generation = ta.generation;
-        ta.live_paths = ta.live_paths.max(1);
-        let raw_a = encode_cow_header(&ta);
-        let raw_b = encode_cow_header(&tb);
-        conflict[..COW_HDR_LEN].copy_from_slice(&raw_a);
-        conflict[off..off + COW_HDR_LEN].copy_from_slice(&raw_b);
-        std::fs::write(&path, &conflict).unwrap();
-        let err = match CowMetaStore::open(&File::open(&dir).unwrap()) {
-            Ok(_) => panic!("conflicting headers must fail closed"),
-            Err(e) => e,
+        let reject = |image: &[u8]| {
+            std::fs::write(&path, image).unwrap();
+            assert_eq!(
+                CowMetaStore::open(&upper).err().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
         };
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        // A lone valid copy could predate the most recent chmod.
+        for offset in [0, off] {
+            let mut broken = bytes.clone();
+            broken[offset] ^= 0xff;
+            reject(&broken);
+        }
+
+        // Valid CRCs cannot resolve conflicting or nonconsecutive generations.
+        for generation in [ha.generation, ha.generation + 2] {
+            let mut conflict = bytes.clone();
+            let mut other = hb.clone();
+            other.generation = generation;
+            conflict[off..off + COW_HDR_LEN].copy_from_slice(&encode_cow_header(&other));
+            reject(&conflict);
+        }
 
         // Corrupting the active bitmap copy fails mutations closed.
         let mut bad_bitmap = bytes.clone();
@@ -7357,12 +7486,11 @@ mod security_tests {
                 Some(b"v".to_vec())
             );
         }
-        // One valid header copy is enough; both corrupt fails closed.
+        // Both header slots must be verifiable.
         {
             let mut b = fixture.clone();
             b[0] ^= 0xff;
-            let store = open_ok(&b);
-            assert!(store.get_meta(b"etc/hosts").unwrap().is_some());
+            assert_eq!(open_err(&b).kind(), io::ErrorKind::InvalidData);
             let mut both = b;
             both[COW_HDR_B_OFF as usize] ^= 0xff;
             assert_eq!(open_err(&both).kind(), io::ErrorKind::InvalidData);

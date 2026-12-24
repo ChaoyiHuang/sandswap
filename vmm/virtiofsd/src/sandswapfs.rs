@@ -82,6 +82,8 @@ fn synthetic_statfs() -> libc::statvfs64 {
 }
 const META_NAME: &[u8] = b".sandswap-meta";
 const META_TMP_NAME: &[u8] = b".sandswap-meta.tmp";
+// Use the already reserved TMP_PREFIX so an upgrade cannot hide a guest file.
+const META_PENDING_NAME: &[u8] = b".sandswap-tmp-meta-pending";
 #[path = "sandswapfs_cow.rs"]
 mod cow;
 
@@ -331,6 +333,39 @@ fn rename_at(root: &File, old_rel: &[u8], new_rel: &[u8], flags: u32) -> io::Res
     };
     if r < 0 {
         return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn rename_no_replace(root: &File, old: &[u8], new: &[u8]) -> io::Result<()> {
+    rename_at(root, old, new, libc::RENAME_NOREPLACE).or_else(|e| match e.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => {
+            rename_no_replace_fallback(root, old, new)
+        }
+        _ => Err(e),
+    })
+}
+
+// Some NFS mounts reject RENAME_NOREPLACE. The overlay lock serializes
+// writers to this upper, including the directory check and rename below.
+fn rename_no_replace_fallback(root: &File, old: &[u8], new: &[u8]) -> io::Result<()> {
+    if stat_at(root, old)?.st_mode & libc::S_IFMT == libc::S_IFDIR {
+        return match stat_at(root, new) {
+            Ok(_) => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+            Err(e) if err_is(&e, libc::ENOENT) => rename_at(root, old, new, 0),
+            Err(e) => Err(e),
+        };
+    }
+
+    link_at(root, old, root, new)?;
+    if let Err(e) = unlink_at(root, old, 0) {
+        // A lost reply can leave new as the only link. Keep it and let
+        // with_meta block reuse instead of deleting the last copy.
+        if uncertain_publication(&e) || err_is(&e, libc::ENOENT) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        require_rollback(unlink_at(root, new, 0))?;
+        return Err(e);
     }
     Ok(())
 }
@@ -988,6 +1023,7 @@ impl Overlay {
     // commit on another activation.
     fn verify_prepared_meta(&self, volume_dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
+        cow::CowMetaStore::verify_clean_upper(&self.upper)?;
         let upper = self.upper.metadata()?;
         let current = std::fs::symlink_metadata(volume_dir.join("rootfs-upper"))?;
         let named = stat_at(&self.upper, META_NAME)?;
@@ -1020,6 +1056,14 @@ impl Overlay {
             self.meta.rollback_tx();
             return Err(e);
         }
+        let new_guard = match self.meta.guard_publication() {
+            Ok(created) => created,
+            Err(e) => {
+                self.meta.rollback_tx();
+                self.meta.record_sync_error(&e);
+                return Err(e);
+            }
+        };
         match op(&self.upper) {
             Ok(value) => {
                 self.meta.commit_tx()?;
@@ -1027,6 +1071,11 @@ impl Overlay {
             }
             Err(e) => {
                 self.meta.rollback_tx();
+                if uncertain_publication(&e) {
+                    self.meta.publication_failed(&e)?;
+                } else if new_guard {
+                    self.meta.remove_publication_guard()?;
+                }
                 Err(e)
             }
         }
@@ -1472,7 +1521,7 @@ impl Overlay {
                 } else {
                     unlink_at(upper, rel, 0)
                 };
-                log_cleanup(cleanup);
+                require_rollback(cleanup)?;
                 return Err(e);
             }
             Ok(())
@@ -1590,10 +1639,12 @@ impl Overlay {
                         return Err(io::Error::last_os_error());
                     }
                 }
-                rename_at(upper, &tmp, rel, libc::RENAME_NOREPLACE)
+                rename_no_replace(upper, &tmp, rel)
             })();
             if result.is_err() {
-                log_cleanup(unlink_at(upper, &tmp, 0));
+                if let Err(e) = unlink_at(upper, &tmp, 0) {
+                    warn!("overlay temporary file cleanup failed: {e}");
+                }
             }
             result
         },
@@ -1857,7 +1908,7 @@ impl Overlay {
                     )?;
                     if unsafe { libc::fchmod(f.as_raw_fd(), host) } < 0 {
                         let e = io::Error::last_os_error();
-                        log_cleanup(unlink_at(upper, &rel, 0));
+                        require_rollback(unlink_at(upper, &rel, 0))?;
                         return Err(e);
                     }
                     Ok(())
@@ -1903,7 +1954,7 @@ impl Overlay {
             |upper| {
                 make_upper_dir(upper, &rel, host)?;
                 if let Err(e) = mark_opaque(upper, &rel) {
-                    log_cleanup(remove_tree(upper, &rel));
+                    require_rollback(remove_tree(upper, &rel))?;
                     return Err(e);
                 }
                 Ok(())
@@ -1981,7 +2032,7 @@ impl Overlay {
             |upper| {
                 mknod_at(upper, &rel, host, rdev)?;
                 if let Err(e) = chmod_at(upper, &rel, host) {
-                    log_cleanup(unlink_at(upper, &rel, 0));
+                    require_rollback(unlink_at(upper, &rel, 0))?;
                     return Err(e);
                 }
                 Ok(())
@@ -2109,7 +2160,8 @@ impl Overlay {
             |upper| {
                 with_whiteout(upper, &parent_rel, name, low.is_some(), || {
                     if up.is_some() {
-                        remove_tree(upper, &rel)?;
+                        // A recursive failure may already have deleted whiteouts.
+                        require_rollback(remove_tree(upper, &rel))?;
                     }
                     Ok(())
                 })
@@ -2245,9 +2297,14 @@ impl Overlay {
                         if need_opaque {
                             mark_opaque(upper, &old_rel)?;
                         }
-                        let result = rename_at(upper, &old_rel, &new_rel, flags);
+                        let result = if flags == libc::RENAME_NOREPLACE {
+                            rename_no_replace(upper, &old_rel, &new_rel)
+                        } else {
+                            rename_at(upper, &old_rel, &new_rel, flags)
+                        };
                         if result.is_err() && need_opaque {
-                            log_cleanup(unlink_at(upper, &join_rel(&old_rel, OPAQUE_NAME), 0));
+                            let opaque = join_rel(&old_rel, OPAQUE_NAME);
+                            require_rollback(unlink_at(upper, &opaque, 0))?;
                         }
                         result
                     })
@@ -2550,11 +2607,9 @@ fn with_staged_entry(
     if !directory && stat_at(upper, path)?.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err(einval());
     }
-    let (backup, ()) = reserve_temp(path, |tmp| {
-        rename_at(upper, path, tmp, libc::RENAME_NOREPLACE)
-    })?;
+    let (backup, ()) = reserve_temp(path, |tmp| rename_no_replace(upper, path, tmp))?;
     if let Err(e) = op() {
-        log_cleanup(rename_at(upper, &backup, path, libc::RENAME_NOREPLACE));
+        require_rollback(rename_no_replace(upper, &backup, path))?;
         return Err(e);
     }
     // The new name is already visible. A cleanup failure leaves only a
@@ -2593,7 +2648,7 @@ fn with_whiteout(
         Ok(_) => {
             let result = op();
             if result.is_err() {
-                log_cleanup(unlink_at(upper, &rel, 0));
+                require_rollback(remove_whiteout(upper, parent_rel, name))?;
             }
             result
         }
@@ -2604,8 +2659,10 @@ fn with_whiteout(
 
 fn make_upper_dir(upper: &File, rel: &[u8], host: u32) -> io::Result<()> {
     mkdir_at(upper, rel, 0o770)?;
+    #[cfg(test)]
+    tests::fail_dir_op_if_requested()?;
     if let Err(e) = chmod_at(upper, rel, host) {
-        log_cleanup(unlink_at(upper, rel, libc::AT_REMOVEDIR));
+        require_rollback(unlink_at(upper, rel, libc::AT_REMOVEDIR))?;
         return Err(e);
     }
     Ok(())
@@ -2640,7 +2697,12 @@ fn ensure_upper_dir(ov: &mut Overlay, rel: &[u8]) -> io::Result<()> {
         // Scaffolding for whiteouts must remain possible at both limits.
         // A non-opaque merged directory inherits the immutable lower mode.
         ov.check_meta()?;
-        make_upper_dir(&ov.upper, &cur, host)?;
+        if let Err(e) = make_upper_dir(&ov.upper, &cur, host) {
+            if uncertain_publication(&e) {
+                ov.meta.publication_failed(&e)?;
+            }
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -2675,10 +2737,26 @@ fn chmod_at(root: &File, rel: &[u8], mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn log_cleanup(result: io::Result<()>) {
-    if let Err(e) = result {
+// A failed undo must reach with_meta even through nested staging helpers.
+fn require_rollback(result: io::Result<()>) -> io::Result<()> {
+    result.map_err(|e| {
         error!("overlay namespace rollback failed: {e}");
-    }
+        io::Error::from_raw_os_error(libc::EIO)
+    })
+}
+
+// A remote server can apply a change before the client loses the reply.
+// Treat interrupted waits and transport errors like an ambiguous I/O failure.
+fn uncertain_publication(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        None | Some(
+            libc::EIO | libc::EREMOTEIO | libc::ESTALE | libc::ETIMEDOUT | libc::EINTR
+                | libc::ENOTCONN | libc::ECONNRESET | libc::ECONNABORTED | libc::ECONNREFUSED
+                | libc::EPIPE | libc::ENETDOWN | libc::ENETRESET | libc::ENETUNREACH
+                | libc::EHOSTDOWN | libc::EHOSTUNREACH
+        )
+    )
 }
 
 // Reserve with O_EXCL or RENAME_NOREPLACE. A stale sibling from a
@@ -2780,6 +2858,8 @@ fn remove_tree(root: &File, rel: &[u8]) -> io::Result<()> {
             _ => unlink_at(root, &child, 0)?,
         }
     }
+    #[cfg(test)]
+    tests::fail_dir_op_if_requested()?;
     unlink_at(root, rel, libc::AT_REMOVEDIR)
 }
 
@@ -3127,20 +3207,6 @@ impl SandswapFs {
             };
             match step {
                 cow::CowSyncStep::Wait { completion, seq } => completion.wait_seq(seq),
-                cow::CowSyncStep::SyncFile(meta) => {
-                    let r = unsafe { libc::fdatasync(meta.as_raw_fd()) };
-                    if r < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    if let Ok(mut st) = self.state.lock() {
-                        if let Some(ov) = st.overlay.as_mut() {
-                            if ov.root_id == identity {
-                                ov.meta.mark_external_sync(target);
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
                 cow::CowSyncStep::Done => return Ok(()),
             }
         }

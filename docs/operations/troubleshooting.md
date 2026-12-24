@@ -59,6 +59,7 @@ avoid a node.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
+| `overlay-rw` activation fails with `unresolved overlay metadata publication` or damaged COW metadata | After an I/O error or crash, the VMM cannot verify guest permissions. Power loss can also leave a stale guard after a successful metadata sync. | Follow the [upper recovery steps](#3-crash-recovery-expectations) for either case. Do not delete the guard by hand. |
 | sandlot exits at startup | `/dev/kvm` missing — no KVM on the host | enable KVM (or nested virt on a VM host); verify `ls /dev/kvm` ([prerequisites](../deployment/install-baremetal.md#3-prerequisites)) |
 | sandlot exits at startup | `vhost_vsock` module not loaded | `modprobe vhost_vsock` (setup scripts do this; verify after kernel updates) |
 | vsockguard attached but not enforcing | `bpf` absent from the kernel's active LSM list — the attached program is a **silent no-op** | `cat /sys/kernel/security/lsm` must contain `bpf`; run `setup-bpf-lsm.sh` + reboot. Beware the cloud-image GRUB override trap — verify `lsm=...bpf` reached `grub.cfg`. See [Host Prerequisites](../deployment/prerequisites.md#22-bpf-lsm-activation-boot-time-reboot-required) |
@@ -81,6 +82,13 @@ the [field notes](../deployment/install-baremetal.md#16-troubleshooting).
 
 ## 3. Crash recovery expectations
 
+- **`overlay-rw` activation refused** — A power loss can undo guard removal
+  even when the metadata is durable. The VMM cannot distinguish that stale
+  guard from an incomplete update. Restore `rootfs-upper/` and its
+  `.sandswap-meta` together from a consistent backup. Alternatively, use
+  `swap-template` to reset the upper. Even the same template ref resets
+  the upper and `/home/agent`. The swap keeps `/workspace`. Reinstall
+  packages and reapply system changes afterward.
 - **Gateway restart/blip (most common)** — ownership keys have no lease, so
   they persist; the sandlot tolerates the drop, reconnects, and service
   continues in place within seconds. In-flight sync commands usually complete
