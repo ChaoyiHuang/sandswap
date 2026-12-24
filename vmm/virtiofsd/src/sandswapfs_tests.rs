@@ -3284,6 +3284,7 @@ fn create_trunc_ignores_mode_and_owner_on_existing_lower() {
     for p in [b"etc/hosts".as_slice(), b"etc/virtual"] {
         assert_eq!(ov_mode(&ov, p), Some(0o600));
     }
+    drop(ov);
     std::fs::remove_dir_all(vol).unwrap();
 }
 
