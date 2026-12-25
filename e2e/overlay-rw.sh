@@ -428,9 +428,9 @@ if [[ "$OVERLAY_RW_APT" == "1" && -d "$OUTPUT/rootfs-ubuntu" ]]; then
         XATTR=$(ovl_exec "$APT_KEY" "$APT_ID" "echo probe > /etc/xattr-probe; setfattr -n user.ovl -v hello /etc/xattr-probe && getfattr --only-values -n user.ovl /etc/xattr-probe")
         echo "$(resp_stdout "$XATTR")" | grep -q hello && pass "user xattr round-trips through the overlay" \
             || fail "user xattr failed: $XATTR"
-        ACL=$(ovl_exec "$APT_KEY" "$APT_ID" "setfacl -m u:1234:r /etc/xattr-probe && getfacl -p /etc/xattr-probe | grep 'user:1234:r'")
-        echo "$(resp_stdout "$ACL")" | grep -q "user:1234:r" && pass "POSIX ACL round-trips through the overlay" \
-            || fail "POSIX ACL failed: $ACL"
+        ACL=$(ovl_exec "$APT_KEY" "$APT_ID" "if setfacl -m u:1234:r /etc/xattr-probe 2>/tmp/acl.err; then echo ACCEPTED; else echo REJECTED; fi; cat /tmp/acl.err")
+        echo "$(resp_stdout "$ACL")" | grep -q "REJECTED" && pass "POSIX ACL writes are refused until enforced" \
+            || fail "POSIX ACL write was accepted: $ACL"
         PING_OK=$(ovl_exec "$APT_KEY" "$APT_ID" "ping -c1 -W2 127.0.0.1")
         [[ "$(resp_exit "$PING_OK")" == "0" ]] && pass "guest ping works (ICMP datagram carve-out)" \
             || fail "guest ping failed: $PING_OK"
@@ -442,14 +442,15 @@ if [[ "$OVERLAY_RW_APT" == "1" && -d "$OUTPUT/rootfs-ubuntu" ]]; then
             || fail "guest reached metadata over ICMP: $PING_META"
         PING_EXT=$(ovl_exec "$APT_KEY" "$APT_ID" "ping -c1 -W2 1.1.1.1")
         log_info "external ping exit=$(resp_exit "$PING_EXT") (egress policy dependent)"
-        APT2=$(ovl_exec "$APT_KEY" "$APT_ID" "jq --version; getfattr --only-values -n user.ovl /etc/xattr-probe; getfacl -p /etc/xattr-probe | grep 'user:1234:r'; command -v ping")
+        APT2=$(ovl_exec "$APT_KEY" "$APT_ID" "jq --version; getfattr --only-values -n user.ovl /etc/xattr-probe; command -v ping")
         APT2_OUT=$(resp_stdout "$APT2")
         echo "$APT2_OUT" | grep -q "jq-" && pass "installed jq survives a cold remount" \
             || fail "jq did not survive the remount: $APT2"
         echo "$APT2_OUT" | grep -q hello && pass "virtual xattr survives a cold remount" \
             || fail "xattr did not survive the remount: $APT2"
-        echo "$APT2_OUT" | grep -q "user:1234:r" && pass "ACL survives a cold remount" \
-            || fail "ACL did not survive the remount: $APT2"
+        ACL2=$(ovl_exec "$APT_KEY" "$APT_ID" "getfacl -p /etc/xattr-probe 2>/dev/null | grep -c 'user:1234' || true")
+        [[ "$(resp_stdout "$ACL2" | tr -d '[:space:]')" == "0" ]] && pass "refused ACL is not stored" \
+            || fail "refused ACL appeared after remount: $ACL2"
         echo "$APT2_OUT" | grep -q "/ping$" && pass "setcap-style package (iputils-ping) installed" \
             || fail "iputils-ping install missing: $APT2"
         [[ -e "$APT_VOL/rootfs-upper/usr/bin/jq" ]] && pass "jq landed in the per-SandFS upper" \

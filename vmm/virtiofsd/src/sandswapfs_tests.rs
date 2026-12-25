@@ -2838,7 +2838,7 @@ fn overlay_cow_complete_1ms_probe() {
 }
 
 #[test]
-fn overlay_hardlink_shares_large_xattr_extents_and_stays_independent() {
+fn overlay_hardlink_shares_large_xattr_extents_and_metadata() {
     let (vol, mut ov) = fixture();
     let etc = root_lookup(&mut ov, b"etc").unwrap();
     let big = vec![0x3Cu8; 60_000];
@@ -2873,7 +2873,7 @@ fn overlay_hardlink_shares_large_xattr_extents_and_stays_independent() {
     let etc = root_lookup(&mut ov, b"etc").unwrap();
     let a = lookup(&mut ov, etc.inode, b"a").unwrap();
     let link = lookup(&mut ov, etc.inode, b"a-link").unwrap();
-    // Source changes must not mutate the hardlink copy.
+    // Hard links share the same virtual metadata and xattrs.
     ov.xattr_set(a.inode, b"user.big", b"new-value", 0).unwrap();
     let GetxattrReply::Value(link_val) = ov
         .xattr_get(link.inode, b"user.big", 60_000)
@@ -2881,9 +2881,8 @@ fn overlay_hardlink_shares_large_xattr_extents_and_stays_independent() {
     else {
         panic!("expected link xattr");
     };
-    assert_eq!(link_val, big);
-    // Removing the source path frees only its reference; the shared extent
-    // stays valid for the hardlink until its own reference is retired.
+    assert_eq!(link_val, b"new-value");
+    // Removing the source path leaves the shared inode metadata on the link.
     ov.unlink(etc.inode, b"a").unwrap();
     let GetxattrReply::Value(link_val) = ov
         .xattr_get(link.inode, b"user.big", 60_000)
@@ -2891,7 +2890,7 @@ fn overlay_hardlink_shares_large_xattr_extents_and_stays_independent() {
     else {
         panic!("expected link xattr");
     };
-    assert_eq!(link_val, big);
+    assert_eq!(link_val, b"new-value");
     let ListxattrReply::Count(n) = ov.xattr_list(link.inode, 0).unwrap() else {
         panic!("expected count");
     };
@@ -2908,7 +2907,86 @@ fn overlay_hardlink_shares_large_xattr_extents_and_stays_independent() {
     else {
         panic!("expected link xattr after compact");
     };
-    assert_eq!(link_val, big);
+    assert_eq!(link_val, b"new-value");
+    drop(ov);
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn hardlink_metadata_shares_after_reopen_and_acl_writes_are_refused() {
+    let (vol, mut ov) = fixture();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let (a, _h, _) = ov
+        .create(etc.inode, b"a", 0o664, libc::O_WRONLY as u32, 0, 0, 0)
+        .unwrap();
+    ov.xattr_set(a.inode, b"user.k", b"v1", 0).unwrap();
+    ov.link(a.inode, etc.inode, b"b").unwrap();
+    let mut attr = a.attr;
+    attr.st_mode = (attr.st_mode & libc::S_IFMT) | 0o600;
+    attr.st_uid = 1234;
+    attr.st_gid = 4321;
+    ov.setattr(
+        a.inode,
+        attr,
+        None,
+        SetattrValid::MODE | SetattrValid::UID | SetattrValid::GID,
+    )
+    .unwrap();
+    ov.xattr_set(a.inode, b"user.k", b"v2", 0).unwrap();
+    assert_eq!(
+        ov.xattr_set(a.inode, b"system.posix_acl_access", b"acl", 0)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EOPNOTSUPP)
+    );
+    assert_eq!(
+        ov.xattr_remove(a.inode, b"system.posix_acl_default")
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EOPNOTSUPP)
+    );
+    let ListxattrReply::Count(count) = ov.xattr_list(a.inode, 0).unwrap() else {
+        panic!("expected xattr count");
+    };
+    assert_eq!(count as usize, b"user.k".len() + 1);
+    ov.sync_meta();
+    drop(ov);
+
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let a = lookup(&mut ov, etc.inode, b"a").unwrap();
+    let b = lookup(&mut ov, etc.inode, b"b").unwrap();
+    for entry in [&a, &b] {
+        assert_eq!(entry.attr.st_mode & 0o7777, 0o600);
+        assert_eq!((entry.attr.st_uid, entry.attr.st_gid), (1234, 4321));
+    }
+    let GetxattrReply::Value(value) = ov.xattr_get(b.inode, b"user.k", 8).unwrap() else {
+        panic!("expected xattr");
+    };
+    assert_eq!(value, b"v2");
+    // Mutations through either alias update both names, including after
+    // rename and unlink of the other name.
+    ov.xattr_set(b.inode, b"user.k", b"v3", 0).unwrap();
+    ov.rename(etc.inode, b"a", etc.inode, b"c", 0).unwrap();
+    let c = lookup(&mut ov, etc.inode, b"c").unwrap();
+    let GetxattrReply::Value(value) = ov.xattr_get(c.inode, b"user.k", 8).unwrap() else {
+        panic!("expected xattr");
+    };
+    assert_eq!(value, b"v3");
+    ov.unlink(etc.inode, b"b").unwrap();
+    let GetxattrReply::Value(value) = ov.xattr_get(c.inode, b"user.k", 8).unwrap() else {
+        panic!("expected xattr");
+    };
+    assert_eq!(value, b"v3");
+    ov.sync_meta();
+    drop(ov);
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let c = lookup(&mut ov, etc.inode, b"c").unwrap();
+    let GetxattrReply::Value(value) = ov.xattr_get(c.inode, b"user.k", 8).unwrap() else {
+        panic!("expected persisted xattr");
+    };
+    assert_eq!(value, b"v3");
     drop(ov);
     let _ = std::fs::remove_dir_all(vol);
 }
@@ -4655,10 +4733,8 @@ fn integration_router_metadata_lifecycle_and_volume_isolation() {
         value
     );
     assert_eq!(
-        fs1.getxattr(ctx, entry.inode, &n_link_xattr, 8)
-            .unwrap_err()
-            .raw_os_error(),
-        Some(libc::ENODATA)
+        expect_xattr_reply(fs1.getxattr(ctx, entry.inode, &n_link_xattr, 8)),
+        b"only"
     );
     assert_eq!(
         expect_xattr_reply(fs1.getxattr(ctx, link.inode, &n_link_xattr, 8)),

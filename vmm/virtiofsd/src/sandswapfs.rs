@@ -27,6 +27,7 @@
 //!   by the FUSE daemon and never receive guest SUID/SGID bits.
 
 use std::collections::{HashMap, HashSet};
+use std::convert::{TryFrom, TryInto};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -133,6 +134,69 @@ fn is_internal_name(name: &[u8]) -> bool {
         || name == OPAQUE_NAME
         || name.starts_with(WH_PREFIX)
         || name.starts_with(TMP_PREFIX)
+}
+
+const HARDLINK_XATTR: &[u8] = b"trusted.sandswap.__hardlinks";
+
+fn is_internal_xattr_name(name: &[u8]) -> bool {
+    name == HARDLINK_XATTR
+}
+
+fn is_acl_xattr_name(name: &[u8]) -> bool {
+    name == b"system.posix_acl_access" || name == b"system.posix_acl_default"
+}
+
+fn encode_hardlink_paths(paths: &[Vec<u8>]) -> io::Result<Vec<u8>> {
+    let mut sorted = paths.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return Err(einval());
+    }
+    let mut out = Vec::new();
+    for path in &sorted {
+        if path.is_empty() || !valid_meta_path(path) {
+            return Err(invalid_meta("invalid hardlink path"));
+        }
+        let len = u32::try_from(path.len()).map_err(|_| einval())?;
+        if out.len().saturating_add(4).saturating_add(path.len()) > MAX_XATTR_VALUE {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(path);
+    }
+    Ok(out)
+}
+
+fn decode_hardlink_paths(raw: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut off = 0usize;
+    while off < raw.len() {
+        let end = off.checked_add(4).ok_or_else(|| invalid_meta("hardlink list overflow"))?;
+        let len_bytes = raw
+            .get(off..end)
+            .ok_or_else(|| invalid_meta("truncated hardlink list"))?;
+        let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+        off = end;
+        if len == 0 {
+            return Err(invalid_meta("empty hardlink path"));
+        }
+        let end = off.checked_add(len).ok_or_else(|| invalid_meta("hardlink list overflow"))?;
+        let path = raw
+            .get(off..end)
+            .ok_or_else(|| invalid_meta("truncated hardlink path"))?;
+        if !valid_meta_path(path)
+            || out.last().is_some_and(|prev| prev.as_slice() >= path)
+        {
+            return Err(invalid_meta("invalid or unsorted hardlink list"));
+        }
+        out.push(path.to_vec());
+        off = end;
+    }
+    if out.is_empty() {
+        return Err(invalid_meta("empty hardlink list"));
+    }
+    Ok(out)
 }
 
 /// Entries at the volume root that are storage-plane state, not guest
@@ -510,6 +574,7 @@ struct OInode {
     in_upper: bool,
     in_lower: bool,
     opaque: bool,
+    hardlinked: Option<bool>,
     deleted: bool,
     lookup: u64,
     /// Metadata snapshot taken when the inode is unlinked. An open fd to a
@@ -747,6 +812,7 @@ impl Overlay {
                 in_upper: true,
                 in_lower: true,
                 opaque: false,
+                hardlinked: None,
                 deleted: false,
                 lookup: 0,
                 saved: None,
@@ -844,6 +910,7 @@ impl Overlay {
                 in_upper,
                 in_lower,
                 opaque,
+                hardlinked: None,
                 deleted: false,
                 lookup: 1,
                 saved: None,
@@ -906,8 +973,8 @@ impl Overlay {
         st.st_gid = 0;
         st.st_dev = VIRTUAL_DEV;
         // Deterministic path-based inode: stable across copy-up and equal
-        // between lookup and readdir. Hardlink identity is a documented v1
-        // limitation (see the SEP).
+        // between lookup and readdir. Hardlink st_ino identity remains a
+        // documented v1 limitation (see the SEP).
         st.st_ino = ino_for_path(rel);
         if let Some(ov) = self.meta.get_meta(rel)? {
             if let Some(uid) = ov.uid {
@@ -983,35 +1050,72 @@ impl Overlay {
         Ok(rel.to_vec())
     }
 
+    fn inode_hardlinked(&mut self, inode: u64, rel: &[u8]) -> io::Result<bool> {
+        if let Some(value) = self.inodes.get(&inode).and_then(|ino| ino.hardlinked) {
+            return Ok(value);
+        }
+        let value = self.meta.get_hardlink_aliases(rel)?.is_some();
+        if let Some(ino) = self.inodes.get_mut(&inode) {
+            ino.hardlinked = Some(value);
+        }
+        Ok(value)
+    }
+
+    fn hardlink_peers(&self, rel: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+        let mut peers = self
+            .meta
+            .get_hardlink_aliases(rel)?
+            .unwrap_or_else(|| vec![rel.to_vec()]);
+        if !peers.iter().any(|p| p.as_slice() == rel) {
+            peers.push(rel.to_vec());
+        }
+        peers.sort();
+        peers.dedup();
+        Ok(peers)
+    }
+
     #[cfg(test)]
     fn record_override(
         &mut self,
         rel: &[u8],
-        f: impl FnOnce(&mut MetaFields),
+        mut f: impl FnMut(&mut MetaFields),
     ) -> io::Result<()> {
-        self.meta.update_meta_fields(rel, f)
+        let peers = self.hardlink_peers(rel)?;
+        if peers.len() == 1 {
+            self.meta.update_meta_fields(rel, f)
+        } else {
+            self.meta.update_meta_fields_with(&peers, f)
+        }
     }
 
+    #[cfg(test)]
     fn record_xattr_set(&mut self, rel: &[u8], name: &[u8], value: &[u8]) -> io::Result<()> {
         if !valid_meta_xattr_name(name) || value.len() > MAX_XATTR_VALUE {
             return Err(io::Error::from_raw_os_error(libc::E2BIG));
         }
-        self.meta
-            .update_xattr(rel, XattrOp::Set(name.to_vec(), value.to_vec()))
+        let peers = self.hardlink_peers(rel)?;
+        let op = XattrOp::Set(name.to_vec(), value.to_vec());
+        self.meta.update_xattr_paths(&peers, &op)
     }
 
+    #[cfg(test)]
     fn record_xattr_removed(&mut self, rel: &[u8], name: &[u8]) -> io::Result<()> {
         if !valid_meta_xattr_name(name) {
             return Err(io::Error::from_raw_os_error(libc::E2BIG));
         }
-        self.meta.update_xattr(rel, XattrOp::Mask(name.to_vec()))
+        let peers = self.hardlink_peers(rel)?;
+        let op = XattrOp::Mask(name.to_vec());
+        self.meta.update_xattr_paths(&peers, &op)
     }
 
+    #[cfg(test)]
     fn record_xattr_forgotten(&mut self, rel: &[u8], name: &[u8]) -> io::Result<()> {
         if !valid_meta_xattr_name(name) {
             return Err(io::Error::from_raw_os_error(libc::E2BIG));
         }
-        self.meta.update_xattr(rel, XattrOp::Forget(name.to_vec()))
+        let peers = self.hardlink_peers(rel)?;
+        let op = XattrOp::Forget(name.to_vec());
+        self.meta.update_xattr_paths(&peers, &op)
     }
 
     fn check_meta(&self) -> io::Result<()> {
@@ -1212,6 +1316,9 @@ impl Overlay {
         if ino.kind == libc::S_IFLNK {
             return Err(eopnotsupp());
         }
+        if is_internal_xattr_name(name) {
+            return Err(enodata());
+        }
         match self.meta.xattr_state(&ino.rel, name)? {
             XattrState::Present(_) => {
                 if let Some(v) = self.meta.get_xattr(&ino.rel, name)? {
@@ -1261,12 +1368,12 @@ impl Overlay {
                 None,
             ) {
                 if let Ok(list) = fd_list_xattrs(f.as_raw_fd()) {
-                    names.extend(list);
+                    names.extend(list.into_iter().filter(|n| !is_internal_xattr_name(n)));
                 }
             }
         }
         let (present, removed) = self.meta.list_xattrs(&ino.rel)?;
-        names.extend(present);
+        names.extend(present.into_iter().filter(|n| !is_internal_xattr_name(n)));
         for n in removed {
             names.remove(&n);
         }
@@ -1303,6 +1410,9 @@ impl Overlay {
         if ino.kind == libc::S_IFLNK {
             return Err(eopnotsupp());
         }
+        if is_internal_xattr_name(name) || is_acl_xattr_name(name) {
+            return Err(eopnotsupp());
+        }
         if !valid_meta_xattr_name(name) || value.len() > MAX_XATTR_VALUE {
             return Err(io::Error::from_raw_os_error(libc::E2BIG));
         }
@@ -1317,7 +1427,13 @@ impl Overlay {
         if flags & XATTR_REPLACE != 0 && !exists {
             return Err(enodata());
         }
-        self.record_xattr_set(&ino.rel, name, value)
+        let peers = if self.inode_hardlinked(inode, &ino.rel)? {
+            self.hardlink_peers(&ino.rel)?
+        } else {
+            vec![ino.rel.clone()]
+        };
+        let op = XattrOp::Set(name.to_vec(), value.to_vec());
+        self.meta.update_xattr_paths(&peers, &op)
     }
 
     fn xattr_remove(&mut self, inode: u64, name: &[u8]) -> io::Result<()> {
@@ -1326,6 +1442,9 @@ impl Overlay {
             return Err(enoent());
         }
         if ino.kind == libc::S_IFLNK {
+            return Err(eopnotsupp());
+        }
+        if is_internal_xattr_name(name) || is_acl_xattr_name(name) {
             return Err(eopnotsupp());
         }
         if !valid_meta_xattr_name(name) {
@@ -1338,11 +1457,17 @@ impl Overlay {
         if !virt && !lower {
             return Err(enodata());
         }
-        if lower {
-            self.record_xattr_removed(&ino.rel, name)
+        let peers = if self.inode_hardlinked(inode, &ino.rel)? {
+            self.hardlink_peers(&ino.rel)?
         } else {
-            self.record_xattr_forgotten(&ino.rel, name)
-        }
+            vec![ino.rel.clone()]
+        };
+        let op = if lower {
+            XattrOp::Mask(name.to_vec())
+        } else {
+            XattrOp::Forget(name.to_vec())
+        };
+        self.meta.update_xattr_paths(&peers, &op)
     }
 
     fn has_whiteout(&self, parent_rel: &[u8], name: &[u8]) -> bool {
@@ -1788,10 +1913,21 @@ impl Overlay {
         }
         let has_fields =
             fields.uid.is_some() || fields.gid.is_some() || fields.mode.is_some();
+        let peers = if self.inode_hardlinked(inode, &ino.rel)? {
+            self.hardlink_peers(&ino.rel)?
+        } else {
+            vec![ino.rel.clone()]
+        };
         if resize {
-            let rel = ino.rel.clone();
+            let fields_for_tx = fields.clone();
+            let peers_for_tx = peers.clone();
             self.with_meta(
-                move |meta| Self::apply_fields(meta, &rel, fields),
+                move |meta| {
+                    for peer in &peers_for_tx {
+                        Self::apply_fields(meta, peer, fields_for_tx.clone())?;
+                    }
+                    Ok(())
+                },
                 |upper| {
                     let f =
                         open_in_root(upper, &ino.rel, libc::O_WRONLY | libc::O_NOFOLLOW, None)?;
@@ -1802,7 +1938,7 @@ impl Overlay {
                 },
             )?;
         } else if has_fields {
-            Self::apply_fields(&mut self.meta, &ino.rel, fields)?;
+            self.meta.update_meta_fields_paths(&peers, &fields)?;
         }
         if let Some(tv) = times.filter(|_| ino.in_upper || resize) {
             let (dir, name) = open_parent(&self.upper, &ino.rel)?;
@@ -2090,8 +2226,20 @@ impl Overlay {
         if low.is_some() {
             ensure_upper_dir(self, &parent_rel)?;
         }
+        let edit_rel = rel.clone();
         self.with_meta(
-            |meta| meta.remove_exact(&rel),
+            move |meta| {
+                let peers = meta.get_hardlink_aliases(&edit_rel)?;
+                meta.remove_exact(&edit_rel)?;
+                if let Some(mut peers) = peers {
+                    peers.retain(|p| p.as_slice() != edit_rel.as_slice());
+                    if !peers.is_empty() {
+                        let encoded = encode_hardlink_paths(&peers)?;
+                        meta.update_hardlink_aliases(&peers, &encoded)?;
+                    }
+                }
+                Ok(())
+            },
             |upper| {
                 with_whiteout(upper, &parent_rel, name, low.is_some(), || {
                     if up.is_some() {
@@ -2270,8 +2418,44 @@ impl Overlay {
         let meta_redirect = redirect.clone();
         self.with_meta(
             move |meta| {
+                let old_groups = meta.hardlink_groups_under(&meta_old)?;
+                let dst_peers = meta.get_hardlink_aliases(&meta_new)?;
                 meta.remove_tree(&meta_new)?;
                 meta.rename_prefix(&meta_old, &meta_new)?;
+                if let Some(mut peers) = dst_peers {
+                    peers.retain(|p| p.as_slice() != meta_new.as_slice());
+                    if !peers.is_empty() {
+                        let encoded = encode_hardlink_paths(&peers)?;
+                        meta.update_hardlink_aliases(&peers, &encoded)?;
+                    }
+                }
+                let old_child = {
+                    let mut p = meta_old.clone();
+                    p.push(b'/');
+                    p
+                };
+                for group in old_groups {
+                    let mut mapped: Vec<Vec<u8>> = group
+                        .into_iter()
+                        .map(|p| {
+                            if p.as_slice() == meta_old.as_slice() {
+                                meta_new.clone()
+                            } else if p.starts_with(&old_child) {
+                                let mut out = meta_new.clone();
+                                out.extend_from_slice(&p[meta_old.len()..]);
+                                out
+                            } else {
+                                p
+                            }
+                        })
+                        .collect();
+                    mapped.sort();
+                    mapped.dedup();
+                    if !mapped.is_empty() {
+                        let encoded = encode_hardlink_paths(&mapped)?;
+                        meta.update_hardlink_aliases(&mapped, &encoded)?;
+                    }
+                }
                 if !meta_redirect.is_empty() {
                     meta.update_meta_fields(&meta_new, move |f| {
                         f.redirect = Some(meta_redirect);
@@ -2382,13 +2566,34 @@ impl Overlay {
         ensure_upper_dir(self, &new_parent)?;
         let new_rel = join_rel(&new_parent, newname);
         let src_rel = ino.rel.clone();
-        let dst_rel = new_rel.clone();
+        let mut peers = self
+            .meta
+            .get_hardlink_aliases(&src_rel)?
+            .unwrap_or_else(|| vec![src_rel.clone()]);
+        if !peers.iter().any(|p| p.as_slice() == src_rel.as_slice()) {
+            peers.push(src_rel.clone());
+        }
+        if !peers.iter().any(|p| p.as_slice() == new_rel.as_slice()) {
+            peers.push(new_rel.clone());
+        }
+        peers.sort();
+        peers.dedup();
+        let encoded = encode_hardlink_paths(&peers)?;
+        let edit_src = src_rel.clone();
+        let edit_dst = new_rel.clone();
         self.publish_entry(
             &new_rel,
-            move |meta| meta.copy_override_entry(&src_rel, &dst_rel),
+            move |meta| {
+                meta.copy_override_entry(&edit_src, &edit_dst)?;
+                meta.update_hardlink_aliases(&peers, &encoded)?;
+                Ok(())
+            },
             false,
             |upper| link_at(upper, &ino.rel, upper, &new_rel),
         )?;
+        if let Some(src) = self.inodes.get_mut(&inode) {
+            src.hardlinked = Some(true);
+        }
         self.lookup(newparent, newname)
     }
 
@@ -2966,6 +3171,7 @@ enum XattrState {
     Present(usize),
 }
 
+#[derive(Clone)]
 enum XattrOp {
     Set(Vec<u8>, Vec<u8>),
     Mask(Vec<u8>),

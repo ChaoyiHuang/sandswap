@@ -77,8 +77,8 @@ static void write_metadata(void)
     CHECK(setxattr(src, "user.move", "kept", 4, 0) == 0);
     CHECK(rename("/ovl-before", "/ovl-after") == 0);
 
-    // Hard links copy virtual metadata and share immutable xattr blobs;
-    // later mutations and unlink of one name must not disturb the other.
+    // Hard links share virtual metadata and xattrs; unlinking one name
+    // leaves them on the other.
     static char hard_data[8192];
     for (size_t j = 0; j < sizeof(hard_data); ++j)
         hard_data[j] = (char)(j * 7 + 3);
@@ -96,6 +96,12 @@ static void write_metadata(void)
     CHECK(memcmp(hard_data, hard_read, sizeof(hard_data)) == 0);
     CHECK(chmod(hard_link, 0600) == 0);
     CHECK(setxattr(hard_link, "user.linkonly", "L", 1, XATTR_CREATE) == 0);
+    struct stat shared;
+    CHECK(stat(hard_src, &shared) == 0);
+    CHECK((shared.st_mode & 07777) == 0600);
+    char shared_only[2] = {0};
+    CHECK(getxattr(hard_src, "user.linkonly", shared_only, sizeof(shared_only)) == 1);
+    CHECK(shared_only[0] == 'L');
     CHECK(unlink(hard_src) == 0);
 
     // An open-but-unlinked inode keeps its frozen metadata snapshot after a
