@@ -4526,6 +4526,33 @@ impl CowMetaStore {
         self.persist_header()
     }
 
+    fn collect_meta_path_tree(
+        &self,
+        rel: &[u8],
+        out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> io::Result<()> {
+        if let Some(raw) = self.lookup_raw(CowTree::Meta, rel)? {
+            out.push((rel.to_vec(), raw));
+        }
+        let mut child = rel.to_vec();
+        child.push(b'/');
+        let upper = prefix_upper(&child);
+        self.collect_range(CowTree::Meta, Some(&child), upper.as_deref(), out)
+    }
+
+    fn collect_xattr_path_tree(
+        &self,
+        rel: &[u8],
+        out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> io::Result<()> {
+        let (lo, hi) = xattr_range_bounds(rel);
+        self.collect_range(CowTree::Xattr, Some(&lo), Some(&hi), out)?;
+        let mut child = rel.to_vec();
+        child.push(b'/');
+        let upper = prefix_upper(&child);
+        self.collect_range(CowTree::Xattr, Some(&child), upper.as_deref(), out)
+    }
+
     pub(super) fn rename_prefix(&mut self, old_rel: &[u8], new_rel: &[u8]) -> io::Result<()> {
         self.with_internal_tx(|s| s.rename_prefix_inner(old_rel, new_rel))
     }
@@ -4556,31 +4583,10 @@ impl CowMetaStore {
         if new_rel.starts_with(&old_child) || old_rel.starts_with(&new_child) {
             return Err(einval());
         }
-        let old_upper = prefix_upper(old_rel);
         let mut meta_old = Vec::new();
-        self.collect_range(
-            CowTree::Meta,
-            Some(old_rel),
-            old_upper.as_deref(),
-            &mut meta_old,
-        )?;
-        meta_old.retain(|(k, _)| {
-            k.as_slice() == old_rel || k.starts_with(&old_child)
-        });
+        self.collect_meta_path_tree(old_rel, &mut meta_old)?;
         let mut xattr_old = Vec::new();
-        self.collect_range(
-            CowTree::Xattr,
-            Some(old_rel),
-            old_upper.as_deref(),
-            &mut xattr_old,
-        )?;
-        xattr_old.retain(|(k, _)| match k.iter().position(|b| *b == 0) {
-            Some(nul) => {
-                let path = &k[..nul];
-                path == old_rel || path.starts_with(&old_child)
-            }
-            None => false,
-        });
+        self.collect_xattr_path_tree(old_rel, &mut xattr_old)?;
         if meta_old.is_empty() && xattr_old.is_empty() {
             return Ok(());
         }
@@ -4621,40 +4627,20 @@ impl CowMetaStore {
         }
         if !meta_new.is_empty() {
             let new_keys: CowSet<&[u8]> = meta_new.iter().map(|(k, _)| k.as_slice()).collect();
-            let dest_upper = prefix_upper(&new_rel);
             let mut existing = Vec::new();
-            self.collect_range(
-                CowTree::Meta,
-                Some(&new_rel),
-                dest_upper.as_deref(),
-                &mut existing,
-            )?;
+            self.collect_meta_path_tree(&new_rel, &mut existing)?;
             for (k, _) in existing {
-                if (k.as_slice() == new_rel || k.starts_with(&new_child))
-                    && new_keys.contains(k.as_slice())
-                {
+                if new_keys.contains(k.as_slice()) {
                     return Err(io::Error::from_raw_os_error(libc::EEXIST));
                 }
             }
         }
         if !xattr_new.is_empty() {
             let new_keys: CowSet<&[u8]> = xattr_new.iter().map(|(k, _)| k.as_slice()).collect();
-            let dest_upper = prefix_upper(&new_rel);
             let mut existing = Vec::new();
-            self.collect_range(
-                CowTree::Xattr,
-                Some(&new_rel),
-                dest_upper.as_deref(),
-                &mut existing,
-            )?;
+            self.collect_xattr_path_tree(&new_rel, &mut existing)?;
             for (k, _) in existing {
-                let Some(nul) = k.iter().position(|b| *b == 0) else {
-                    continue;
-                };
-                let path = &k[..nul];
-                if (path == new_rel || path.starts_with(&new_child))
-                    && new_keys.contains(k.as_slice())
-                {
+                if new_keys.contains(k.as_slice()) {
                     return Err(io::Error::from_raw_os_error(libc::EEXIST));
                 }
             }
@@ -7287,6 +7273,48 @@ cache_pages={} dirty_pages={}",
                 cow_file_len(&self.file)?,
             ))
         }
+    }
+
+    #[test]
+    fn rename_prefix_reads_only_exact_key_and_descendants() {
+        let dir = tmpdir("rename-prefix-narrow");
+        {
+            let mut store = open_at(&dir);
+            let mut entries: Vec<(Vec<u8>, MetaFields)> = Vec::new();
+            let make = |path: String| {
+                (
+                    path.into_bytes(),
+                    MetaFields {
+                        mode: Some(0o600),
+                        ..Default::default()
+                    },
+                )
+            };
+            entries.push(make("pkg".to_string()));
+            entries.push(make("pkg/child".to_string()));
+            for i in 0..5000u32 {
+                entries.push(make(format!("pkg-{i:06}")));
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            store.bulk_load_meta_for_test(entries).unwrap();
+            store.sync_meta().unwrap();
+        }
+        let mut store = open_at(&dir);
+        let (_, _, reads_before, _, _, _, _, _) = store.io_stats();
+        store.rename_prefix(b"pkg", b"dst").unwrap();
+        let (_, _, reads_after, _, _, _, _, _) = store.io_stats();
+        assert!(
+            reads_after - reads_before < 50,
+            "rename read {} unrelated pages",
+            reads_after - reads_before
+        );
+        assert!(store.get_meta(b"dst").unwrap().is_some());
+        assert!(store.get_meta(b"dst/child").unwrap().is_some());
+        assert!(store.get_meta(b"pkg").unwrap().is_none());
+        assert!(store.get_meta(b"pkg-000000").unwrap().is_some());
+        store.sync_meta().unwrap();
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
