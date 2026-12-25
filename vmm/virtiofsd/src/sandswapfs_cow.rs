@@ -1464,6 +1464,7 @@ impl CowMetaStore {
         result
     }
 
+
     pub(super) fn meta_stat(&self) -> io::Result<std::fs::Metadata> {
         self.file.metadata()
     }
@@ -3877,6 +3878,46 @@ impl CowMetaStore {
         self.with_internal_tx(|s| s.update_meta_fields_inner(rel, f))
     }
 
+    pub(super) fn update_meta_fields_paths(
+        &mut self,
+        paths: &[Vec<u8>],
+        fields: &MetaFields,
+    ) -> io::Result<()> {
+        self.with_internal_tx(|s| {
+            for rel in paths {
+                s.update_meta_fields_inner(rel, |f| {
+                    if fields.uid.is_some() {
+                        f.uid = fields.uid;
+                    }
+                    if fields.gid.is_some() {
+                        f.gid = fields.gid;
+                    }
+                    if fields.mode.is_some() {
+                        f.mode = fields.mode;
+                    }
+                    if fields.redirect.is_some() {
+                        f.redirect = fields.redirect.clone();
+                    }
+                })?;
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn update_meta_fields_with(
+        &mut self,
+        paths: &[Vec<u8>],
+        mut f: impl FnMut(&mut MetaFields),
+    ) -> io::Result<()> {
+        self.with_internal_tx(|s| {
+            for rel in paths {
+                s.update_meta_fields_inner(rel, |fields| f(fields))?;
+            }
+            Ok(())
+        })
+    }
+
     fn update_meta_fields_inner(
         &mut self,
         rel: &[u8],
@@ -3913,7 +3954,7 @@ impl CowMetaStore {
             if existing_encoded.is_none() {
                 return Ok(());
             }
-            if self.xattr_bytes_for_path(rel)? == 0 {
+            if !self.path_has_any_xattr(rel)? {
                 let old_encoded = existing_encoded.unwrap();
                 let old_logical = self.decode_meta_leaf_value(&old_encoded)?;
                 self.remove_key(CowTree::Meta, rel)?;
@@ -3965,8 +4006,66 @@ impl CowMetaStore {
         self.persist_header()
     }
 
+    #[cfg(test)]
     pub(super) fn update_xattr(&mut self, rel: &[u8], op: XattrOp) -> io::Result<()> {
         self.with_internal_tx(|s| s.update_xattr_inner(rel, op))
+    }
+
+    pub(super) fn update_xattr_paths(
+        &mut self,
+        paths: &[Vec<u8>],
+        op: &XattrOp,
+    ) -> io::Result<()> {
+        self.with_internal_tx(|s| {
+            for rel in paths {
+                s.update_xattr_inner(rel, op.clone())?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn get_hardlink_aliases(
+        &self,
+        rel: &[u8],
+    ) -> io::Result<Option<Vec<Vec<u8>>>> {
+        match self.get_xattr(rel, HARDLINK_XATTR)? {
+            Some(raw) => decode_hardlink_paths(&raw).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn update_hardlink_aliases(
+        &mut self,
+        paths: &[Vec<u8>],
+        encoded: &[u8],
+    ) -> io::Result<()> {
+        let op = XattrOp::Set(HARDLINK_XATTR.to_vec(), encoded.to_vec());
+        self.update_xattr_paths(paths, &op)
+    }
+
+    pub(super) fn hardlink_groups_under(&self, rel: &[u8]) -> io::Result<Vec<Vec<Vec<u8>>>> {
+        let mut entries = Vec::new();
+        let (lo, hi) = xattr_range_bounds(rel);
+        self.collect_range(CowTree::Xattr, Some(&lo), Some(&hi), &mut entries)?;
+        let mut child = rel.to_vec();
+        child.push(b'/');
+        let upper = prefix_upper(&child);
+        self.collect_range(CowTree::Xattr, Some(&child), upper.as_deref(), &mut entries)?;
+        let mut groups = Vec::new();
+        for (key, raw) in entries {
+            let Some(nul) = key.iter().position(|b| *b == 0) else {
+                continue;
+            };
+            if &key[nul + 1..] != HARDLINK_XATTR {
+                continue;
+            }
+            let val = CowXattrVal::decode(&raw)?;
+            let Some(value) = self.xattr_value_bytes(&val)? else {
+                continue;
+            };
+            groups.push(decode_hardlink_paths(&value)?);
+        }
+        Ok(groups)
     }
 
     fn update_xattr_inner(&mut self, rel: &[u8], op: XattrOp) -> io::Result<()> {
@@ -3988,8 +4087,9 @@ impl CowMetaStore {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
         let state = self.xattr_state_uncached(rel, &name)?;
-        let old_entry = old_entry_bytes(state, &name);
-        let new_entry = op.new_entry_bytes();
+        let internal = is_internal_xattr_name(&name);
+        let old_entry = if internal { 0 } else { old_entry_bytes(state, &name) };
+        let new_entry = if internal { 0 } else { op.new_entry_bytes() };
         let new_xb = self
             .header
             .xattr_bytes
@@ -4067,7 +4167,7 @@ impl CowMetaStore {
                 }
                 None => true,
             };
-            if fields_empty && self.xattr_bytes_for_path(rel)? == 0 {
+            if fields_empty && !self.path_has_any_xattr(rel)? {
                 let entry_bytes = match &existing {
                     Some(encoded) => {
                         let logical = self.decode_meta_leaf_value(encoded)?;
@@ -4089,6 +4189,13 @@ impl CowMetaStore {
         self.persist_header()
     }
 
+    fn path_has_any_xattr(&self, rel: &[u8]) -> io::Result<bool> {
+        let (lo, hi) = xattr_range_bounds(rel);
+        let mut entries = Vec::new();
+        self.collect_range(CowTree::Xattr, Some(&lo), Some(&hi), &mut entries)?;
+        Ok(entries.iter().any(|(k, _)| k.starts_with(&lo)))
+    }
+
     fn xattr_bytes_for_path(&self, rel: &[u8]) -> io::Result<u64> {
         let (lo, hi) = xattr_range_bounds(rel);
         let mut entries = Vec::new();
@@ -4102,6 +4209,9 @@ impl CowMetaStore {
             if !valid_meta_xattr_name(name) {
                 return Err(invalid_meta("invalid COW xattr key"));
             }
+            if is_internal_xattr_name(name) {
+                continue;
+            }
             let val = CowXattrVal::decode(&raw)?;
             let state = match &val {
                 CowXattrVal::Masked => XattrState::Masked,
@@ -4112,9 +4222,9 @@ impl CowMetaStore {
         Ok(bytes)
     }
 
-    /// Copy a path's metadata and xattr references to a new hardlink name.
-    /// Immutable blob extents are shared and marked so neither path frees them
-    /// while the other still references them; compaction reclaims them.
+    /// Seed a new hardlink name from the source path's metadata and xattr
+    /// references. Immutable blob extents are shared; hardlink alias lists
+    /// are maintained by the caller.
     pub(super) fn copy_override_entry(&mut self, src: &[u8], dst: &[u8]) -> io::Result<()> {
         self.with_internal_tx(|s| s.copy_override_entry_inner(src, dst))
     }
@@ -4167,6 +4277,9 @@ impl CowMetaStore {
             let name = key[src_lo.len()..].to_vec();
             if !valid_meta_xattr_name(&name) {
                 return Err(invalid_meta("invalid COW xattr key"));
+            }
+            if is_internal_xattr_name(&name) {
+                continue;
             }
             let val = CowXattrVal::decode(&raw)?;
             let state = match &val {
@@ -4403,13 +4516,15 @@ impl CowMetaStore {
         for (key, raw) in entries {
             let val = CowXattrVal::decode(&raw)?;
             if let Some(name) = key.as_slice().strip_prefix(lo.as_slice()) {
-                removed_xb = removed_xb.saturating_add(old_entry_bytes(
-                    match &val {
-                        CowXattrVal::Masked => XattrState::Masked,
-                        _ => XattrState::Present(name.len() + val.value_len() + 8),
-                    },
-                    name,
-                ) as u64);
+                if !is_internal_xattr_name(name) {
+                    removed_xb = removed_xb.saturating_add(old_entry_bytes(
+                        match &val {
+                            CowXattrVal::Masked => XattrState::Masked,
+                            _ => XattrState::Present(name.len() + val.value_len() + 8),
+                        },
+                        name,
+                    ) as u64);
+                }
             }
             if let CowXattrVal::Blob {
                 first,
@@ -4486,13 +4601,15 @@ impl CowMetaStore {
             if !valid_meta_xattr_name(name) {
                 return Err(invalid_meta("invalid COW xattr key"));
             }
-            removed_xb = removed_xb.saturating_add(old_entry_bytes(
-                match &val {
-                    CowXattrVal::Masked => XattrState::Masked,
-                    _ => XattrState::Present(name.len() + val.value_len() + 8),
-                },
-                name,
-            ) as u64);
+            if !is_internal_xattr_name(name) {
+                removed_xb = removed_xb.saturating_add(old_entry_bytes(
+                    match &val {
+                        CowXattrVal::Masked => XattrState::Masked,
+                        _ => XattrState::Present(name.len() + val.value_len() + 8),
+                    },
+                    name,
+                ) as u64);
+            }
             if let CowXattrVal::Blob {
                 first,
                 len,
@@ -4953,6 +5070,9 @@ impl CowMetaStore {
                 return Err(invalid_meta("invalid COW xattr key"));
             }
             let val = CowXattrVal::decode(raw)?;
+            if is_internal_xattr_name(name) {
+                continue;
+            }
             let state = match &val {
                 CowXattrVal::Masked => XattrState::Masked,
                 _ => XattrState::Present(name.len() + val.value_len() + 8),

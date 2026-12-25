@@ -466,8 +466,9 @@ cross-agent workspace isolation, environment variables.
 
 Run `sudo bash e2e/overlay-rw.sh` on a KVM host with GCC and static libc.
 The suite builds a static guest probe to check metadata persistence, virtual
-xattrs/ACLs, hard links, open-unlink snapshots, `O_TRUNC`, directory moves,
-quota reclaim, hidden metadata, and cold-remount/VMM-restart recovery.
+xattr round-trip / ACL write refusal, hard links, open-unlink snapshots,
+`O_TRUNC`, directory moves, quota reclaim, hidden metadata, and
+cold-remount/VMM-restart recovery.
 
 The suite also validates the metadata-only create
 (`rootfs-upper/` + template stamp), system-path writes landing in the

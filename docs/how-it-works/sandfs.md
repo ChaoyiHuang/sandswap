@@ -85,9 +85,10 @@ persist only in this SandFS while `/workspace` and `/home/agent` keep their
 overlay-mode binds. Execs use the Install profile, so `apt`/`dpkg` work;
 `save-template`/`freeze` are refused, and a template swap is workspace-only
 (`/workspace` survives; the writable upper and `/home/agent` are reset).
-Guest ownership/modes/xattrs are virtualized in the upper; POSIX ACL xattrs
-round-trip but ACL enforcement is not enabled (permission checks remain
-uid/gid/mode-based). `flat` remains the template-build mode.
+Guest ownership/modes/xattrs are virtualized in the upper and shared across
+hard links; POSIX ACL xattr writes are refused because ACL enforcement is not
+enabled (permission checks remain uid/gid/mode-based). `flat` remains the
+template-build mode.
 
 #### Writable upper metadata
 
