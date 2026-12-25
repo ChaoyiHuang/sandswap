@@ -1249,6 +1249,7 @@ pub(super) struct CowMetaStore {
     pending_free: Vec<u32>,
     reclaimer: Option<ReclaimWorker>,
     commit_error: Option<i32>,
+    read_error: std::cell::Cell<u8>,
     publication_pending: bool,
     job_seq: u64,
     tx: Option<CowTxUndo>,
@@ -1361,6 +1362,7 @@ impl CowMetaStore {
             pending_free: Vec::new(),
             reclaimer: None,
             commit_error: None,
+            read_error: std::cell::Cell::new(0),
             publication_pending: false,
             job_seq: 0,
             tx: None,
@@ -1902,7 +1904,23 @@ impl CowMetaStore {
         if let Some(errno) = self.commit_error {
             return Err(io::Error::from_raw_os_error(errno));
         }
+        match self.read_error.get() {
+            1 => return Err(invalid_meta("COW metadata read validation failed")),
+            2 => return Err(io::Error::from_raw_os_error(libc::EIO)),
+            _ => {}
+        }
         Ok(())
+    }
+
+    fn record_read_error(&self, e: &io::Error) {
+        if self.read_error.get() == 0 {
+            self.read_error.set(if e.kind() == std::io::ErrorKind::InvalidData {
+                1
+            } else {
+                2
+            });
+            error!("overlay metadata read failed: {e}");
+        }
     }
 
     fn has_pending(&self) -> bool {
@@ -2625,6 +2643,14 @@ impl CowMetaStore {
     }
 
     fn read_page(&self, id: u32) -> io::Result<Arc<CowPage>> {
+        let result = self.read_page_inner(id);
+        if let Err(e) = &result {
+            self.record_read_error(e);
+        }
+        result
+    }
+
+    fn read_page_inner(&self, id: u32) -> io::Result<Arc<CowPage>> {
         self.check_commit_health()?;
         if let Some(p) = self.dirty.borrow().get(&id) {
             CowIoStats::add(&self.stats.cache_hits, 1);
@@ -2839,6 +2865,14 @@ impl CowMetaStore {
     }
 
     fn lookup_raw(&self, tree: CowTree, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        let result = self.lookup_raw_inner(tree, key);
+        if let Err(e) = &result {
+            self.record_read_error(e);
+        }
+        result
+    }
+
+    fn lookup_raw_inner(&self, tree: CowTree, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let mut page_id = self.root_id(tree);
         if page_id == COW_ROOT_NONE {
             return Ok(None);
@@ -2883,7 +2917,11 @@ impl CowMetaStore {
         if root == COW_ROOT_NONE {
             return Ok(());
         }
-        self.collect_range_rec(root, tree, lower, upper, out)
+        let result = self.collect_range_rec(root, tree, lower, upper, out);
+        if let Err(e) = &result {
+            self.record_read_error(e);
+        }
+        result
     }
 
     fn collect_range_rec(

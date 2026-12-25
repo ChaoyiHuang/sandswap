@@ -2361,6 +2361,8 @@ fn malformed_metadata_fails_closed_through_overlay_lookup() {
     drop(ov);
     let mut ov = Overlay::from_volume_dir(&vol).unwrap();
     let root = ov.root_id;
+    let inodes_before = ov.inodes.len();
+    let refs_before: u64 = ov.inodes.values().map(|i| i.lookup).sum();
     let res = (|| -> io::Result<()> {
         let etc = lookup(&mut ov, root, b"etc")?;
         let _ = lookup(&mut ov, etc.inode, b"hosts")?;
@@ -2368,6 +2370,17 @@ fn malformed_metadata_fails_closed_through_overlay_lookup() {
     })();
     let err = res.expect_err("malformed metadata must fail overlay lookup");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(ov.inodes.len(), inodes_before);
+    assert_eq!(
+        ov.inodes.values().map(|i| i.lookup).sum::<u64>(),
+        refs_before
+    );
+    assert!(ov.check_meta().is_err());
+    assert!(ov.finish_meta().is_err());
+    let root_refs = ov.inodes[&root].lookup;
+    assert!(ov.root_entry().is_err());
+    assert_eq!(ov.inodes[&root].lookup, root_refs);
+    drop(ov);
     let _ = std::fs::remove_dir_all(vol);
 }
 #[test]
