@@ -780,9 +780,9 @@ impl Overlay {
 
     fn root_entry(&mut self) -> io::Result<Entry> {
         let id = self.root_id;
-        self.bump_lookup(id)?;
         let mut attr = stat_at(&self.lower, b"")?;
         self.present(&mut attr, b"")?;
+        self.bump_lookup(id)?;
         Ok(Entry {
             inode: id,
             generation: 0,
@@ -1428,13 +1428,13 @@ impl Overlay {
         };
         let mut attr = up.or(low).ok_or_else(enoent)?;
         let kind = attr.st_mode & libc::S_IFMT;
-        let id = self.inode_for(&rel, kind, up.is_some(), low.is_some(), opaque)?;
         if upper_dir {
             if let Some(base) = low {
                 attr.st_mode = base.st_mode;
             }
         }
         self.present(&mut attr, &rel)?;
+        let id = self.inode_for(&rel, kind, up.is_some(), low.is_some(), opaque)?;
         Ok(Entry {
             inode: id,
             generation: 0,
