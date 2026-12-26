@@ -1,10 +1,44 @@
 # Sandswap
 
+**Swap the disk, not the VM.** Sandswap pools stateless, hardware-isolated
+tinyVMs and hot-swaps each agent's filesystem (SandFS) in only for the
+execution window — so one tinyVM rotates across 50–100 agents per second,
+with no per-agent RAM snapshot to write, store, or fault back in between calls.
+
 <div align="center">
   <b>183x TinyVM Reuse per Second · AI Agent Rotation ~6 ms<br/>
      Warm ~0.958 ms · Cold ~2.323 ms · Swap (async.) ~3.106 ms<br/>
   (benchmarked on bare-metal KVM)</b>
 </div>
+
+- **No SDK, no code changes.** Agents can connect over MCP or HTTPS.
+  Claude Code wires in with one `.mcp.json` — its whole coding loop
+  runs inside a tinyVM.
+- **Free for everyone under US$1B revenue** — production included, forever.
+  Giants make a one-time donation for a production grant(exceptions may apply— ask).
+  Apache-2.0 from 2028-11-30. [Why](#bsl--donation--community)
+- **Paper:** [arXiv:2612.29884](https://arxiv.org/abs/2612.29884) ·
+  **Community:** [Discord](https://discord.gg/STkNKJ5m65)
+
+## Under the hood
+
+A compute-and-disk decoupled tinyVM architecture built from scratch
+for AI Agents:
+
+- ⚡ **Pure-compute tinyVM**: Only a custom hardened guest kernel + PID 1
+  warden. Zero baked-in rootfs.
+- ⚡ **Dynamic SandFS swap**: The agent's rootfs directory (SandFS) is mounted
+  via virtio-fs allow-dirs on demand (\~2.3 ms cold, \~0.96 ms warm), keeping
+  files and pip/apt installs persistent.
+- ⚡ **Zero legacy overhead**: No boot, no image pull,
+  no snapshot/suspend/resume/restore.
+- ⚡ **Millisecond reclamation**: Once idle past a configurable threshold
+  (down to 1 ms), SandFS swaps out asynchronously off the response path
+  (\~3.1 ms), scrubbing state for the next agent.
+- ⚡ **4-layer strict isolation**: A custom-hardened guest kernel, PID 1
+  warden, purpose-built sandvmm, and host defenses enforce 4-layer
+  isolation. See the [threat model and isolation design](docs/how-it-works/index.md).
+
 
 ```
                               ┌─────┐
@@ -18,28 +52,9 @@ AI agents ──HTTP/MCP──► gateway ──gRPC stream──► sandlot (no
                    ownership (etcd)       vsock exec/mount/swap       agent sandfs
 ```
 
-## Under the hood
-
-A compute-and-disk decoupled tinyVM architecture built from scratch
-for AI Agents:
-
-- ⚡ **Pure-compute tinyVM**: Only a custom hardened guest kernel + PID 1
-  warden. Zero baked-in rootfs.
-- ⚡ **Dynamic SandFS swap**: The agent's rootfs directory (SandFS) is mounted
-  via virtio-fs allow-dirs on demand (~2.3 ms cold, ~0.96 ms warm), keeping
-  files and pip/apt installs persistent.
-- ⚡ **Zero legacy overhead**: No boot, no image pull,
-  no snapshot/suspend/resume/restore.
-- ⚡ **Millisecond reclamation**: Once idle past a configurable threshold
-  (down to 1 ms), SandFS swaps out asynchronously off the response path
-  (~3.1 ms), scrubbing state for the next agent.
-- ⚡ **4-layer strict isolation**: A custom-hardened guest kernel, PID 1
-  warden, purpose-built sandvmm, and host defenses enforce 4-layer
-  isolation — matching or exceeding traditional VMs.
-
 In bare-metal KVM benchmarks, a single tinyVM can be reused ideally up to
 183 times per second, one tinyVM rotates across 50–100 agents or more —
-cutting sandbox cost by 50–100x.
+cutting sandbox cost by 50–100x.(Density ratio, not a measured bill comparison.)
 
 An agent's reasoning takes seconds while commands run in milliseconds
 ([measured on a real Claude Code
@@ -105,7 +120,7 @@ source examples/claude-code/.env.sh
 export NODE_EXTRA_CA_CERTS=/etc/sandswap/certs/ca.crt
 cd examples/claude-code && claude "Complete the task in TASK.md using only the sandswap tools."
 
-# (b) SDK agents: 3 real AI agents against the deployment — creates the
+# (b) Framework agents (Eino): 3 real AI agents against the deployment — creates the
 #     agents + sandfs and prints every LLM↔sandbox interaction
 #     (key: DEEPSEEK_API_KEY, or OPENAI_API_KEY / GOOGLE_API_KEY)
 sudo env DEEPSEEK_API_KEY=sk-... \
@@ -152,16 +167,20 @@ Full walkthrough (including distributed mode with etcd + DNS + TLS):
 
 ## Talk & write-ups
 
+- **Paper (December 2026)** —
+    ["Sandswap: Compute-Disk Decoupled tinyVM Pooling for Millisecond AI Agent Sandboxes"](https://arxiv.org/abs/2612.29884) — design, mechanism,
+    four-layer isolation, bare-metal benchmarks.
+    Also on [Hugging Face Papers](https://huggingface.co/papers/2612.29884).
+
 - **CNCF AI TCG (November 2026)** —
     ["Sandswap: ultra efficient sandboxes for AI agents"](https://chaoyihuang.github.io/posts/blog/sandswap-ultra-high-efficient-sandbox-for-ai-agents.html) — Walkthrough
     of compute-disk decoupling, guest kernel hardening, four layers isolation,
     ultra low latency engineering, etc.
 - **Blog (November 2026)** —
     ["Is the Per-Agent microVM the Biggest Waste in AI Infrastructure?"](https://chaoyihuang.github.io/posts/blog/per-agent-microvm-biggest-waste-in-ai-infrastructure.html) —
-    Why a per-agent microVM idles over 99% of the time waiting for LLM
-    responses of a second or more while tool execution needs only ~2 ms, and
-    how Sandswap time-shares a purpose-built tinyVM across agents at
-    millisecond granularity to cut sandbox cost 50–100×.
+    Break down the most common misconceptions about building AI agent sandboxes
+    and how Sandswap time-shares purpose-built pooling tinyVMs across agents at
+    millisecond granularity to address these concerns.
 
 ## Documentation
 
