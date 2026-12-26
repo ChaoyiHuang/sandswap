@@ -56,6 +56,7 @@ Working efficiently:
 - For long work use background:true: you get an exec_id to poll with exec_status (lease_duration caps the total runtime; exec_kill cancels). A status of "not_found" means the handle was lost — stop polling; re-create the job if its work is not already in the workspace.
 - Read the SandFS's self-description before exploring blindly. Two independent READMEs with two access paths: "cat /README.md" via EXEC (base-template/environment docs; read-only in overlay-mode SandFS) — the file tools CANNOT see the sandbox root, a leading "/" in a file-tool path is silently re-based onto /workspace — and /workspace/README.md via the FILE TOOLS (this instance's current task state). On conflict: /workspace = task state, / = environment layout.
 - Workspace files persist across switches, restarts, and aborts. Checkpoint idempotently (temp file + rename, progress markers) so interrupted work can resume.
+- Keep the files you create — task state, configs, caches, logs, frequently rewritten scratch — in /workspace: the file tools only reach /workspace and it survives every swap. /home/agent is for normal user-level installs and dotfiles (the env routes them there); /tmp is ephemeral. Treat /etc, /usr, /var as environment-owned: read-only in overlay mode, and a package/system-install surface in flat and overlay-rw whose writable state is per-SandFS and reset on a template swap, not task storage.
 
 Failure semantics:
 - A 503 with retryable:true means retry the SAME request after retry_after_ms — do not modify it.

@@ -80,15 +80,59 @@ Also worth knowing: multi-sandlot clusters need distinct `instance.id`s
 "Text file busy" if old processes still hold the binaries — both covered in
 the [field notes](../deployment/install-baremetal.md#16-troubleshooting).
 
+### overlay-rw guest-visible filesystem semantics
+
+These are deliberate presentation choices, not failures, and apply **only to
+the virtualized rootfs view of an `overlay-rw` SandFS** — the merged view guest
+system paths (`/etc`, `/usr`, `/var`, `/root`, …) see.
+
+| Location | Backing | st_ino / hard links / rename | ctime | Affected |
+|---|---|---|---|---|
+| overlay-rw rootfs (`/etc`, `/usr`, `/var`, …) | COW metadata over lower + upper | Path-derived `st_ino`: stable across copy-up, different for hard-link names, changes on rename | Host file ctime; metadata-only virtual chmod/chown/xattr does not advance it | **Yes** |
+| `/workspace`, `/home/agent` (all modes) | Direct bind to the volume directory | Host filesystem semantics (hard-link names share inode, rename keeps inode) | Host ctime updates normally | No |
+| `/tmp` | Guest tmpfs | Native tmpfs semantics | Native | No |
+| flat rootfs | Direct bind of the whole volume | Host filesystem semantics | Host ctime updates normally | No |
+| overlay rootfs | Read-only lower (no upper) | Read-only mount; no copy-up or virtual metadata | Host lower file times | No |
+
+Access checks never depend on guest `st_ino`/ctime (they use virtual
+uid/gid/mode), so these differences affect tool observations, not permissions
+or data correctness. Because `/workspace` and `/home/agent` are direct binds,
+archiving or ctime audits scoped to them behave normally; archiving the whole
+`/` still sees the system-path deviations below.
+
+Common tool impact on overlay-rw system paths:
+
+- **Hard-link aware copy/archive/dedupe**: `tar`/`cpio`/`bsdtar`/`dpkg-deb -b`,
+  `cp -a`, `rsync -H`, image builders and dedupe tools key on
+  `(st_dev, st_ino)` to recognize hard links; per-path inode numbers make
+  package hard links look like separate files (larger archives, restored
+  hard-link relation lost). `du` may count them twice; `find -samefile` /
+  `find -inum` miss aliases while `find -links +1` can still match the host
+  `st_nlink`.
+- **Inode identity**: incremental backups/caches keyed on inode, and scripts
+  comparing `stat -c %i` across a rename, see a new file after rename (and
+  after a directory rename, every descendant); `git status` only rehashes
+  occasionally (performance, not correctness).
+- **ctime change detection**: `find -cnewer`, custom watchers, and tools that
+  rely on ctime alone miss metadata-only chmod/chown/xattr changes; copy-up
+  advances ctime without a guest metadata change (spurious re-hash). Tools
+  that compare mode/uid/gid/xattrs directly still detect them.
+
+Unaffected in practice: `apt`/`dpkg`/`rpm` (path-based state; verification
+compares mode/uid/gid/size/digests, not inode or ctime), build tools keyed on
+mtime/content (`make`, `ninja`, compilers, `ccache`), editors, lock and
+inotify watchers, and the language toolchain installs the environment routes
+to `/home/agent`.
+
 ## 3. Crash recovery expectations
 
 - **`overlay-rw` activation refused** — A power loss can undo guard removal
   even when the metadata is durable. The VMM cannot distinguish that stale
-  guard from an incomplete update. Restore `rootfs-upper/` and its
-  `.sandswap-meta` together from a consistent backup. Alternatively, use
-  `swap-template` to reset the upper. Even the same template ref resets
-  the upper and `/home/agent`. The swap keeps `/workspace`. Reinstall
-  packages and reapply system changes afterward.
+  guard from an incomplete update. Restore the writable upper and its metadata
+  store together from a consistent backup. Alternatively, use `swap-template`
+  to reset the upper. Even the same template ref resets the upper and
+  `/home/agent`; the swap keeps `/workspace`. Reinstall packages and reapply
+  system changes afterward.
 - **Gateway restart/blip (most common)** — ownership keys have no lease, so
   they persist; the sandlot tolerates the drop, reconnects, and service
   continues in place within seconds. In-flight sync commands usually complete

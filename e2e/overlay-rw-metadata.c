@@ -33,6 +33,38 @@ static const char *hard_link = "/ovl-hard-link";
 static const char *open_path = "/ovl-open";
 static const char *names[] = {".sandswap-meta", ".sandswap-meta.tmp", ".sandswap-tmp-meta-pending"};
 
+static char long_dir[4096];
+static char long_file1[4096];
+static char long_file2[4096];
+static char long_xname[256];
+
+static void build_long_paths(void)
+{
+    CHECK(sizeof(long_file1) >= 4096);
+    strcpy(long_dir, "/lp");
+    for (int i = 0; i < 16; ++i) {
+        char comp[251];
+        memset(comp, 'a' + (i % 20), 250);
+        comp[250] = 0;
+        CHECK(strlen(long_dir) + 1 + strlen(comp) < sizeof(long_dir));
+        strcat(long_dir, "/");
+        strcat(long_dir, comp);
+    }
+    char tail[61];
+    memset(tail, 'z', 60);
+    tail[60] = 0;
+    strcat(long_dir, "/");
+    strcat(long_dir, tail);
+    CHECK(strlen(long_dir) < 4090);
+    snprintf(long_file1, sizeof(long_file1), "%s/f1", long_dir);
+    snprintf(long_file2, sizeof(long_file2), "%s/f2", long_dir);
+    CHECK(strlen(long_file1) < 4096 && strlen(long_file2) < 4096);
+    strcpy(long_xname, "user.");
+    for (size_t i = 5; i < 255; ++i)
+        long_xname[i] = 'n';
+    long_xname[255] = 0;
+}
+
 static void check_hidden(void)
 {
     DIR *dir = opendir("/");
@@ -140,6 +172,47 @@ static void write_metadata(void)
     CHECK(removexattr(moved, "user.fill000") == 0);
     data[0] = 'x';
     CHECK(setxattr(moved, "user.reclaim", data, sizeof(data), XATTR_CREATE) == 0);
+    // Same-file hard links: rename(a, b) where both names share the host
+    // inode is a no-op and metadata stays shared.
+    fd = open("/ovl-same", O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && close(fd) == 0);
+    CHECK(chmod("/ovl-same", 0600) == 0);
+    CHECK(link("/ovl-same", "/ovl-same-link") == 0);
+    CHECK(rename("/ovl-same", "/ovl-same-link") == 0);
+    CHECK(stat("/ovl-same", &st) == 0 && stat("/ovl-same-link", &st) == 0);
+    CHECK(chmod("/ovl-same-link", 0640) == 0);
+    CHECK(stat("/ovl-same", &st) == 0 && (st.st_mode & 07777) == 0640);
+
+    // Long metadata keys (path > 4076 bytes, and a 255-byte xattr name):
+    // B+tree splits must keep working at the maximum path length.
+    CHECK(mkdir("/lp", 0755) == 0);
+    char cur[4096];
+    strcpy(cur, "/lp");
+    for (int i = 0; i < 16; ++i) {
+        char comp[251];
+        memset(comp, 'a' + (i % 20), 250);
+        comp[250] = 0;
+        strcat(cur, "/");
+        strcat(cur, comp);
+        if (mkdir(cur, 0755) != 0) {
+            fprintf(stderr, "long mkdir i=%d len=%zu errno=%d\n", i, strlen(cur), errno);
+            exit(1);
+        }
+    }
+    char tail[61];
+    memset(tail, 'z', 60);
+    tail[60] = 0;
+    strcat(cur, "/");
+    strcat(cur, tail);
+    CHECK(mkdir(cur, 0755) == 0);
+    fd = open(long_file1, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(fd >= 0 && close(fd) == 0);
+    CHECK(chmod(long_file1, 0600) == 0);
+    fd = open(long_file2, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(fd >= 0 && close(fd) == 0);
+    CHECK(chmod(long_file2, 0640) == 0);
+    CHECK(setxattr(long_file1, long_xname, "long", 4, 0) == 0);
+
     // Leave a final small, unsynced record to exercise dirty metadata release.
     CHECK(chmod(moved, 0640) == 0);
 }
@@ -178,11 +251,20 @@ static void verify_metadata(void)
     CHECK(getxattr(hard_link, "user.linkonly", only, sizeof(only)) == 1 && only[0] == 'L');
     CHECK(stat(open_path, &st) == 0);
     CHECK((st.st_mode & 07777) == 0600 && st.st_uid == 0 && st.st_gid == 0);
+    CHECK(stat("/ovl-same", &st) == 0 && (st.st_mode & 07777) == 0640);
+    CHECK(stat("/ovl-same-link", &st) == 0 && (st.st_mode & 07777) == 0640);
+    CHECK(stat(long_dir, &st) == 0 && (st.st_mode & 07777) == 0755);
+    CHECK(stat(long_file1, &st) == 0 && (st.st_mode & 07777) == 0600);
+    CHECK(stat(long_file2, &st) == 0 && (st.st_mode & 07777) == 0640);
+    char long_val[8] = {0};
+    CHECK(getxattr(long_file1, long_xname, long_val, sizeof(long_val)) == 4);
+    CHECK(memcmp(long_val, "long", 4) == 0);
 }
 
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
+    build_long_paths();
     check_hidden();
     if (strcmp(argv[1], "write") == 0)
         write_metadata();

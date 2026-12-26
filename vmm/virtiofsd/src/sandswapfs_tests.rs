@@ -471,6 +471,7 @@ fn internal_names_are_hidden() {
     assert!(root_lookup(&mut ov, META_PENDING_NAME).is_err());
     assert!(root_lookup(&mut ov, b".wh.hosts").is_err());
     assert!(root_lookup(&mut ov, b".sandswap-template").is_err());
+    assert!(root_lookup(&mut ov, b".stamp.tmp-1").is_err());
 }
 
 #[test]
@@ -505,6 +506,7 @@ fn router_exposes_virtual_rootfs_and_hides_control_names() {
     // Simulate the alias lookup that establishes the volume root; the
     // router's volume-root special cases do not touch the inner FS.
     fs.state.lock().unwrap().volume_root = Some(12345);
+    fs.volume_root_ino.store(12345, Ordering::Release);
     let ctx = Context {
         uid: 0,
         gid: 0,
@@ -522,6 +524,9 @@ fn router_exposes_virtual_rootfs_and_hides_control_names() {
         b".sandswap-meta\0",
         b".sandswap-tmp-meta-pending\0",
         b".wh.hosts\0",
+        b".stamp.tmp-1\0",
+        b".template.tmp-1\0",
+        b".provisioning\0",
     ] {
         let n = Name::parse(control).unwrap();
         assert!(
@@ -656,6 +661,8 @@ fn volume_root_raw_open_and_readdir_are_refused() {
         b".rootfs-upper.pre-swap-1\0",
         b"..rootfs-upper.pre-swap-1.orphan-1\0",
         b"home.pre-attach-1\0",
+        b".template.tmp-1\0",
+        b".provisioning\0",
     ] {
         let n = Name::parse(hidden).unwrap();
         assert!(
@@ -3451,8 +3458,8 @@ fn rename_and_mkdir_refusals_preserve_merged_namespace_and_metadata() {
             .raw_os_error(),
         Some(libc::EINVAL)
     );
-    assert!(!ov.has_whiteout(b"", b"etc"));
-    assert!(ov.is_opaque(b"empty"));
+    assert!(!ov.has_whiteout(b"", b"etc").unwrap());
+    assert!(ov.is_opaque(b"empty").unwrap());
     // The same malformed marker makes the last step of mkdir fail.
     assert!(ov.mkdir(root, b"blocked", 0o700, 0, 0, 0).is_err());
     assert!(!vol.join("rootfs-upper/blocked").exists());
@@ -4122,7 +4129,7 @@ fn full_path_table_rejects_new_names_but_permits_updates_and_reuse() {
         assert_eq!(err.unwrap().raw_os_error(), Some(libc::ENOSPC));
     }
     assert!(!vol.join("rootfs-upper/denied").exists());
-    assert!(!ov.has_whiteout(b"", b"usr"));
+    assert!(!ov.has_whiteout(b"", b"usr").unwrap());
     assert_eq!(ov.meta.meta_stat().unwrap().len(), len);
     ov.record_override(b"keep", |o| o.mode = Some(0o640))
         .unwrap();
@@ -4269,12 +4276,16 @@ fn link_prices_all_fields_and_survives_compaction_reload() {
     }
     ov.link(e.inode, root, b"dst").unwrap();
     ov.sync_meta().unwrap();
+    let internal_bytes = xattr_entry_bytes(
+        HARDLINK_XATTR,
+        &encode_hardlink_paths(&[b"dst".to_vec(), b"src".to_vec()]).unwrap(),
+    ) as u64;
     for _ in 0..2 {
         let mut ov = Overlay::from_volume_dir(&vol).unwrap();
         let used = ov.meta.usage_for_test();
         assert_eq!(used.0, 2);
         assert_eq!(used.1, 2 * meta_bytes);
-        assert_eq!(used.2, 2 * xattr_bytes);
+        assert_eq!(used.2, 2 * (xattr_bytes + internal_bytes));
         let dst = ov_meta_override(&ov, b"dst");
         assert_eq!(
             (dst.mode, dst.uid, dst.gid),
@@ -5045,5 +5056,491 @@ fn overlay_fsync_does_not_sync_a_replacement_activation() {
     assert_eq!(errno, Some(libc::ESTALE));
     drop(fs);
     let _ = std::fs::remove_dir_all(share);
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+fn set_path_times(path: &Path, atime: i64, mtime: i64, nofollow: bool) {
+    let c = CString::new(path.to_str().unwrap()).unwrap();
+    let tv = [
+        libc::timespec { tv_sec: atime, tv_nsec: 0 },
+        libc::timespec { tv_sec: mtime, tv_nsec: 0 },
+    ];
+    let flags = if nofollow { libc::AT_SYMLINK_NOFOLLOW } else { 0 };
+    assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), tv.as_ptr(), flags) }, 0);
+}
+
+fn path_times(path: &Path) -> (i64, i64) {
+    let st = std::fs::symlink_metadata(path).unwrap();
+    (st.atime(), st.mtime())
+}
+
+#[test]
+fn lower_time_only_setattr_copies_up_files_dirs_symlinks_and_root() {
+    let (vol, mut ov) = fixture();
+    let old_atime = 1_000_000_001i64;
+    let old_mtime = 1_000_000_000i64;
+    set_path_times(&vol.join("rootfs/etc/hosts"), old_atime, old_mtime, false);
+    set_path_times(&vol.join("rootfs/etc"), old_atime, old_mtime, false);
+    set_path_times(&vol.join("rootfs/bin"), old_atime, old_mtime, true);
+
+    let root = ov.root_id;
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    let bin = root_lookup(&mut ov, b"bin").unwrap();
+    assert_eq!((hosts.attr.st_atime, hosts.attr.st_mtime), (old_atime, old_mtime));
+
+    let new_atime = 1_500_000_001i64;
+    let new_mtime = 1_500_000_000i64;
+    let mut attr = hosts.attr;
+    attr.st_atime = new_atime;
+    attr.st_mtime = new_mtime;
+    let valid = SetattrValid::ATIME | SetattrValid::MTIME;
+    let st = ov.setattr(hosts.inode, attr, None, valid).unwrap().0;
+    assert_eq!((st.st_atime, st.st_mtime), (new_atime, new_mtime));
+    assert_eq!(
+        path_times(&vol.join("rootfs-upper/etc/hosts")),
+        (new_atime, new_mtime)
+    );
+    assert_eq!(
+        path_times(&vol.join("rootfs/etc/hosts")).1,
+        old_mtime
+    );
+
+    let mut attr = etc.attr;
+    attr.st_atime = new_atime;
+    attr.st_mtime = new_mtime;
+    let st = ov.setattr(etc.inode, attr, None, valid).unwrap().0;
+    assert_eq!((st.st_atime, st.st_mtime), (new_atime, new_mtime));
+    assert_eq!(
+        path_times(&vol.join("rootfs-upper/etc")),
+        (new_atime, new_mtime)
+    );
+
+    let mut attr = bin.attr;
+    attr.st_atime = new_atime;
+    attr.st_mtime = new_mtime;
+    let st = ov.setattr(bin.inode, attr, None, valid).unwrap().0;
+    assert_eq!((st.st_atime, st.st_mtime), (new_atime, new_mtime));
+    assert_eq!(
+        path_times(&vol.join("rootfs-upper/bin")),
+        (new_atime, new_mtime)
+    );
+    assert_eq!(ov.readlink(bin.inode).unwrap(), b"usr/bin");
+
+    let mut root_entry = ov.root_entry().unwrap();
+    root_entry.attr.st_atime = new_atime;
+    root_entry.attr.st_mtime = new_mtime;
+    let st = ov
+        .setattr(root, root_entry.attr, None, valid)
+        .unwrap()
+        .0;
+    assert_eq!((st.st_atime, st.st_mtime), (new_atime, new_mtime));
+    assert_eq!(
+        path_times(&vol.join("rootfs-upper")),
+        (new_atime, new_mtime)
+    );
+    ov.sync_meta().unwrap();
+    drop(ov);
+
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let root = ov.root_id;
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    let bin = root_lookup(&mut ov, b"bin").unwrap();
+    assert_eq!((hosts.attr.st_atime, hosts.attr.st_mtime), (new_atime, new_mtime));
+    assert_eq!((etc.attr.st_atime, etc.attr.st_mtime), (new_atime, new_mtime));
+    assert_eq!(bin.attr.st_mtime, new_mtime);
+    drop(ov);
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn write_intent_and_link_copy_up_preserve_lower_times() {
+    let (vol, mut ov) = fixture();
+    let old_atime = 1_000_000_003i64;
+    let old_mtime = 1_000_000_002i64;
+    set_path_times(&vol.join("rootfs/etc/hosts"), old_atime, old_mtime, false);
+    set_path_times(&vol.join("rootfs/usr/bin/tool"), old_atime, old_mtime, false);
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    let (h, _) = ov
+        .open_file(hosts.inode, libc::O_RDWR as u32)
+        .unwrap();
+    assert!(h.is_some());
+    assert_eq!(
+        path_times(&vol.join("rootfs-upper/etc/hosts")),
+        (old_atime, old_mtime)
+    );
+    let (st, _) = ov.getattr(hosts.inode, h).unwrap();
+    assert_eq!((st.st_atime, st.st_mtime), (old_atime, old_mtime));
+
+    let usr = root_lookup(&mut ov, b"usr").unwrap();
+    let bin = lookup(&mut ov, usr.inode, b"bin").unwrap();
+    let tool = lookup(&mut ov, bin.inode, b"tool").unwrap();
+    ov.link(tool.inode, etc.inode, b"tool-link").unwrap();
+    assert_eq!(
+        path_times(&vol.join("rootfs-upper/usr/bin/tool")),
+        (old_atime, old_mtime)
+    );
+    let linked = lookup(&mut ov, etc.inode, b"tool-link").unwrap();
+    assert_eq!((linked.attr.st_atime, linked.attr.st_mtime), (old_atime, old_mtime));
+    drop(ov);
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn rename_same_hardlink_is_a_noop_and_keeps_metadata_shared() {
+    let (vol, mut ov) = fixture();
+    let root = ov.root_id;
+    let (a, _h, _) = ov
+        .create(root, b"a", 0o600, libc::O_RDWR as u32, 0, 12, 34)
+        .unwrap();
+    ov.link(a.inode, root, b"b").unwrap();
+    ov.rename(root, b"a", root, b"b", 0).unwrap();
+    assert!(vol.join("rootfs-upper/a").exists());
+    assert!(vol.join("rootfs-upper/b").exists());
+    let a = lookup(&mut ov, root, b"a").unwrap();
+    let _b = lookup(&mut ov, root, b"b").unwrap();
+    let mut attr = a.attr;
+    attr.st_mode = (attr.st_mode & libc::S_IFMT) | 0o640;
+    attr.st_uid = 77;
+    ov.setattr(
+        a.inode,
+        attr,
+        None,
+        SetattrValid::MODE | SetattrValid::UID,
+    )
+    .unwrap();
+    let b = lookup(&mut ov, root, b"b").unwrap();
+    assert_eq!(b.attr.st_mode & 0o7777, 0o640);
+    assert_eq!(b.attr.st_uid, 77);
+    assert_eq!(
+        ov.rename(root, b"a", root, b"b", libc::RENAME_NOREPLACE)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EEXIST)
+    );
+    drop(ov);
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn open_file_strips_host_append_noatime_and_direct_flags() {
+    let stripped = (libc::O_APPEND | libc::O_NOATIME | libc::O_DIRECT) as u32;
+    assert_eq!(
+        host_open_flags((libc::O_RDWR as u32) | stripped),
+        libc::O_RDWR
+    );
+    let (vol, mut ov) = fixture();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    let (h, _) = ov
+        .open_file(
+            hosts.inode,
+            (libc::O_RDONLY | libc::O_NOATIME | libc::O_DIRECT) as u32,
+        )
+        .unwrap();
+    let h = h.expect("lower open with stripped host flags must succeed");
+    ov.remove_handle(h, hosts.inode).unwrap();
+
+    let root = ov.root_id;
+    let (entry, h, _) = ov
+        .create(root, b"append-test", 0o600, libc::O_RDWR as u32, 0, 0, 0)
+        .unwrap();
+    let _ = h;
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(vol.join("rootfs-upper/append-test"))
+            .unwrap();
+        use std::os::unix::io::AsRawFd;
+        assert_eq!(
+            unsafe {
+                libc::pwrite(
+                    f.as_raw_fd(),
+                    b"abc".as_ptr() as *const libc::c_void,
+                    3,
+                    0,
+                )
+            },
+            3
+        );
+    }
+    let (ah, _) = ov
+        .open_file(
+            entry.inode,
+            (libc::O_RDWR | libc::O_APPEND) as u32,
+        )
+        .unwrap();
+    let ah = ah.unwrap();
+    let f = match ov.handles.get(&ah).unwrap() {
+        OHandle::File { file, .. } => file,
+        _ => panic!("file handle"),
+    };
+    use std::os::unix::io::AsRawFd;
+    assert_eq!(
+        unsafe {
+            libc::pwrite(
+                f.as_raw_fd(),
+                b"X".as_ptr() as *const libc::c_void,
+                1,
+                0,
+            )
+        },
+        1
+    );
+    drop(ov);
+    assert_eq!(
+        std::fs::read(vol.join("rootfs-upper/append-test")).unwrap(),
+        b"Xbc"
+    );
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn overlay_tables_and_directory_snapshots_are_capped() {
+    {
+        let (vol, mut ov) = fixture();
+        ov.set_caps_for_test(3, 70000, 524_288, 524_288);
+        let _etc = root_lookup(&mut ov, b"etc").unwrap();
+        let usr = root_lookup(&mut ov, b"usr").unwrap();
+        assert_eq!(
+            root_lookup(&mut ov, b"bin").err().unwrap().raw_os_error(),
+            Some(libc::EMFILE)
+        );
+        let usr_rel = ov.inode(usr.inode).unwrap().rel.clone();
+        ov.inodes.remove(&usr.inode);
+        ov.by_path.remove(&usr_rel);
+        assert!(root_lookup(&mut ov, b"bin").is_ok());
+        drop(ov);
+        let _ = std::fs::remove_dir_all(vol);
+    }
+    {
+        let (vol, mut ov) = fixture();
+        ov.set_caps_for_test(65536, 1, 524_288, 524_288);
+        let etc = root_lookup(&mut ov, b"etc").unwrap();
+        let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+        let (h, _) = ov.open_file(hosts.inode, libc::O_RDONLY as u32).unwrap();
+        let h = h.expect("first handle");
+        assert_eq!(
+            ov.open_file(hosts.inode, libc::O_RDONLY as u32)
+                .err()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::EMFILE)
+        );
+        ov.remove_handle(h, hosts.inode).unwrap();
+        assert!(ov.open_file(hosts.inode, libc::O_RDONLY as u32).unwrap().0.is_some());
+        drop(ov);
+        let _ = std::fs::remove_dir_all(vol);
+    }
+    {
+        let (vol, mut ov) = fixture();
+        ov.set_caps_for_test(65536, 65536, 5, 5);
+        let usr = root_lookup(&mut ov, b"usr").unwrap();
+        let share = lookup(&mut ov, usr.inode, b"share").unwrap();
+        let doc = lookup(&mut ov, share.inode, b"doc").unwrap();
+        let base = lookup(&mut ov, doc.inode, b"base-files").unwrap();
+        let h1 = ov.opendir(base.inode).unwrap();
+        assert_eq!(
+            ov.opendir(base.inode).err().unwrap().raw_os_error(),
+            Some(libc::ENOMEM)
+        );
+        ov.remove_handle(h1, base.inode).unwrap();
+        assert!(ov.opendir(base.inode).is_ok());
+        assert_eq!(
+            ov.opendir(usr.inode).err().unwrap().raw_os_error(),
+            Some(libc::ENOMEM)
+        );
+        drop(ov);
+        let _ = std::fs::remove_dir_all(vol);
+    }
+    {
+        let (vol, mut ov) = fixture();
+        ov.set_caps_for_test(65536, 65536, 2, 100);
+        let usr = root_lookup(&mut ov, b"usr").unwrap();
+        let share = lookup(&mut ov, usr.inode, b"share").unwrap();
+        let doc = lookup(&mut ov, share.inode, b"doc").unwrap();
+        let base = lookup(&mut ov, doc.inode, b"base-files").unwrap();
+        assert_eq!(
+            ov.opendir(base.inode).err().unwrap().raw_os_error(),
+            Some(libc::ENOMEM)
+        );
+        drop(ov);
+        let _ = std::fs::remove_dir_all(vol);
+    }
+}
+
+#[test]
+fn getattr_with_handle_reports_the_open_fd_size() {
+    let (vol, mut ov) = fixture();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    let (h, _) = ov.open_file(hosts.inode, libc::O_RDWR as u32).unwrap();
+    let h = h.unwrap();
+    let f = match ov.handles.get(&h).unwrap() {
+        OHandle::File { file, .. } => file.try_clone().unwrap(),
+        _ => panic!("file handle"),
+    };
+    use std::os::unix::io::AsRawFd;
+    assert_eq!(
+        unsafe {
+            libc::pwrite(
+                f.as_raw_fd(),
+                b"0123456789".as_ptr() as *const libc::c_void,
+                10,
+                0,
+            )
+        },
+        10
+    );
+    assert_eq!(unsafe { libc::ftruncate(f.as_raw_fd(), 5) }, 0);
+    let (st, _) = ov.getattr(hosts.inode, Some(h)).unwrap();
+    assert_eq!(st.st_size, 5);
+    drop(ov);
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn copy_up_preserves_lower_xattrs_across_rename_and_hardlinks() {
+    let (vol, mut ov) = fixture();
+    let c = CString::new(vol.join("rootfs/etc/hosts").to_str().unwrap()).unwrap();
+    let name = CString::new("user.lower").unwrap();
+    assert_eq!(
+        unsafe {
+            libc::setxattr(
+                c.as_ptr(),
+                name.as_ptr(),
+                b"v".as_ptr() as *const libc::c_void,
+                1,
+                0,
+            )
+        },
+        0
+    );
+    let other = CString::new("user.other").unwrap();
+    assert_eq!(
+        unsafe {
+            libc::setxattr(
+                c.as_ptr(),
+                other.as_ptr(),
+                b"o".as_ptr() as *const libc::c_void,
+                1,
+                0,
+            )
+        },
+        0
+    );
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let hosts = lookup(&mut ov, etc.inode, b"hosts").unwrap();
+    ov.xattr_set(hosts.inode, b"user.lower", b"guest", 0)
+        .unwrap();
+    let (h, _) = ov
+        .open_file(hosts.inode, libc::O_RDWR as u32)
+        .unwrap();
+    assert!(h.is_some());
+    let GetxattrReply::Value(v) = ov.xattr_get(hosts.inode, b"user.lower", 5).unwrap()
+    else {
+        panic!("expected lower xattr");
+    };
+    assert_eq!(v, b"guest");
+    let GetxattrReply::Value(v) = ov.xattr_get(hosts.inode, b"user.other", 1).unwrap()
+    else {
+        panic!("expected copied lower xattr");
+    };
+    assert_eq!(v, b"o");
+    ov.rename(etc.inode, b"hosts", etc.inode, b"hosts2", 0)
+        .unwrap();
+    let moved = lookup(&mut ov, etc.inode, b"hosts2").unwrap();
+    let GetxattrReply::Value(v) = ov.xattr_get(moved.inode, b"user.lower", 5).unwrap()
+    else {
+        panic!("renamed file lost the virtual xattr");
+    };
+    assert_eq!(v, b"guest");
+    let GetxattrReply::Value(v) = ov.xattr_get(moved.inode, b"user.other", 1).unwrap()
+    else {
+        panic!("renamed file lost the lower xattr");
+    };
+    assert_eq!(v, b"o");
+    let linked = ov.link(moved.inode, etc.inode, b"hosts3").unwrap();
+    let GetxattrReply::Value(v) = ov.xattr_get(linked.inode, b"user.lower", 5).unwrap()
+    else {
+        panic!("hard link lost the virtual xattr");
+    };
+    assert_eq!(v, b"guest");
+    ov.unlink(etc.inode, b"hosts2").unwrap();
+    let GetxattrReply::Value(v) = ov.xattr_get(linked.inode, b"user.lower", 5).unwrap()
+    else {
+        panic!("remaining link lost the virtual xattr");
+    };
+    assert_eq!(v, b"guest");
+    ov.sync_meta().unwrap();
+    drop(ov);
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let etc = root_lookup(&mut ov, b"etc").unwrap();
+    let linked = lookup(&mut ov, etc.inode, b"hosts3").unwrap();
+    let GetxattrReply::Value(v) = ov.xattr_get(linked.inode, b"user.lower", 5).unwrap()
+    else {
+        panic!("virtual xattr did not persist");
+    };
+    assert_eq!(v, b"guest");
+    drop(ov);
+    let _ = std::fs::remove_dir_all(vol);
+}
+
+#[test]
+fn long_directory_paths_work_through_overlay() {
+    let (vol, mut ov) = fixture();
+    let root = ov.root_id;
+    ov.rename(root, b"etc", root, b"etc-moved", 0).unwrap();
+    let (fe, _, _) = ov
+        .create(root, b"fill", 0o600, libc::O_RDWR as u32, 0, 0, 0)
+        .unwrap();
+    let big = vec![7u8; 60_000];
+    for i in 0..100u32 {
+        if ov
+            .xattr_set(fe.inode, format!("user.x{i}").as_bytes(), &big, 0)
+            .is_err()
+        {
+            break;
+        }
+    }
+    let mut parent = ov.root_id;
+    for i in 0..16 {
+        let name = vec![b'a' + (i % 20) as u8; 250];
+        let e = ov
+            .mkdir(parent, &name, 0o755, 0, 0, 0)
+            .unwrap_or_else(|err| panic!("mkdir depth {}: {:?}", i, err));
+        parent = e.inode;
+    }
+    let tail = vec![b'z'; 63];
+    let e = ov.mkdir(parent, &tail, 0o755, 0, 0, 0).unwrap();
+    let (f, _, _) = ov
+        .create(e.inode, b"f1", 0o600, libc::O_WRONLY as u32, 0, 0, 0)
+        .unwrap();
+    assert!(f.inode & OVL_BIT != 0);
+    let xname = {
+        let mut n = b"user.".to_vec();
+        n.extend(std::iter::repeat(b'n').take(MAX_XATTR_NAME - n.len()));
+        n
+    };
+    ov.xattr_set(f.inode, &xname, b"long", 0).unwrap();
+    ov.sync_meta().unwrap();
+    drop(ov);
+    let mut ov = Overlay::from_volume_dir(&vol).unwrap();
+    let mut parent = ov.root_id;
+    for i in 0..16 {
+        let name = vec![b'a' + (i % 20) as u8; 250];
+        parent = lookup(&mut ov, parent, &name).unwrap().inode;
+    }
+    let dir = lookup(&mut ov, parent, &tail).unwrap();
+    let file = lookup(&mut ov, dir.inode, b"f1").unwrap();
+    let GetxattrReply::Value(v) = ov.xattr_get(file.inode, &xname, 4).unwrap() else {
+        panic!("long-path xattr missing");
+    };
+    assert_eq!(v, b"long");
+    ov.unlink(dir.inode, b"f1").unwrap();
+    assert!(lookup(&mut ov, dir.inode, b"f1").is_err());
+    drop(ov);
     let _ = std::fs::remove_dir_all(vol);
 }
