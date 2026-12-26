@@ -1507,16 +1507,30 @@ func ensureRootUpper(volPath, templateRef string) error {
 		return fmt.Errorf("chmod root upper %s: %w", upper, err)
 	}
 	// Publish the stamp atomically: the VMM must never read a half-written
-	// template ref. 0644 matches .template and is readable by sandvmm's
-	// shared group; the upper itself stays group-writable for the FUSE
-	// daemon.
-	tmp := filepath.Join(upper, fmt.Sprintf(".stamp.tmp-%d", os.Getpid()))
-	if err := os.WriteFile(tmp, []byte(templateRef), 0o644); err != nil {
+	// template ref. CreateTemp opens O_EXCL with an unpredictable name, so a
+	// planted `.stamp.tmp-*` entry can never be followed or overwritten.
+	// 0644 matches .template and is readable by sandvmm's shared group; the
+	// upper itself stays group-writable for the FUSE daemon.
+	f, err := os.CreateTemp(upper, ".stamp.tmp-*")
+	if err != nil {
+		return fmt.Errorf("create root upper stamp temp: %w", err)
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		f.Close()
+		os.Remove(tmp)
+	}
+	if _, err := f.WriteString(templateRef); err != nil {
+		cleanup()
 		return fmt.Errorf("write root upper stamp: %w", err)
 	}
-	if err := os.Chmod(tmp, 0o644); err != nil {
-		os.Remove(tmp)
+	if err := f.Chmod(0o644); err != nil {
+		cleanup()
 		return fmt.Errorf("chmod root upper stamp: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("close root upper stamp: %w", err)
 	}
 	if err := os.Rename(tmp, stampPath); err != nil {
 		os.Remove(tmp)

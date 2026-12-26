@@ -607,10 +607,9 @@ capabilities Docker grants that Sandswap withholds — `CAP_NET_RAW`,
 `CAP_SETFCAP`, `CAP_SYS_CHROOT`, and the `CAP_SETPCAP`/`CAP_MKNOD` pair —
 are exactly the persistence and escape
 primitives a chrooted workload does not need. Basic `ping` does not require
-them: the warden sets `net.ipv4.ping_group_range="0 0"` so gid 0 can use
-ICMP/ICMPv6 echo datagrams without `CAP_NET_RAW`; raw sockets, spoofing and
-sniffing remain unavailable, and the guest→host controls below still drop
-ICMP to host addresses.
+them: the warden permits unprivileged ICMP echo datagrams for gid 0 without
+granting raw sockets; raw sockets, spoofing and sniffing remain unavailable,
+and the guest→host controls below still drop ICMP to host addresses.
 
 #### 5.1.3 The warden as a target
 

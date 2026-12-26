@@ -1433,7 +1433,10 @@ fn cow_commit_run_chunking_and_worker_sync_roundtrip() {
             })
             .collect();
         store.bulk_load_meta_for_test(entries).unwrap();
-        assert!(store.dirty.borrow().len() >= 512);
+        assert!(
+            store.dirty.borrow().len() * COW_PAGE_SIZE > COW_COMMIT_RUN_BYTES,
+            "fixture must span more than one commit run"
+        );
         store.sync_meta().unwrap();
     }
     let mut store = open_at(&dir);
@@ -2654,4 +2657,210 @@ mod security_tests {
         }
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+#[test]
+fn long_metadata_keys_and_prefix_rename_stay_within_page_capacity() {
+    let dir = tmpdir("long-keys");
+    let base = {
+        let mut p = b"d".to_vec();
+        let mut i = 0usize;
+        while p.len() < 4068 {
+            p.push(b'/');
+            let n = if i % 2 == 0 { 200 } else { 100 };
+            p.extend(std::iter::repeat(b'a' + (i % 20) as u8).take(n));
+            i += 1;
+        }
+        p.truncate(4068);
+        p
+    };
+    let mut keys = Vec::new();
+    for i in 0..128u32 {
+        let mut k = base.clone();
+        k.extend_from_slice(format!("/f{i:04}").as_bytes());
+        assert!(k.len() <= MAX_PATH_LEN);
+        keys.push(k);
+    }
+    {
+        let mut store = open_at(&dir);
+        let entries: Vec<(Vec<u8>, MetaFields)> = keys
+            .iter()
+            .map(|k| {
+                (
+                    k.clone(),
+                    MetaFields {
+                        uid: Some(1000),
+                        gid: Some(1000),
+                        mode: Some(0o644),
+                        redirect: None,
+                    },
+                )
+            })
+            .collect();
+        store.bulk_load_meta_for_test(entries).unwrap();
+        let xname = {
+            let mut n = b"user.".to_vec();
+            n.extend(std::iter::repeat(b'n').take(MAX_XATTR_NAME - n.len()));
+            n
+        };
+        for k in keys.iter().take(8) {
+            store
+                .update_xattr(k, XattrOp::Set(xname.clone(), vec![0x5A; 32]))
+                .unwrap();
+        }
+        store.sync_meta().unwrap();
+        store.check_tree_invariants(CowTree::Meta).unwrap();
+        store.check_tree_invariants(CowTree::Xattr).unwrap();
+        store.verify_accounting().unwrap();
+        store.rename_prefix(b"d", b"renamed-long-target").unwrap();
+        store.sync_meta().unwrap();
+        store.check_tree_invariants(CowTree::Meta).unwrap();
+        store.check_tree_invariants(CowTree::Xattr).unwrap();
+        store.verify_accounting().unwrap();
+        for k in &keys {
+            let mut nk = b"renamed-long-target".to_vec();
+            nk.extend_from_slice(&k[b"d".len()..]);
+            assert!(nk.len() <= MAX_PATH_LEN);
+            assert!(store.get_meta(k).unwrap().is_none());
+            assert_eq!(store.get_meta(&nk).unwrap().unwrap().mode, Some(0o644));
+        }
+        for k in keys.iter().take(8) {
+            let mut nk = b"renamed-long-target".to_vec();
+            nk.extend_from_slice(&k[b"d".len()..]);
+            assert_eq!(
+                store.get_xattr(&nk, &xname).unwrap().unwrap(),
+                vec![0x5A; 32]
+            );
+        }
+        store.compact().unwrap();
+        store.sync_meta().unwrap();
+    }
+    let mut store = open_at(&dir);
+    store.check_tree_invariants(CowTree::Meta).unwrap();
+    store.check_tree_invariants(CowTree::Xattr).unwrap();
+    store.verify_accounting().unwrap();
+    let last = {
+        let mut k = b"renamed-long-target".to_vec();
+        k.extend_from_slice(&keys[127][b"d".len()..]);
+        k
+    };
+    assert!(store.get_meta(&last).unwrap().is_some());
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hardlink_internal_xattr_counts_toward_the_global_budget() {
+    let dir = tmpdir("hardlink-budget");
+    let mut store = open_at(&dir);
+    store
+        .update_meta_fields(b"a", |f| f.mode = Some(0o600))
+        .unwrap();
+    let value = vec![0xABu8; 60_000];
+    store
+        .update_xattr(b"a", XattrOp::Set(HARDLINK_XATTR.to_vec(), value.clone()))
+        .unwrap();
+    assert_eq!(
+        store.live_xattr_bytes(),
+        (HARDLINK_XATTR.len() + value.len() + 8) as u64
+    );
+    store.verify_accounting().unwrap();
+    let mut hit = false;
+    for i in 0..100u32 {
+        match store.update_xattr(
+            b"b",
+            XattrOp::Set(format!("user.k{i}").into_bytes(), vec![1u8; 60_000]),
+        ) {
+            Ok(()) => {}
+            Err(e) => {
+                assert_eq!(e.raw_os_error(), Some(libc::ENOSPC));
+                hit = true;
+                break;
+            }
+        }
+    }
+    assert!(hit, "the aggregate xattr budget must include internal hard-link metadata");
+    store.verify_accounting().unwrap();
+    store.remove_exact(b"a").unwrap();
+    store.verify_accounting().unwrap();
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow_decoders_never_panic_on_arbitrary_bytes() {
+    let mut state: u64 = 0x51a7_9c31_d2e4_f607;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as u8
+    };
+    for len in [0usize, 1, 13, 14, 63, 64, 512, COW_PAGE_SIZE] {
+        for _ in 0..64 {
+            let mut buf: Vec<u8> = (0..len).map(|_| next()).collect();
+            if len >= 8 {
+                buf[..4].copy_from_slice(COW_PAGE_MAGIC);
+                if len >= 16 {
+                    buf[4] = (next() % 8) + 1;
+                    buf[5] = next() % 4;
+                    buf[12..16].copy_from_slice(&(next() as u32).to_le_bytes());
+                }
+            }
+            if len >= COW_HDR_LEN {
+                let _ = decode_cow_header(&buf[..COW_HDR_LEN], len as u64);
+            }
+            if len == COW_PAGE_SIZE {
+                let _ = decode_cow_page(&buf);
+            }
+            let _ = decode_override_meta(&buf);
+            let _ = decode_hardlink_paths(&buf);
+            if let Ok(val) = CowXattrVal::decode(&buf) {
+                let _ = val.encode();
+            }
+            let _ = valid_meta_path(&buf);
+            let _ = valid_meta_xattr_name(&buf);
+            let _ = valid_redirect_target(&buf);
+        }
+    }
+}
+
+#[test]
+fn mixed_long_and_short_keys_split_by_byte_size() {
+    let dir = tmpdir("mixed-split");
+    let mut store = open_at(&dir);
+    for i in 0..40u32 {
+        store
+            .update_meta_fields(format!("lq-short-{i:03}").as_bytes(), |f| {
+                f.mode = Some(0o600)
+            })
+            .unwrap();
+    }
+    let mut key = b"lp".to_vec();
+    store
+        .update_meta_fields(&key, |f| f.mode = Some(0o755))
+        .unwrap();
+    for i in 0..16 {
+        key.push(b'/');
+        key.extend(std::iter::repeat(b'a' + (i % 20) as u8).take(250));
+        store
+            .update_meta_fields(&key, |f| f.mode = Some(0o755))
+            .unwrap();
+        store
+            .update_meta_fields(format!("lq-mid-{i:02}").as_bytes(), |f| {
+                f.mode = Some(0o644)
+            })
+            .unwrap();
+    }
+    store.sync_meta().unwrap();
+    store.check_tree_invariants(CowTree::Meta).unwrap();
+    store.verify_accounting().unwrap();
+    let fd = store.get_meta(&key).unwrap().unwrap();
+    assert_eq!(fd.mode, Some(0o755));
+    store.remove_exact(&key).unwrap();
+    store.compact().unwrap();
+    store.check_tree_invariants(CowTree::Meta).unwrap();
+    store.verify_accounting().unwrap();
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }

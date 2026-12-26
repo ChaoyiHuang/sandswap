@@ -884,6 +884,8 @@ impl Default for BackendFsConfig {
 unsafe impl ByteValued for VirtioFsConfig {}
 
 enum ServerType {
+    // Kept for the snapshot tests; production writable devices use SandswapFs.
+    #[allow(dead_code)]
     PassthroughFs(Server<PassthroughFs>),
     PassthroughFsRo(Server<PassthroughFsRo>),
     /// Writable volumes use the Sandswap router: flat/overlay pass through;

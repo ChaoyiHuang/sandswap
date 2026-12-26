@@ -20,7 +20,9 @@ use std::thread::JoinHandle;
 type CowMap<K, V> = HashMap<K, V>;
 type CowSet<K> = HashSet<K>;
 
-pub(super) const COW_PAGE_SIZE: usize = 8 * 1024;
+// 16 KiB keeps a full-width path-plus-xattr key (<= 4352 bytes) from collapsing
+// internal-node fanout to one or two entries, so every split stays balanced.
+pub(super) const COW_PAGE_SIZE: usize = 16 * 1024;
 const COW_PAGE_HDR: usize = 24;
 const COW_PAGE_PAYLOAD: usize = COW_PAGE_SIZE - COW_PAGE_HDR;
 const COW_HDR_LEN: usize = 64;
@@ -31,16 +33,19 @@ const COW_BITMAP_BYTES: usize = COW_BITMAP_MAX_PAGES / 8;
 const COW_BITMAP_A_OFF: u64 = 8192;
 const COW_BITMAP_B_OFF: u64 = 8192 + COW_BITMAP_BYTES as u64;
 const COW_DATA_START: u64 = COW_BITMAP_B_OFF + COW_BITMAP_BYTES as u64;
-pub(super) const COW_MAGIC: &[u8; 8] = b"SSWCOWB7";
-pub(super) const COW_FORMAT_VERSION: u32 = 7;
+// Magic identifies the store family and stays stable; the version field
+// identifies the layout revision and changes only when the layout does.
+pub(super) const COW_MAGIC: &[u8; 8] = b"SSWCOWMD";
+pub(super) const COW_FORMAT_VERSION: u32 = 1;
 const COW_PAGE_MAGIC: &[u8; 4] = b"SSWC";
 // Group-commit budgets: mutations stay in memory and are committed by the
 // background writer; only a hard memory budget applies backpressure.
 const COW_DIRTY_SOFT_BYTES: usize = 32 << 20;
 const COW_DIRTY_HARD_BYTES: usize = 64 << 20;
 const COW_FLUSH_OPS: usize = 65_536;
-const COW_RAW_CACHE_PAGES: usize = 8_192; // 64 MiB of 8 KiB raw pages
+const COW_RAW_CACHE_PAGES: usize = 4_096; // 64 MiB of raw pages
 const COW_PATH_CACHE_ENTRIES: usize = 16_384;
+const COW_PATH_CACHE_BYTES: usize = 8 << 20;
 const COW_PAGE_META_LEAF: u8 = 1;
 const COW_PAGE_META_INTERNAL: u8 = 2;
 const COW_PAGE_XATTR_LEAF: u8 = 3;
@@ -219,6 +224,7 @@ impl CowRawCache {
 struct CowPathCache {
     map: CowMap<Vec<u8>, Option<MetaFields>>,
     order: VecDeque<Vec<u8>>,
+    bytes: usize,
 }
 
 impl CowPathCache {
@@ -226,7 +232,17 @@ impl CowPathCache {
         Self {
             map: CowMap::with_capacity_and_hasher(COW_PATH_CACHE_ENTRIES, Default::default()),
             order: VecDeque::new(),
+            bytes: 0,
         }
+    }
+
+    fn entry_size(key: &[u8], value: &Option<MetaFields>) -> usize {
+        key.len()
+            + value
+                .as_ref()
+                .and_then(|m| m.redirect.as_ref())
+                .map_or(0, |r| r.len())
+            + 48
     }
 
     fn get(&self, key: &[u8]) -> Option<Option<MetaFields>> {
@@ -234,27 +250,45 @@ impl CowPathCache {
     }
 
     fn insert(&mut self, key: Vec<u8>, value: Option<MetaFields>) {
-        if self.map.contains_key(&key) {
+        if let Some(old) = self.map.get(&key) {
+            let old_size = Self::entry_size(&key, old);
+            self.bytes = self.bytes.saturating_sub(old_size);
+            let size = Self::entry_size(&key, &value);
+            self.bytes = self.bytes.saturating_add(size);
             self.map.insert(key, value);
             return;
         }
-        while self.map.len() >= COW_PATH_CACHE_ENTRIES {
+        let size = Self::entry_size(&key, &value);
+        while !self.map.is_empty()
+            && (self.map.len() >= COW_PATH_CACHE_ENTRIES
+                || self.bytes.saturating_add(size) > COW_PATH_CACHE_BYTES)
+        {
             let Some(old) = self.order.pop_front() else {
                 break;
             };
-            self.map.remove(&old);
+            if let Some(removed) = self.map.remove(&old) {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(Self::entry_size(&old, &removed));
+            }
         }
+        self.bytes = self.bytes.saturating_add(size);
         self.order.push_back(key.clone());
         self.map.insert(key, value);
     }
 
     fn remove(&mut self, key: &[u8]) {
-        self.map.remove(key);
+        if let Some(old) = self.map.remove(key) {
+            self.bytes = self
+                .bytes
+                .saturating_sub(Self::entry_size(key, &old));
+        }
     }
 
     fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
+        self.bytes = 0;
     }
 }
 
@@ -871,6 +905,29 @@ fn cow_page_fits(page: &CowPage) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+fn split_index_by_bytes<K, V>(
+    entries: &[(K, V)],
+    size: impl Fn(&K, &V) -> usize,
+) -> io::Result<usize> {
+    let cap = COW_PAGE_SIZE - COW_PAGE_HDR;
+    let sizes: Vec<usize> = entries.iter().map(|(k, v)| size(k, v)).collect();
+    let total: usize = sizes.iter().sum();
+    let mut left = 0usize;
+    let mut best: Option<(usize, usize)> = None;
+    for mid in 1..entries.len() {
+        left += sizes[mid - 1];
+        let right = total.saturating_sub(left);
+        if left <= cap && right <= cap {
+            let diff = left.abs_diff(right);
+            if best.map_or(true, |(d, _)| diff < d) {
+                best = Some((diff, mid));
+            }
+        }
+    }
+    best.map(|(_, mid)| mid)
+        .ok_or_else(|| invalid_meta("COW page entries cannot be split across two pages"))
 }
 
 fn encode_cow_page(page: &CowPage) -> io::Result<Vec<u8>> {
@@ -2845,6 +2902,9 @@ impl CowMetaStore {
                 1 => true,
                 _ => return Err(invalid_meta("invalid COW metadata overflow flag")),
             };
+            if len as usize > MAX_META_RAW_BYTES {
+                return Err(invalid_meta("COW metadata entry exceeds its cap"));
+            }
             let data = self.read_blob_value(first, len, crc, contiguous)?;
             return Ok((*data).clone());
         }
@@ -3034,7 +3094,7 @@ impl CowMetaStore {
                 let CowPage::Leaf { mut entries, .. } = candidate else {
                     unreachable!()
                 };
-                let mid = entries.len() / 2;
+                let mid = split_index_by_bytes(&entries, |k, v| 8 + k.len() + v.len())?;
                 let right_entries = entries.split_off(mid);
                 let left_entries = entries;
                 let left_first = left_entries[0].0.clone();
@@ -3083,7 +3143,7 @@ impl CowMetaStore {
                 let CowPage::Internal { mut children, .. } = candidate else {
                     unreachable!()
                 };
-                let mid = children.len() / 2;
+                let mid = split_index_by_bytes(&children, |k, _| 8 + k.len())?;
                 let right_children = children.split_off(mid);
                 let left_children = children;
                 let left_first = left_children[0].0.clone();
@@ -3393,7 +3453,7 @@ impl CowMetaStore {
         tree: CowTree,
         children: Vec<(Vec<u8>, u32)>,
     ) -> io::Result<Vec<(Vec<u8>, u32)>> {
-        let mut out = Vec::new();
+        let mut groups: Vec<Vec<(Vec<u8>, u32)>> = Vec::new();
         let mut group: Vec<(Vec<u8>, u32)> = Vec::new();
         let mut bytes = COW_PAGE_HDR;
         for child in children {
@@ -3407,19 +3467,24 @@ impl CowMetaStore {
             if !group.is_empty()
                 && (bytes + entry_len > COW_PAGE_SIZE || group.len() >= u16::MAX as usize)
             {
-                let first = group[0].0.clone();
-                let internal = CowPage::Internal {
-                    tree,
-                    children: std::mem::take(&mut group),
-                };
-                let id = self.write_new_page(internal)?;
-                out.push((first, id));
+                groups.push(std::mem::take(&mut group));
                 bytes = COW_PAGE_HDR;
             }
             bytes += entry_len;
             group.push(child);
         }
         if !group.is_empty() {
+            groups.push(group);
+        }
+        // Never leave a trailing one-child internal node: move a child from
+        // the previous page (two entries always fit a page).
+        let n = groups.len();
+        if n >= 2 && groups[n - 1].len() == 1 && groups[n - 2].len() >= 2 {
+            let moved = groups[n - 2].pop().unwrap();
+            groups[n - 1].insert(0, moved);
+        }
+        let mut out = Vec::with_capacity(groups.len());
+        for group in groups {
             let first = group[0].0.clone();
             let internal = CowPage::Internal {
                 tree,
@@ -4044,7 +4109,6 @@ impl CowMetaStore {
         self.persist_header()
     }
 
-    #[cfg(test)]
     pub(super) fn update_xattr(&mut self, rel: &[u8], op: XattrOp) -> io::Result<()> {
         self.with_internal_tx(|s| s.update_xattr_inner(rel, op))
     }
@@ -4125,9 +4189,10 @@ impl CowMetaStore {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
         let state = self.xattr_state_uncached(rel, &name)?;
-        let internal = is_internal_xattr_name(&name);
-        let old_entry = if internal { 0 } else { old_entry_bytes(state, &name) };
-        let new_entry = if internal { 0 } else { op.new_entry_bytes() };
+        // Internal hard-link bookkeeping is stored as xattrs too; counting it
+        // against the same byte budget bounds its replicated blob storage.
+        let old_entry = old_entry_bytes(state, &name);
+        let new_entry = op.new_entry_bytes();
         let new_xb = self
             .header
             .xattr_bytes
@@ -4246,9 +4311,6 @@ impl CowMetaStore {
             let name = &key[lo.len()..];
             if !valid_meta_xattr_name(name) {
                 return Err(invalid_meta("invalid COW xattr key"));
-            }
-            if is_internal_xattr_name(name) {
-                continue;
             }
             let val = CowXattrVal::decode(&raw)?;
             let state = match &val {
@@ -4554,15 +4616,13 @@ impl CowMetaStore {
         for (key, raw) in entries {
             let val = CowXattrVal::decode(&raw)?;
             if let Some(name) = key.as_slice().strip_prefix(lo.as_slice()) {
-                if !is_internal_xattr_name(name) {
-                    removed_xb = removed_xb.saturating_add(old_entry_bytes(
-                        match &val {
-                            CowXattrVal::Masked => XattrState::Masked,
-                            _ => XattrState::Present(name.len() + val.value_len() + 8),
-                        },
-                        name,
-                    ) as u64);
-                }
+                removed_xb = removed_xb.saturating_add(old_entry_bytes(
+                    match &val {
+                        CowXattrVal::Masked => XattrState::Masked,
+                        _ => XattrState::Present(name.len() + val.value_len() + 8),
+                    },
+                    name,
+                ) as u64);
             }
             if let CowXattrVal::Blob {
                 first,
@@ -4639,15 +4699,13 @@ impl CowMetaStore {
             if !valid_meta_xattr_name(name) {
                 return Err(invalid_meta("invalid COW xattr key"));
             }
-            if !is_internal_xattr_name(name) {
-                removed_xb = removed_xb.saturating_add(old_entry_bytes(
-                    match &val {
-                        CowXattrVal::Masked => XattrState::Masked,
-                        _ => XattrState::Present(name.len() + val.value_len() + 8),
-                    },
-                    name,
-                ) as u64);
-            }
+            removed_xb = removed_xb.saturating_add(old_entry_bytes(
+                match &val {
+                    CowXattrVal::Masked => XattrState::Masked,
+                    _ => XattrState::Present(name.len() + val.value_len() + 8),
+                },
+                name,
+            ) as u64);
             if let CowXattrVal::Blob {
                 first,
                 len,
@@ -4921,42 +4979,7 @@ impl CowMetaStore {
             children.push((first, id));
         }
         while children.len() > 1 {
-            let mut parents: Vec<(Vec<u8>, u32)> = Vec::new();
-            let mut group: Vec<(Vec<u8>, u32)> = Vec::new();
-            let mut bytes = COW_PAGE_HDR;
-            for child in children {
-                if child.0.len() > MAX_PATH_LEN + MAX_XATTR_NAME + 1 {
-                    return Err(invalid_meta("COW separator key too large"));
-                }
-                let entry_len = 4 + child.0.len() + 4;
-                if entry_len + COW_PAGE_HDR > COW_PAGE_SIZE {
-                    return Err(invalid_meta("COW separator does not fit a page"));
-                }
-                if !group.is_empty()
-                    && (bytes + entry_len > COW_PAGE_SIZE || group.len() >= u16::MAX as usize)
-                {
-                    let first = group[0].0.clone();
-                    let internal = CowPage::Internal {
-                        tree,
-                        children: std::mem::take(&mut group),
-                    };
-                    let id = self.write_new_page(internal)?;
-                    parents.push((first, id));
-                    bytes = COW_PAGE_HDR;
-                }
-                bytes += entry_len;
-                group.push(child);
-            }
-            if !group.is_empty() {
-                let first = group[0].0.clone();
-                let internal = CowPage::Internal {
-                    tree,
-                    children: group,
-                };
-                let id = self.write_new_page(internal)?;
-                parents.push((first, id));
-            }
-            children = parents;
+            children = self.chunk_internal_children(tree, children)?;
         }
         Ok(Some(children[0].1))
     }
@@ -5094,9 +5117,6 @@ impl CowMetaStore {
                 return Err(invalid_meta("invalid COW xattr key"));
             }
             let val = CowXattrVal::decode(raw)?;
-            if is_internal_xattr_name(name) {
-                continue;
-            }
             let state = match &val {
                 CowXattrVal::Masked => XattrState::Masked,
                 _ => XattrState::Present(name.len() + val.value_len() + 8),

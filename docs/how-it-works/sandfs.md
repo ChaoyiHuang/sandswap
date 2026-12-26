@@ -79,32 +79,30 @@ each keeps its own private, persistent writable area.
 ### 1.3 overlay-rw — read-only shared base + per-SandFS writable upper
 
 `mode=overlay-rw` combines overlay's shared read-only base with a per-SandFS
-writable upper (`rootfs-upper/` plus its template stamp, created
-metadata-only). System-path writes stay in that upper, so OS package installs
-persist only in this SandFS while `/workspace` and `/home/agent` keep their
-overlay-mode binds. Execs use the Install profile, so `apt`/`dpkg` work;
-`save-template`/`freeze` are refused, and a template swap is workspace-only
-(`/workspace` survives; the writable upper and `/home/agent` are reset).
-Guest ownership/modes/xattrs are virtualized in the upper and shared across
-hard links; POSIX ACL xattr writes are refused because ACL enforcement is not
-enabled (permission checks remain uid/gid/mode-based). `flat` remains the
-template-build mode.
+writable upper created metadata-only. System-path writes stay in that upper,
+so OS package installs persist only in this SandFS while `/workspace` and
+`/home/agent` keep their overlay-mode binds. Execs use the Install profile, so
+`apt`/`dpkg` work; `save-template`/`freeze` are refused, and a template swap is
+workspace-only (`/workspace` survives; the writable upper and `/home/agent`
+are reset). Guest ownership/modes/xattrs are virtualized in the upper and
+shared across hard links; POSIX ACL xattr writes are refused because ACL
+enforcement is not enabled (permission checks remain uid/gid/mode-based).
+Because those attributes are virtual, guest-visible inode numbers derive from
+paths and timestamps come from the host file: inode numbers change on rename
+and differ across hard-link names, and ctime does not advance on metadata-only
+virtual changes; `/workspace` and `/home/agent` bypass the overlay and keep
+host filesystem semantics. `flat` remains the template-build mode.
 
 #### Writable upper metadata
 
-Overlay-rw keeps virtual owner, mode, xattrs, and renamed-directory origins in
-a per-SandFS `.sandswap-meta` copy-on-write B+tree over `rootfs-upper`; the
-template and its host files stay read-only and untouched. Metadata reads are
-cache-first, mutations commit in background batches, and guest sync or
-release flushes pending changes (release also compacts the store). Limits per
-SandFS are 524,288 live paths, 64 MiB encoded entries, and 4 MiB xattrs;
-over-limit changes return `ENOSPC`.
-
-If a create retry cannot verify the template stamp, it fails and leaves
-the upper intact. Sync failures block VM reuse. Activation fails if guest
-permissions cannot be verified. Restore the upper and metadata together
-from backup or reset the upper with an explicit template swap. A swap keeps
-`/workspace`. Reinstall packages and reapply system changes afterward.
+Overlay-rw keeps virtual ownership, modes, xattrs, and renamed-directory
+origins in a per-SandFS metadata store beside the writable upper; the template
+and its host files stay read-only. Metadata reads are cache-first, mutations
+commit in background batches, and guest sync or SandFS release persists
+pending changes. Store limits fail closed with `ENOSPC`. A failed or
+interrupted metadata update blocks VM reuse and activation fails closed;
+recovery is in
+[Troubleshooting](../operations/troubleshooting.md#3-crash-recovery-expectations).
 
 ## 2. What persists where
 
