@@ -15,8 +15,8 @@ with no per-agent RAM snapshot to write, store, or fault back in between calls.
   Claude Code wires in with one `.mcp.json` — its whole coding loop
   runs inside a tinyVM.
 - **Free for everyone under US$1B revenue** — production included, forever.
-  Giants make a one-time donation for a production grant(exceptions may apply— ask).
-  Apache-2.0 from 2028-11-30. [Why](#bsl--donation--community)
+  Giants make a one-time donation for a production grant (exceptions may apply
+   —  ask). Apache-2.0 from 2028-11-30. [Why](#bsl--donation--community)
 - **Paper:** [arXiv:2612.29884](https://arxiv.org/abs/2612.29884) ·
   **Community:** [Discord](https://discord.gg/STkNKJ5m65)
 
@@ -54,7 +54,8 @@ AI agents ──HTTP/MCP──► gateway ──gRPC stream──► sandlot (no
 
 In bare-metal KVM benchmarks, a single tinyVM can be reused ideally up to
 183 times per second, one tinyVM rotates across 50–100 agents or more —
-cutting sandbox cost by 50–100x.(Density ratio, not a measured bill comparison.)
+cutting sandbox cost by 50–100x (CPU/Memory density ratio, not a measured bill
+comparison).
 
 An agent's reasoning takes seconds while commands run in milliseconds
 ([measured on a real Claude Code
