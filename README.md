@@ -3,7 +3,8 @@
 **Swap the disk, not the VM.** Sandswap pools stateless, hardware-isolated
 tinyVMs and hot-swaps each agent's filesystem (SandFS) in only for the
 execution window — so one tinyVM rotates across 50–100 agents per second,
-with no per-agent RAM snapshot to write, store, or fault back in between calls.
+with no per-agent RAM snapshot to write, store, resume, or fault back in
+between calls.
 
 <div align="center">
   <b>183x TinyVM Reuse per Second · AI Agent Rotation ~6 ms<br/>
