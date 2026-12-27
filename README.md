@@ -14,9 +14,10 @@ with no per-agent RAM snapshot to write, store, or fault back in between calls.
 - **No SDK, no code changes.** Agents can connect over MCP or HTTPS.
   Claude Code wires in with one `.mcp.json` — its whole coding loop
   runs inside a tinyVM.
-- **Free for everyone under US$1B revenue** — production included, forever.
-  Giants make a one-time donation for a production grant (exceptions may apply
-   —  ask). Apache-2.0 from 2028-11-30. [Why](#bsl--donation--community)
+- **Free for everyone under US$1B revenue** — production included, forever.<br/>
+  **US$1B or more?** Internal non-production use is still free; a production
+  grant takes a one-time donation (exceptions may apply — ask).<br/>
+  Apache-2.0 from 2028-11-30. [Why](#bsl--donation--community)
 - **Paper:** [arXiv:2612.29884](https://arxiv.org/abs/2612.29884) ·
   **Community:** [Discord](https://discord.gg/STkNKJ5m65)
 
