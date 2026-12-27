@@ -38,7 +38,8 @@ for AI Agents:
   (\~3.1 ms), scrubbing state for the next agent.
 - ⚡ **4-layer strict isolation**: A custom-hardened guest kernel, PID 1
   warden, purpose-built sandvmm, and host defenses enforce 4-layer
-  isolation. See the [threat model and isolation design](docs/how-it-works/index.md).
+  isolation. See the [threat model](docs/how-it-works/threat-model.md) and
+  [isolation design](docs/how-it-works/isolation-and-swap.md).
 
 
 ```
