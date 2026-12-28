@@ -1,7 +1,7 @@
 # Sandswap
 
-**Swap the disk, not the VM** — compute-disk decoupled tinyVM sandboxes for
-AI agents. Sandswap pools hardware-isolated tinyVMs as pure compute; each
+**Swap the disk, not the VM — compute-disk decoupled tinyVM sandboxes for
+AI agents.** Sandswap pools hardware-isolated tinyVMs as pure compute; each
 agent's root filesystem (SandFS) is hot-swapped in via virtio-fs for its
 tool calls and swapped out asynchronously once idle — so one tinyVM rotates
 across 50–100 agents per second, with no per-agent RAM snapshot to write,
