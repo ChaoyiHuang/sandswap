@@ -2,51 +2,41 @@
 
 | Field | Value |
 |---|---|
-| Status | Proposed |
+| Status | Implemented (v1) |
 | Owners | Sandswap maintainers |
-| Related | [Issue #104](https://github.com/ChaoyiHuang/sandswap/issues/104) · [PR #105](https://github.com/ChaoyiHuang/sandswap/pull/105) · [v1 review](https://github.com/ChaoyiHuang/sandswap/pull/105#issuecomment-7642042823) |
+| Related | [Original request](https://github.com/ChaoyiHuang/sandswap/issues/104) · [Feature issue](https://github.com/ChaoyiHuang/sandswap/issues/107) · [SEP review](https://github.com/ChaoyiHuang/sandswap/pull/105#pullrequestreview-6512216114) |
 
 ## 1. Summary
 
-An agent can create a SandFS from a shared Ubuntu template, install `jq`
-with `apt`, and use it after moving to a different tinyVM. When the operator
-changes the template, **only `/workspace` survives**. The agent starts with a
-clean root and home on the new template.
+**A package installed on an `overlay-rw` SandFS survives a VM switch, but
+only `/workspace` survives a template attach or swap, even with the same
+ref.** For example, an agent can install `jq` on a shared Ubuntu base and
+use it on another node. After a template swap it keeps its project files
+and has to reinstall `jq` unless the template already includes it.
 
-This Sandswap Enhancement Proposal (SEP) adds an opt-in volume mode,
-`overlay-rw`, for shared storage. The host builds the same read-only
-OverlayFS view as [`overlay`](../docs/how-it-works/sandfs.md). The virtio-fs
-server merges that single **lower** with a private writable **upper**.
-The guest sees the result as its **merged root**. The two writable binds
-for workspace and home stay separate. Existing `flat` and `overlay`
-volumes keep their behavior and defaults.
+This SEP records the v1 behavior on `main`. The host mounts the existing
+read-only OverlayFS template as one lower. The virtio-fs server merges
+that view with one private writable upper. Workspace and home are separate
+writable binds. See [SandFS §1.3](https://github.com/ChaoyiHuang/sandswap/blob/main/docs/how-it-works/sandfs.md#13-overlay-rw--read-only-shared-base--per-sandfs-writable-upper).
 
 ## 2. Motivation and scope
 
-`flat` supports OS package installation but materializes a root per SandFS.
-At fleet scale that costs storage and creates writeback pressure, as seen in
-the [bare-metal load benchmark](../docs/benchmark/baremetal-load.md).
-`overlay` shares the template cheaply but returns `EROFS` on writes to
-system paths. Agents need both properties on NFS, JuiceFS, CephFS and
-similar shared filesystems.
+`flat` materializes a root per SandFS. Read-only `overlay` shares the base
+but rejects system writes with `EROFS`. With `overlay-rw`, creation from a
+cached template writes only the volume layout and metadata. A cache miss
+can still fetch and unpack the shared base. Each volume pays for its own
+changes, including whole files copied up on first write.
 
-V1 targets fast creation from a cached template, per-instance package
-installation and space proportional to the changes. A template cache miss
-may still fetch and extract the shared base once. No step requires a
-writable host OverlayFS, reflink, snapshot, host xattr support, guest kernel
-change or device hotplug.
-
-Standard OCI images continue through [`template-tool import`](../docs/building/templates.md),
-which resolves image whiteouts and opaque directories offline. There is no
-runtime OCI layer stack, new template format, delta export, `freeze` or
-`save-template` for this mode. Use the existing flat build workflow to
-publish a reusable environment. Full POSIX ACLs, arbitrary xattrs, file
-capabilities, SELinux labels and new device nodes are outside v1.
+[Template import](../docs/building/templates.md) resolves OCI whiteouts
+and opaque directories offline. The existing overlay template store serves
+both modes. V1 has no runtime OCI stack, incremental export or capture.
+Use `flat` to build and publish a reusable template. The writable root needs
+neither a writable host OverlayFS mount nor a guest kernel change.
 
 ## 3. User-visible contract
 
-The examples describe the proposed API. An operator enables the mode at
-deployment level. A caller then opts in per SandFS with a required template.
+The [human API](https://github.com/ChaoyiHuang/sandswap/blob/main/docs/reference/human-api.md) requires a mode and template.
+Create each writable overlay explicitly. There is no deployment switch.
 
 ```http
 POST /human/sandfs
@@ -55,22 +45,17 @@ Content-Type: application/json
 {"agent_id":"agent-123","mode":"overlay-rw","template":"ubuntu:24.04"}
 ```
 
-| Guest path | Storage | VM switch, cold remount or migration | Change of template |
+| Guest path | Storage | VM switch, cold remount or migration | Attach or swap, including same ref |
 |---|---|---|---|
-| System files such as `/usr`, `/etc`, `/var` | Shared lower and private `rootfs-upper/` | Keep changes | Discard changes |
-| `/workspace` | Writable bind of `workspace/` | Keep | Keep |
-| `/home/agent` | Writable bind of `home/` | Keep | Reset |
+| System paths such as `/usr`, `/etc`, `/var` | Shared lower and private upper | Keep changes | Discard changes |
+| `/workspace` | Bind of `workspace/` | Keep | Keep |
+| `/home/agent` | Bind of `home/` | Keep | Reset |
 | `/tmp` | Guest tmpfs | Fresh on mount | Fresh on mount |
 
-The gateway derives the Install profile from the record. The existing
-`InstallPackages` field selects the same ten ambient guest capabilities as
-`flat`, with the same seccomp deny list and `NO_NEW_PRIVS`. Agents cannot
-request privileges independently. System packages and language tools in
-home disappear on a template change. Files deliberately stored under
-`/workspace`, including project-local dependencies, follow workspace policy.
-
-Use the existing [template lifecycle](../docs/reference/human-api.md) endpoints.
-For example, an operator can request a change in one call.
+The gateway derives the exec profile from the SandFS mode. The wire flag
+`install_packages` selects the same ten ambient guest capabilities as `flat`,
+with the same seccomp deny list and `NO_NEW_PRIVS`. Read-only `overlay` uses
+the strict profile. Agents cannot request the install profile independently.
 
 ```http
 POST /human/sandfs/{id}/swap-template
@@ -79,268 +64,276 @@ Content-Type: application/json
 {"template_ref":"ubuntu:next","home":"reset"}
 ```
 
-- `detach-template` drains execution and file operations. Detach alone
-  does not erase data. `attach-template` applies the change while detached.
-  `swap-template` combines these steps.
-- For `overlay-rw`, omitted `home` means `reset`. Reject `keep` and `archive`
-  before starting a drain. Always enforce the policy again in provisioning.
-  A retry against an already committed, matching ref must be idempotent.
-- For existing `overlay`, `home=reset` already provides workspace-only
-  retention. Its default stays `keep`, and `archive` remains available.
-- Refuse capture with explicit errors. Reuse `SANDFS_FREEZE_FLAT_ONLY`
-  for freeze and return a mode-specific error for save before asking for a
-  freeze that cannot succeed. Preserve the existing authorization checks.
-- Refuse deletion of a referenced template with `TEMPLATE_IN_USE`.
-  Volume deletion removes all private storage, including the upper.
+- `detach-template` drains execution and file operations without wiping
+  private data. `attach-template` resets the detached volume as described
+  in §4.5. `swap-template` combines both steps. Home installs disappear,
+  including language tools. Dependencies under `/workspace` survive.
+- Omitted `home` means `reset`. The gateway rejects `keep` and `archive`
+  with HTTP 400 before draining. Provisioning also enforces reset. Ordinary
+  `overlay` still defaults to `keep` and supports `archive` and `reset`.
+- `freeze` returns `409 SANDFS_FREEZE_UNSUPPORTED`. The code
+  `SANDFS_FREEZE_FLAT_ONLY` applies to read-only `overlay`. `save-template`
+  returns a mode-specific 409 before checking whether the volume is frozen.
+- Template deletion checks gateway references and the provisioner's on-disk
+  scan, including detached volumes (`TEMPLATE_IN_USE`). Missing layers after
+  forced removal block cold activation. Deleting the SandFS removes all
+  private storage, including workspace.
 
 ## 4. Design
 
 ### 4.1 Storage and mount layout
 
 ```text
-Shared volume                            FUSE view             Guest
-<VolRoot>/<volume>/                      <alias>/
-  rootfs/          host RO lower  ─┐
-  rootfs-upper/    private delta  ─┴───► rootfs/       ─────► /mnt/rootfs
-    .sandswap-meta version, ref, overrides and internal markers
-    .work/         copy-up staging
-  workspace/      ─────────────────────► workspace/    ─────► /workspace
-  home/           ─────────────────────► home/         ─────► /home/agent
-  .template        current template ref
-  .sandfs-id       volume identity, epoch and mode
+<VolRoot>/<volume>/
+  rootfs/         host read-only OverlayFS lower  ┐
+  rootfs-upper/   private changes and metadata    ┴─ <alias>/rootfs
+  workspace/      writable bind                     <alias>/workspace
+  home/           writable bind                     <alias>/home
+  .template       installed template ref
+  .sandfs-id      signed volume identity, epoch and mode
 ```
 
-The provisioner reuses the overlay layout and creates `rootfs-upper/`
-with the volume's setgid group access. It stamps the volume with
-`mode=overlay-rw` and initializes the upper for the selected ref. A template
-still uses the existing `overlay` ref and layer store. Apply
-[`provision.quota_stamp_cmd`](../docs/operations/configuration/sandlot.md)
-on creation as for other volumes. The storage backend enforces quotas.
-Report volume statistics through `statfs` and propagate storage errors
-without a per-instance byte counter or tree scan.
+The upper contains a separate template stamp, a bounded copy-on-write
+(COW) metadata store and private markers. The guest sees only the three
+routed directories above. The router hides control entries from lookup and
+readdir and refuses mutations of the volume root.
 
-### 4.2 Cold attach, reuse and migration
+The merged root returns fixed synthetic `statfs` values. They reveal
+neither backing capacity nor volume usage. The storage backend enforces quotas via
+[`provision.quota_stamp_cmd`](../docs/operations/configuration/sandlot.md).
+Storage errors such as `ENOSPC` propagate to the guest.
 
-1. On both exec and file-operation paths, sandlot validates the record,
-   volume identity, epoch, path and required template. Call `MountOverlay`
-   to ensure the kernel read-only lower at `<volume>/rootfs`. Reuse the
-   existing stale-mount recovery and reaper on each node.
-2. After releasing the previous tenant, send `OP_SET_FS_OVERLAY` on the
-   permanent virtio-fs device. The VMM opens the host lower directly and
-   prepares the upper. Require agreement between the selected lower,
-   `.template` and upper stamp. A missing lower mount or an inconsistent
-   generation fails activation.
-3. The router publishes a synthetic `<alias>/rootfs` for the merged view.
-   Only `workspace` and `home` go to passthrough under the alias. The raw
-   lower, upper and volume control files have no guest-visible path.
-4. The warden binds the merged root read-write and then binds workspace
-   and home from their own directories. A warm command reuses the mount
-   without another activation.
-5. On switch-out, use the existing identity-bound teardown and revoke the
-   export. A migration must release the previous writer before another node
-   opens the same upper and reconstructs its local read-only lower.
+### 4.2 Activation, reuse and migration
+
+1. Sandlot validates identity, epoch and path. It checks the mount record's
+   `(mode, template_ref)` pair. A flat mount carries no ref. Both overlay
+   modes require one. Synchronous exec, background exec and mount-only file
+   operations use the same cold path to prepare the node-local lower.
+2. After tenant teardown on the node, sandlot requests the writable export.
+   The VMM prepares it **before taking the filter lock**. It verifies that
+   `rootfs/` is a kernel-mounted read-only OverlayFS and that `.template`
+   matches the upper stamp. A missing or invalid lower, missing upper,
+   mismatched stamp, unresolved guard or invalid metadata header leaves
+   the previous export intact and fails the request.
+3. Under the lock, the VMM checks cancellation and outstanding handles and
+   inode references across both routed and overlay namespaces. Live references
+   block reuse. It revokes the old tenant and publishes the backend, allow-list
+   and alias together. A cancelled or failed update cannot go live later.
+   Failure once revocation starts retires the VM.
+4. The warden binds the merged root read-write and binds workspace and home
+   separately. Warm commands reuse the mount. Migration releases the old
+   writer before another node mounts its lower and opens the shared upper.
 
 ### 4.3 Control plane and protocol
 
-| Component | Required change |
-|---|---|
-| Gateway and sandctl | Accept the new volume mode on create, validate the template and gate, and describe retention on attach and swap. Keep template commands on existing formats. |
-| Identity and handlers | Extend record validation, `AllowsPackageInstall`, lifecycle checks and template-use counts in memory and etcd. Keep `MountTemplateRef` for non-flat records. |
-| Provisioner | Reuse overlay template lookup, verify stamped ownership before a reset and count both volume modes in `scanTemplateInUse`. Preserve ref-file identity checks. |
-| sandlot exec | Extend `validateVolumeMode`. Use the same lower preparation and router activation for mount-only and mount-and-exec. |
-| sandvmm and virtiofsd | Add the raw operation, two-layer backend and routing under the existing filter. |
-| warden | Validate the mode on both mount requests, retain the authenticated mode field and select the overlay bind sequence with a writable merged root. |
+[Protocols](https://github.com/ChaoyiHuang/sandswap/blob/main/docs/reference/protocols.md) defines the frames and alias rules.
+Raw protocol v1 op 2 (`SET_FS_OVERLAY`) is the only way to enable the backend.
+HTTP JSON cannot enable it. The VMM checks that `volume_dir` equals the sole
+`allowed_dirs` entry under the device's share root. It derives fixed child
+paths locally. The caller supplies no layer list, metadata path, quota or
+template path. Plain `SET_FS`, including an empty clear, deactivates it.
 
-Use raw protocol v1 op **2**, carrying `tag`, `id`, `volume_dir` and `alias`.
-The VMM validates the directory against the current allowed root and derives
-both fixed child paths itself. No caller-supplied layer list, metadata path,
-quota or templates root crosses this interface. Keep the existing warden
-frame. Ship both ends together. An unknown op or mode must fail closed
-without falling back to a plain volume export.
-
-Prepare the backend outside the filter lock. Inside
-[`update_filter_cancellable`](../vmm/virtiofsd/src/server.rs), check cancellation
-and the existing reference-count tripwire across both backends. Publish the
-filter, alias and backend and revoke old handles and node IDs as one change
-under the lock shared with root lookup. A live previous reference blocks
-reuse. A cancelled operation cannot publish late. A plain `SET_FS`, including
-a clear with an empty list, deactivates the overlay backend. Failed or
-uncertain handoffs follow the existing VM destruction path.
+Both warden cold mount operations require `volume_mode` from the identity
+record. The warden rejects an absent or unknown mode without probing the
+volume layout. Unknown operations fail closed. There is no fallback to a
+plain export.
 
 ### 4.4 File operations
 
-- **Lookup and readdir.** Prefer upper entries. Internal whiteouts hide
-  lower names and opaque directories hide lower children. Merge directory
-  entries once per name, filter control names, and keep `d_ino` consistent
-  with `st_ino`. Hiding a name in readdir alone is insufficient.
-- **Copy-up.** For a write-open or size change to a lower file, stage the
-  new inode under `.work/`. Use `copy_file_range` with a bounded read/write
-  fallback when unsupported or crossing filesystems. Skip the data copy on
-  `O_TRUNC`. Publish with an atomic rename, reconcile the whiteout and
-  preserve the FUSE node ID and guest inode number. An interrupted copy
-  must leave the previous view intact.
-- **Ownership and permissions.** Start with the existing `0:0` presentation.
-  Use native upper modes where safe. Record guest uid, gid and mode overrides
-  in a small per-instance table for operations such as `_apt` ownership and
-  `dpkg` mode restoration. Metadata-only changes need no data copy. Keep
-  overrides consistent on rename, link, unlink and name reuse. Restrictive
-  guest modes must still allow host cleanup without extra capabilities.
-  Unsupported `setxattr` returns `EOPNOTSUPP`.
-- **Delete and recreate.** Deleting a name with a lower counterpart must
-  keep it hidden even after remount. Recreating a deleted directory must
-  start empty. Internal markers are private to this format.
-- **Rename and link.** Rename upper-only entries directly. Preserve the
-  visible subtree on lower-backed directory renames using a validated
-  internal redirect or recursive copy-up. Copy up the source before a new
-  hardlink and preserve identity for that link. Reject links and renames
-  between separate backends with `EXDEV`.
+- **Lookup and deletion.** Upper entries take precedence. Readdir merges
+  names once and uses the same inode numbers as lookup. A whiteout keeps a
+  removed lower name hidden across remounts. An opaque marker makes a
+  recreated directory start empty.
+- **Copy-up.** A write-open, size change or timestamp update on a lower
+  file stages a hidden file in the destination's parent. The server uses
+  `copy_file_range` with a bounded read/write fallback. Truncating to zero
+  skips the data copy. Copy-up preserves timestamps and seeds supported
+  lower xattrs into the virtual store. Publication uses an atomic no-replace
+  rename. Where that flag is unsupported, files use link then unlink and
+  directories use a destination check and rename under the single-writer
+  lock. Uncertain publication or failed rollback blocks reuse.
+- **Ownership.** Base files default to `0:0`. The server records the guest
+  creator's uid/gid on new files so users such as `_apt` can manage them.
+  Guest uid, gid, mode and xattrs live in the per-volume store. Virtual
+  `chmod`, `chown` and xattr updates need no data copy. Host upper files
+  remain group-writable and directories retain group access and setgid,
+  so a restrictive guest mode cannot prevent host cleanup.
+- **Rename and link.** A lower-backed directory moves through a validated
+  internal redirect. Metadata lookups for rename cover the exact key and
+  its `path/` descendants, skipping unrelated siblings. Creating a hard
+  link copies up the source if needed, creates a host hard link and shares
+  virtual metadata across aliases. Rename, unlink and name reuse update
+  the alias set. An open unlinked file keeps its attribute and inode
+  snapshot until release. Links and renames across the merged root and
+  the workspace or home backend return `EXDEV`.
+- **Xattrs.** Virtual xattrs accept nonempty names up to 255 bytes and
+  values up to 64 KiB. Oversized inputs return `E2BIG`. Store limits return
+  `ENOSPC`. Symlink xattrs and writes to internal or POSIX ACL xattr names
+  return `EOPNOTSUPP`. Access checks use uid/gid/mode. File capability and
+  SELinux labels are virtual data only and confer no privileges.
+- **Nodes.** The backend accepts regular files, FIFOs and sockets through
+  `mknod`. Character and block devices return `EPERM`.
+
+**Guest-visible limits.** Copy-up preserves the FUSE node ID and guest
+`st_ino`. The inode number derives from the path, so hard-link names have
+different numbers and rename changes it. Host `ctime` does not advance for
+virtual metadata-only edits. Workspace and home retain host filesystem
+semantics. See [tool behavior](https://github.com/ChaoyiHuang/sandswap/blob/main/docs/operations/troubleshooting.md#overlay-rw-guest-visible-filesystem-semantics)
+for archive and change-detection implications.
 
 ### 4.5 Template change and recovery
 
-The [existing drain](../docs/how-it-works/sandfs.md#5-template-swap-detachattach)
-must finish before storage changes. Exec and file requests stay blocked
-throughout the transition. Serialize changes to the same detached volume.
+**Create retries preserve the installed volume.** `EnsureVolume` uses the
+installed `.template` even if the retry names another ref. It verifies an
+existing upper stamp, creates a missing upper and refuses to discard an
+existing upper whose stamp it cannot verify.
 
-1. Verify ownership and mode from the signed volume stamp. Validate the
-   target overlay ref and all its layers before touching private data.
-   A matching current ref **and** valid upper stamp allow an idempotent
-   reply. A ref match alone cannot prove a complete layout.
-2. Move the old upper aside, reset home using `HomeReset`, and install an
-   empty upper stamped for the new ref. Never move or traverse workspace as
-   part of the reset.
-3. Atomically replace `.template` **last**. This commits the storage
-   change. The gateway updates the record's ref, resource requirements and
-   active status together. Reclaim the retired upper outside the guest view.
+**Every template attach or swap resets the upper and home.** The gateway
+serializes changes while the SandFS is detached. Exec and file
+operations stay blocked until the record becomes active.
 
-A failure before the marker change can already have discarded installs.
-Leave the record detached. A missing or mismatched upper blocks activation.
-Only the provisioner may repair an interrupted reset after checking ownership
-and the requested target. A retry after marker publication must finish the
-record update without clearing a valid upper again. Never combine one
-generation's private state with another generation's lower.
+1. The provisioner checks ownership and mode against the signed stamp.
+   Only a changed ref requires resolving or pulling the target and checking
+   its layers before the reset.
+2. It moves the old upper into a hidden stash and resets home. It never
+   touches workspace.
+3. For a changed ref it atomically replaces `.template` **before** creating
+   the new upper. A same-ref attach leaves the marker in place.
+4. It creates and stamps an empty upper, then removes old stashes on a
+   best-effort basis.
+5. The gateway writes the ref, minimum resources and active status together.
 
-A normal template delete checks both gateway counts and the provisioner's
-on-disk scan, including detached volumes. Forced removal must make a cold
-attach with missing layers fail closed. Keep cleanup of stale host mounts
-in the existing node lifecycle.
+A failure can discard installs even before the marker changes. A crash
+after the marker changes can leave the upper missing or mismatched, which blocks
+activation. Reissuing the operation while detached repeats the reset,
+even if a previous attempt already created a valid upper. This is safe
+because nothing can write between attempts. Checking the ref alone cannot
+establish success.
 
 ### 4.6 Security and durability
 
-- Keep `sandvmm` at uid 987, `CapEff=0` and per-thread `Seccomp=2` with the
-  current syscall allow-list. No additional `--sandswap-allowed-root` or
-  guest kernel option is needed. The host lower must be read-only even for
-  a guest that bypasses normal file permissions.
-- Treat the entire upper as untrusted. Anchor accesses to directory file
-  descriptors, refuse symlink traversal for control paths and validate
-  entry types, lengths, counts and redirect targets. Reject control-name
-  mutations through create, unlink, rename and link as well as lookup.
-  Never follow guest symlinks during staging cleanup.
-- Bound metadata parsing and recovery. Version the format and checksum
-  records. An incomplete final record may be discarded after a valid
-  prefix. Reject corrupt committed state or a bad template stamp. Compact
-  with a temporary file and atomic replacement. Clean up abandoned staging
-  files on exclusive activation. Avoid scanning the upper or the base on
-  the cold path.
-- Retain the [isolation and swap](../docs/how-it-works/isolation-and-swap.md)
-  protections, including `nosuid,nodev`, anchored bind targets, masked
-  proc, minimal dev, tmpfs and the read-only busybox bind. Keep mandatory
-  hardening failures fatal. Verify that warden-created shared devices such
-  as `/dev/null` have mode `0666` even under a restrictive umask so
-  `_apt` can use them. Track this prerequisite independently.
-- Bind a guest-local resolver file read-only onto `/etc/resolv.conf`
-  directly. Trying a write first would persist node DNS in the upper.
-  Deliver platform credentials per execution and keep them out of all
-  persistent directories.
+**Host and guest boundaries.** `sandvmm` runs under a separate, host-selected
+uid/gid (injected through the ConfigMap on Kubernetes), with `CapEff=0` and
+per-thread `Seccomp=2` in enforced deployments. Socket permissions, peer uid
+and the per-VM token protect the API (`--api-gid`, `--api-allowed-uid`,
+`--api-token-fd`). The virtio-fs worker rules cover `pread64`, `pwrite64`,
+`rseq`, `membarrier` and `sched_yield`. The mode adds no `--sandswap-allowed-root`.
+The server treats the upper as untrusted, anchors access to directory file
+descriptors, rejects symlinks on control paths and validates names, lengths,
+entry types and redirects. The kernel enforces the read-only lower.
+
+The [warden](../docs/how-it-works/isolation-and-swap.md) keeps `nosuid,nodev`,
+anchored bind targets, masked proc and a minimal dev. It sets `/dev/null`
+to `0666` even under a restrictive umask and binds a local resolver file
+read-only over `/etc/resolv.conf` without attempting a write first.
+The install profile withholds `CAP_SETFCAP` and `CAP_NET_RAW`. Group 0 can
+use ICMP echo datagrams through `ping_group_range`. Platform credentials
+are delivered per execution and stay out of persistent storage.
+
+**Metadata.** The upper's COW B+tree stores virtual attributes, directory
+redirects and hard-link aliases. The server checks both header generations
+when it opens a populated store. It verifies checksums on pages, allocation
+bitmaps and xattr blobs as it reads them. Reads consult the cache first.
+Activation skips tree scans, log replay and staging sweeps. Hidden temporary
+names are ignored. Corrupt or conflicting state fails closed when detected.
+
+The store allows 524,288 live paths and 64 MiB of encoded entries, including
+at most 4 MiB of xattrs. The on-disk file can be larger.
+Inodes, handles and directory listings also have bounds. Operations that
+exceed them fail with `EMFILE` or `ENOMEM` as applicable.
+
+Mutations commit in background batches. Guest `fsync` and `fsyncdir` and
+attachment release (revoke or destroy) flush pending metadata. On dirty
+release the store compacts if the page high-water mark exceeds
+`2 × allocated pages + 1,024`. It syncs a temporary file, atomically replaces
+the store and syncs the parent directory. Activation never compacts.
+Commit and sync failures remain latched for the attachment and block reuse.
+
+**Publication and recovery.** Before publishing an upper namespace change
+that depends on new metadata, the server hard-links the metadata file to a
+private guard name. Creates, copy-up, parent creation, renames, links,
+unlinks and whiteouts can share one guard until `fdatasync` makes the
+corresponding metadata durable. Virtual-only changes need no such link.
+The backend must support hard links, ordered namespace recovery across
+directories, file `fdatasync` and directory `fsync`. Use synchronous NFS
+exports. See [storage contract, row 15](https://github.com/ChaoyiHuang/sandswap/blob/main/docs/operations/storage.md#1-the-storage-contract).
+
+Guard removal has no extra directory sync. Power loss can leave a stale
+guard even after a successful flush. Activation refuses any leftover guard
+because it cannot distinguish that case from an interrupted update.
+**Never remove the guard by hand.** [Restore the upper and metadata together](https://github.com/ChaoyiHuang/sandswap/blob/main/docs/operations/troubleshooting.md#3-crash-recovery-expectations)
+from a consistent backup, or use `swap-template` to reset the upper and home,
+keep workspace and reinstall packages.
 
 ## 5. Alternatives
 
 | Approach | Trade-off |
 |---|---|
-| Full copy or flat build followed by capture | Useful for published images. A private install still requires materializing a full tree. |
-| Reflink or storage snapshot | Would require backend-specific support across the shared storage fleet. |
-| Writable host OverlayFS | Would require upper filesystem features outside the [storage contract](../docs/operations/storage.md). |
-| Hardlink mirror | Per-volume directory and inode work scales with the template and complicates write isolation. |
-| Guest overlay or a second FUSE server | Would change the guest kernel or introduce another hop on the command path. |
+| Flat build and capture | Useful for publishing images. Private installs require materializing a full tree. |
+| Reflink or snapshot | Requires backend-specific support across the storage fleet. |
+| Writable host OverlayFS | Requires upper filesystem features beyond the shared-storage contract. |
+| Hard-link mirror | Adds per-volume work proportional to the template and complicates write isolation. |
+| Guest overlay or a second FUSE server | Requires a guest kernel change or another hop on the command path. |
 
 ## 6. Comparison with the original RFC
 
-The [original RFC and prototype results](https://github.com/ChaoyiHuang/sandswap/blob/c0acc1a6cc7a527a3fa8dcfaebf5ed76df092847/docs/proposals/sandfs-oci-rw-overlay.md)
-remain available for reference. The earlier design targeted runtime OCI
-stacks and incremental template publication. V1 narrows the implementation
-to the shared-storage use case.
+The [original RFC and prototype measurements](https://github.com/ChaoyiHuang/sandswap/blob/c0acc1a6cc7a527a3fa8dcfaebf5ed76df092847/docs/proposals/sandfs-oci-rw-overlay.md)
+describe a different data path. The table records which parts shipped.
 
-| Area | Original prototype | Proposed v1 |
+| Area | Original prototype | Implemented v1 |
 |---|---|---|
-| Lower | N OCI layers in virtiofsd, separate layer access | One host read-only overlay under the volume |
-| Root and binds | One merged volume root | Merged `rootfs` plus separate workspace and home |
-| Metadata | Per-layer `.layer.vstat`, VStatStore snapshot and WAL | Presentation defaults and private overrides |
-| Template store | Multi-layer import, delta refs and dependencies | Existing overlay templates and offline import |
-| Capture and swap | Incremental export, no workspace-only swap contract | No capture, workspace-only template changes |
-| Quotas | Internal accounting and scans | Storage quota hook |
-| Activation | Load per-layer and instance state | Open one lower and bounded upper state |
+| Lower | Multiple OCI layers in virtiofsd | One host read-only overlay, offline image import |
+| Root and binds | One merged volume root | Merged root plus separate workspace and home |
+| Metadata | Per-layer state, snapshot and WAL | Bounded upper COW store with publication guard |
+| Activation | Load per-layer and instance state | Verify the read-only lower and stamps, check guard and headers, fetch pages on demand |
+| Capture and swap | Incremental export | Workspace-only attach and swap, no capture |
+| Quotas | Internal accounting and scans | Backend quota hook |
 
-The prototype reported cold swap P50 of 6.4–7.9 ms across one to ten
-layers versus 4.6 ms for read-only overlay. Its dirty remount P50 reached
-10.8 ms with 1,000 metadata entries. These results motivate measuring
-activation separately. All v1 performance and compatibility results remain
-to be measured.
+## 7. Verification
 
-## 7. Test plan and acceptance criteria
-
-| Area | Required evidence |
+| Evidence | Coverage |
 |---|---|
-| Component tests | Merged lookup and readdir, copy-up and truncation, whiteouts, opaque directories, rename, hardlinks, override lifetime, stamp checks, interrupted writes and router revocation. |
-| Package installs | On Ubuntu run `apt-get update && apt-get install -y jq`, then execute `jq`. Exercise a build toolchain, non-root files, `_apt` and packages requiring unsupported file capabilities. Check `dnf` and `apk` on suitable templates. |
-| Persistence | Verify a second SandFS sees an unchanged lower. Remount and migrate the first volume across nodes. Check system files, home, workspace, fresh tmpfs and node-local DNS. Repeat on the targeted shared backends. |
-| Template lifecycle | Exercise separate detach/attach and one-shot swap. Verify workspace survives, old OS installs and home tools (`pip --user`, `npm -g`, Cargo, Go) vanish and new base files appear. Check policy refusals, same-ref retries and unchanged `overlay` defaults. |
-| Control plane | Exercise both identity stores and the provisioner scan. Verify capture refusals, template pinning, forced removal, quota hook failure, gate disabled and mixed-version rejection. |
-| Recovery | Interrupt copy-up, metadata compaction and each reset step. Check staging cleanup, stamp mismatch, retry after marker publication and stale lower recovery. |
-| Isolation | Fuzz FUSE operations and metadata parsing. Test planted symlinks, malformed markers, oversized records and redirect loops. Alternate all three modes with outstanding handles and unforgotten inodes. Verify capability, seccomp and path boundaries. |
+| [End-to-end suite §6.2](https://github.com/ChaoyiHuang/sandswap/blob/main/docs/testing/e2e.md#62-overlay-rwsh--writable-upper-overlay-rw) and [`overlay-rw.sh`](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/e2e/overlay-rw.sh) | Metadata-only create, private writes and isolation, cold remount, same-ref reset, capture refusals, template pinning, metadata size and VMM restart. With the Ubuntu fixture it installs packages via `apt`, reinstalls `dash` over lower files, removes and reinstalls `jq` and installs `build-essential`. |
+| [Guest probe](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/e2e/overlay-rw-metadata.c) | Whiteouts and recreation, directory moves, hard links, open-unlink snapshots, truncation, xattr round trips and ACL refusal. |
+| [Provisioning tests](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/sandlot/provision/volume/overlay_rw_test.go) | Installed-ref create retry, unverifiable stamps, same-ref upper and home reset, and missing upper recovery. |
+| [Overlay tests](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/vmm/virtiofsd/src/sandswapfs_tests.rs) and [COW tests](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/vmm/virtiofsd/src/sandswapfs_cow_tests.rs) | Guard, rollback, sync errors, parser invariants, corruption, bounds, lookup reference rollback, shared hard-link attributes and exact-key rename scans. |
+| [NFS tests §3.1](https://github.com/ChaoyiHuang/sandswap/blob/main/docs/operations/storage.md#31-focused-overlay-rw-tests-on-nfs) | Focused guard, rollback and sync checks on a synchronous export. Storage power loss is outside this test. |
 
-Run [share-root-gate](../e2e/share-root-gate.sh),
-[overlayfs-isolation](../e2e/overlayfs-isolation.sh),
-[protocol-version-e2e](../e2e/protocol-version-e2e.sh) and
-[seccomp](../e2e/seccomp.sh) alongside the new end-to-end tests.
+The existing [share-root gate](../e2e/share-root-gate.sh),
+[overlay isolation](../e2e/overlayfs-isolation.sh),
+[protocol version](../e2e/protocol-version-e2e.sh) and [seccomp](../e2e/seccomp.sh)
+suites cover the surrounding isolation and compatibility boundaries.
 
-Use the [agent latency](../e2e/latency-benchmark-aiagent.sh) and
-[unmount](../e2e/latency-benchmark-unmount.sh) harnesses on matched hardware,
-templates and storage. Compare with read-only `overlay` using both clean
-and populated uppers. Record creation latency and bytes, warm and cold
-P50/P95, high-churn switch rate, first write versus truncate, large installs,
-space and memory use. Warm P95 must remain within measurement noise. Agree
-a cold P95 budget with maintainers before enabling by default. The review's
-suggested +0.3 ms is a candidate, pending measurement and approval.
+[PR #133](https://github.com/ChaoyiHuang/sandswap/pull/133) records 73/73 checks on both ext4 and
+synchronous loopback NFSv4.2 at its tested revision. [PR #143](https://github.com/ChaoyiHuang/sandswap/pull/143)
+records a later 72/72 end-to-end round with the Ubuntu package path enabled.
+Those counts refer to different suites. The earlier prototype and focused
+I/O measurements do not establish a v1 end-to-end latency budget.
 
-## 8. Rollout
+## 8. Deployment
 
-1. Document and test `home=reset` on existing `overlay` volumes. Keep the
-   existing storage layout and default policy.
-2. Ship the new mode behind a deployment gate disabled by default. Upgrade
-   the control plane, provisioner, nodes, VMM and warden together. Keep the
-   per-SandFS opt-in and test mixed-mode VM reuse.
-3. Consider default enablement only after package, migration, isolation,
-   fuzz, security review, documentation and latency checks pass. Disabling
-   new creation must leave a safe path to drain and delete existing volumes.
+`sandctl` defaults to `flat`. Selecting `mode=overlay-rw` at creation is the
+only opt-in. Deploy gateway, provisioner, sandlot, VMM and warden together
+so mode validation, storage layout, raw op 2 and both warden mount requests
+agree. Existing `flat` and `overlay` volumes keep their behavior.
 
 ## 9. Risks and mitigations
 
 | Risk | Mitigation |
 |---|---|
-| Large first write or long metadata replay | Skip copying on truncate, bound replay and benchmark dirty volumes separately. |
-| Incorrect ownership or package assumptions | Exercise non-root installers and document package limitations. |
-| Stale lower or interrupted swap | Check generation agreement, commit the marker last and test recovery on another node. |
-| Untrusted state in the VMM | Limit the parser and exposed names, retain the existing syscall policy and test revocation under load. |
+| First write copies a large lower file | Truncating to zero avoids the copy. Measure first write separately from activation. |
+| Metadata growth and slow release | Rename skips unrelated names. Bounded storage and group commit limit growth and writes. Sparse stores can still incur a full rewrite on dirty release. |
+| Interrupted swap or inconsistent upper | Check stamps, block activation on an unresolved guard and keep the volume detached during repair. |
+| Package or tool assumptions | Check virtual attributes directly. Use workspace for data that needs host inode semantics. |
 
-## 10. Open questions
+## 10. Remaining validation
 
-- Which encoding, compaction threshold and sync policy bound override replay
-  while preserving acknowledged metadata changes on shared storage?
-- Should lower directory renames use internal redirects or recursive copy-up?
-  How should copy-up treat pre-existing hardlinks to the same lower inode?
-- What deployment gate name, cold P95 budget and warm noise threshold should
-  the rollout use for each supported backend?
-- Which packages and shared storage configurations must pass before release?
-
-Archive-on-swap, runtime OCI support and delta export would require separate
-proposals if those needs arise. V1 keeps reset as the only change-of-template
-policy for `overlay-rw`.
+- Extend package coverage to `dnf` and `apk`. Validate additional shared
+  backends against row 15, including cross-node handoff and crash ordering.
+- Establish matched-hardware results for each backend against read-only
+  `overlay`. Use the [agent latency](../e2e/latency-benchmark-aiagent.sh)
+  and [unmount](../e2e/latency-benchmark-unmount.sh) harnesses with clean
+  and populated uppers. Report warm and cold P50/P95, first write versus
+  truncate, and dirty release with and without compaction separately.
+  Warm P95 should stay within run-to-run noise. There is no agreed cold P95
+  budget or in-tree `overlay-rw` benchmark baseline yet.
