@@ -293,16 +293,17 @@ describe a different data path. The table records which parts shipped.
 
 | Evidence | Coverage |
 |---|---|
-| [End-to-end suite §6.2](https://github.com/ChaoyiHuang/sandswap/blob/main/docs/testing/e2e.md#62-overlay-rwsh--writable-upper-overlay-rw) and [`overlay-rw.sh`](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/e2e/overlay-rw.sh) | Metadata-only create, private writes and isolation, cold remount, same-ref reset, capture refusals, template pinning, metadata size and VMM restart. With the Ubuntu fixture it installs packages via `apt`, reinstalls `dash` over lower files, removes and reinstalls `jq` and installs `build-essential`. |
-| [Guest probe](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/e2e/overlay-rw-metadata.c) | Whiteouts and recreation, directory moves, hard links, open-unlink snapshots, truncation, xattr round trips and ACL refusal. |
+| [End-to-end suite §6.2](https://github.com/ChaoyiHuang/sandswap/blob/main/docs/testing/e2e.md#62-overlay-rwsh--writable-upper-overlay-rw-battery) and [`overlay-rw.sh`](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/e2e/overlay-rw.sh) | Metadata-only create, private writes and isolation, cold remount, same-ref reset, capture refusals, template pinning, metadata size and VMM restart. With the Ubuntu fixture it installs packages via `apt`, reinstalls `dash` over lower files, checks whiteouts and name reuse by removing and reinstalling `jq`, verifies ACL refusal and installs `build-essential`. |
+| [Guest probe](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/e2e/overlay-rw-metadata.c) | Hidden control names, directory moves, hard links, open-unlink snapshots, truncation, long keys, xattr round trips and quota reclamation. |
 | [Provisioning tests](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/sandlot/provision/volume/overlay_rw_test.go) | Installed-ref create retry, unverifiable stamps, same-ref upper and home reset, and missing upper recovery. |
-| [Overlay tests](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/vmm/virtiofsd/src/sandswapfs_tests.rs) and [COW tests](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/vmm/virtiofsd/src/sandswapfs_cow_tests.rs) | Guard, rollback, sync errors, parser invariants, corruption, bounds, lookup reference rollback, shared hard-link attributes and exact-key rename scans. |
+| [Overlay tests](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/vmm/virtiofsd/src/sandswapfs_tests.rs) and [COW tests](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/vmm/virtiofsd/src/sandswapfs_cow_tests.rs) | Guards, rollback, sync errors, fuzz-style parser checks, corruption, bounds, lookup reference cleanup, hard-link metadata, ACL refusal and bounded rename scans. |
 | [NFS tests §3.1](https://github.com/ChaoyiHuang/sandswap/blob/main/docs/operations/storage.md#31-focused-overlay-rw-tests-on-nfs) | Focused guard, rollback and sync checks on a synchronous export. Storage power loss is outside this test. |
 
 The existing [share-root gate](../e2e/share-root-gate.sh),
 [overlay isolation](../e2e/overlayfs-isolation.sh),
 [protocol version](../e2e/protocol-version-e2e.sh) and [seccomp](../e2e/seccomp.sh)
-suites cover the surrounding isolation and compatibility boundaries.
+suites cover isolation and compatibility. The [worker rule test](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/vmm/virtio-devices/src/seccomp_filters.rs#L586)
+and [syscall census](https://github.com/ChaoyiHuang/sandswap/blob/66bdc368b5bd7b6edbb5e858d4ad59c75684416b/security/seccomp-syscall-census.sh) check the syscall policy.
 
 [PR #133](https://github.com/ChaoyiHuang/sandswap/pull/133) records 73/73 checks on both ext4 and
 synchronous loopback NFSv4.2 at its tested revision. [PR #143](https://github.com/ChaoyiHuang/sandswap/pull/143)
