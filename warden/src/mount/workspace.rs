@@ -16,9 +16,11 @@
 use anyhow::{anyhow, Context, Result};
 use nix::mount::MsFlags;
 use slog::{debug, info, Logger};
+use std::fs::OpenOptions;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::mount::anchor::RootAnchor;
@@ -39,7 +41,7 @@ use crate::mount::WORKSPACE_DIR;
 // Security: The VMM enforces allowed_dirs filtering at the virtio-fs layer.
 // Even if chroot escapes, non-whitelisted agent directories return NotFound.
 
-const VIRTIOFS_MOUNT_POINT: &str = "/mnt/volumes";
+pub(super) const VIRTIOFS_MOUNT_POINT: &str = "/mnt/volumes";
 /// Named refusal token for a mount whose alias is not exported by the
 /// CURRENT filter generation (a request that lost the race to a later
 /// set-fs). The sandlot classifies this as a superseded generation, not as
@@ -82,6 +84,193 @@ const VIRTIOFS_TAG: &str = "sandswap";
 /// flags word (verified by the root-gated share_mounts flags test).
 pub(crate) fn share_harden_flags() -> MsFlags {
     MsFlags::MS_NOSUID | MsFlags::MS_NODEV
+}
+
+// ── Workspace ext4 image mounted through a guest loop device ──
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct LoopInfo64 {
+    lo_device: u64,
+    lo_inode: u64,
+    lo_rdevice: u64,
+    lo_offset: u64,
+    lo_sizelimit: u64,
+    lo_number: u32,
+    lo_encrypt_type: u32,
+    lo_encrypt_key_size: u32,
+    lo_flags: u32,
+    lo_file_name: [u8; 64],
+    lo_crypt_name: [u8; 64],
+    lo_encrypt_key: [u8; 32],
+    lo_init: [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct LoopConfig {
+    fd: u32,
+    block_size: u32,
+    info: LoopInfo64,
+    reserved: [u64; 8],
+}
+
+nix::ioctl_none_bad!(loop_ctl_get_free, 0x4C82);
+nix::ioctl_write_ptr_bad!(loop_configure, 0x4C0A, LoopConfig);
+nix::ioctl_write_int_bad!(loop_clr_fd, 0x4C01);
+
+lazy_static::lazy_static! {
+    static ref IMAGE_LOOPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    static ref IMAGE_TARGETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    // LOOP_CTL_GET_FREE + LOOP_CONFIGURE must be atomic: two mounts racing
+    // for the same free loop number make the loser fail EBUSY. The ext4
+    // mount(2) itself runs outside this lock (and may run concurrently).
+    static ref LOOP_ALLOC: Mutex<()> = Mutex::new(());
+}
+
+const IMAGE_MOUNT_OPTS: &str = "";
+
+/// Commands shorter than this defer the image durability flush to unmount.
+/// A short source-file read/write command (1-2 ms) must not absorb a host
+/// fsync (a few ms), while a bulk command (archive extract, dependency
+/// install, tree walk over many files) is long enough to amortize it. The
+/// threshold is on the measured child execution elapsed time, before any
+/// flush work starts.
+const IMAGE_SYNC_MIN_EXEC_MS: u128 = 50;
+
+/// Whether a command that took `exec_ms` should synchronously flush image
+/// writes before its response. Pure policy predicate (unit tested).
+pub(crate) fn should_sync_images_after_command(exec_ms: u128) -> bool {
+    exec_ms >= IMAGE_SYNC_MIN_EXEC_MS
+}
+
+fn mount_volume_image(
+    alias: &str,
+    image_name: &str,
+    target: &str,
+    logger: &Logger,
+) -> Result<bool> {
+    let t0 = Instant::now();
+    let image_path = format!("{}/{}/{}", VIRTIOFS_MOUNT_POINT, alias, image_name);
+    let image = match OpenOptions::new().read(true).write(true).open(&image_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("open image {}", image_path)),
+    };
+    let t_open = t0.elapsed().as_micros();
+    mount_image_from_file(&image, image_name, target, logger, t0, t_open)?;
+    Ok(true)
+}
+
+/// Configure the loop device and mount `target` ext4 over a pre-opened image
+/// fd. Shared by the eager workspace mount and the lazy home-image daemon.
+pub(super) fn mount_image_from_file(
+    image: &std::fs::File,
+    image_name: &str,
+    target: &str,
+    logger: &Logger,
+    t0: Instant,
+    t_open: u128,
+) -> Result<()> {
+    let (num, loop_dev) = {
+        let _alloc = LOOP_ALLOC.lock().unwrap();
+        let ctl = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/loop-control")
+            .context("open /dev/loop-control")?;
+        let num = unsafe { loop_ctl_get_free(ctl.as_raw_fd()) }
+            .context("LOOP_CTL_GET_FREE")?;
+        let loop_dev = format!("/dev/loop{}", num);
+        let loop_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&loop_dev)
+            .with_context(|| format!("open {}", loop_dev))?;
+        let mut cfg: LoopConfig = unsafe { std::mem::zeroed() };
+        cfg.fd = image.as_raw_fd() as u32;
+        cfg.block_size = 4096;
+        let res = unsafe { loop_configure(loop_file.as_raw_fd(), &cfg as *const LoopConfig) };
+        if let Err(e) = res {
+            return Err(anyhow!("LOOP_CONFIGURE {} failed: {}", loop_dev, e));
+        }
+        (num, loop_dev)
+    };
+    let t_loop = t0.elapsed().as_micros();
+    if let Err(e) = baremount(
+        Path::new(&loop_dev),
+        Path::new(target),
+        "ext4",
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOATIME,
+        IMAGE_MOUNT_OPTS,
+        logger,
+    ) {
+        let lo = OpenOptions::new().read(true).write(true).open(&loop_dev).ok();
+        if let Some(lo) = lo {
+            let _ = unsafe { loop_clr_fd(lo.as_raw_fd(), 0) };
+        }
+        return Err(e).with_context(|| format!("mount ext4 {} on {}", loop_dev, target));
+    }
+    let t_mount = t0.elapsed().as_micros();
+    IMAGE_LOOPS.lock().unwrap().push(num);
+    IMAGE_TARGETS.lock().unwrap().push(target.to_string());
+    debug!(logger, "image mounted: {} via {} ({}) open={}µs loop={}µs mount={}µs total={}µs opts={:?}",
+        target, loop_dev, image_name, t_open, t_loop.saturating_sub(t_open), t_mount.saturating_sub(t_loop), t_mount, IMAGE_MOUNT_OPTS);
+    Ok(())
+}
+
+fn mount_workspace_image(alias: &str, mount_point: &str, logger: &Logger) -> Result<bool> {
+    let target = format!("{}/workspace", mount_point);
+    mount_volume_image(alias, "workspace.img", &target, logger)
+}
+
+/// Flush the command's writes on every mounted image filesystem to the host
+/// (ext4 syncfs: dirty pages + journal commit + barrier flush -> loop FLUSH
+/// -> FUSE_FSYNC -> host fsync). No-op when no image mounts are active
+/// (directory-mode fallback keeps its existing semantics).
+pub(crate) fn sync_workspace_images() -> Result<()> {
+    let targets: Vec<String> = IMAGE_TARGETS.lock().unwrap().clone();
+    for target in targets {
+        let c = std::ffi::CString::new(target.as_str())
+            .with_context(|| format!("syncfs path {:?} contains NUL", target))?;
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(anyhow!(
+                "open {} for syncfs: {}",
+                target,
+                std::io::Error::last_os_error()
+            ));
+        }
+        let res = unsafe { libc::syncfs(fd) };
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        if res < 0 {
+            return Err(anyhow!("syncfs {}: {}", target, err));
+        }
+    }
+    Ok(())
+}
+
+/// Tear down every image loop after the matching ext4 mounts were unmounted.
+pub(crate) fn detach_workspace_image(logger: &Logger) -> Result<()> {
+    IMAGE_TARGETS.lock().unwrap().clear();
+    let loops: Vec<i32> = {
+        let mut g = IMAGE_LOOPS.lock().unwrap();
+        std::mem::take(&mut *g)
+    };
+    for num in loops {
+        let loop_dev = format!("/dev/loop{}", num);
+        if let Ok(lo) = OpenOptions::new().read(true).write(true).open(&loop_dev) {
+            unsafe { loop_clr_fd(lo.as_raw_fd(), 0) }
+                .map_err(|e| anyhow!("LOOP_CLR_FD {} failed: {}", loop_dev, e))?;
+        }
+        debug!(logger, "image detached: {}", loop_dev);
+    }
+    Ok(())
 }
 
 /// Set once the virtio-fs share is mounted; the mount persists for the whole
@@ -239,6 +428,17 @@ mod volume_mode_shape_tests {
         assert!(volume_mode_shape("").is_err());
         assert!(volume_mode_shape("writable").is_err());
     }
+
+    #[test]
+    fn short_commands_defer_image_sync_long_commands_absorb_it() {
+        use super::should_sync_images_after_command as sync;
+        assert!(!sync(0));
+        assert!(!sync(1));
+        assert!(!sync(2));
+        assert!(!sync(49));
+        assert!(sync(50));
+        assert!(sync(187));
+    }
 }
 
 pub async fn mount_workspace(
@@ -325,49 +525,61 @@ pub async fn mount_workspace(
         drop(rootfs_src);
         step!("bind_rootfs");
 
-        // 2. Bind mount writable workspace → /mnt/rootfs/workspace.
-        //    The source is fd-anchored under the volume root; the target is
-        //    secured relative to the mounted rootfs anchor.
-        let workspace_src = vol.open_dir_strict("workspace", logger)?;
         let root = RootAnchor::open(mount_point, logger)
             .ok_or_else(|| anyhow!("mounted rootfs {} could not be anchored", mount_point))?;
-        let (ws_target, _ws_keep) = root
-            .open_dir("workspace", logger)
-            .ok_or_else(|| anyhow!("workspace mount target could not be secured"))?;
-        baremount(
-            Path::new(&format!("/proc/self/fd/{}", workspace_src.as_raw_fd())),
-            Path::new(&ws_target),
-            "none",
-            MsFlags::MS_BIND | share_harden_flags(),
-            "",
-            logger,
-        )
-        .context("bind mount writable workspace")?;
-        drop(workspace_src);
-        step!("bind_workspace");
 
-        // 3. Bind mount writable home → /mnt/rootfs/home/agent (read-write).
-        //    Nested targets chain anchors (home → agent): the single-component
-        //    API has no way to pass "home/agent".
-        let home_src = vol.open_dir_strict("home", logger)?;
-        let home_parent = root
-            .open_dir("home", logger)
-            .ok_or_else(|| anyhow!("home mount parent could not be secured"))?;
-        let home_anchor = RootAnchor { fd: home_parent.1 };
-        let (hm_target, _hm_keep) = home_anchor
-            .open_dir("agent", logger)
-            .ok_or_else(|| anyhow!("home mount target could not be secured"))?;
-        baremount(
-            Path::new(&format!("/proc/self/fd/{}", home_src.as_raw_fd())),
-            Path::new(&hm_target),
-            "none",
-            MsFlags::MS_BIND | share_harden_flags(),
-            "",
-            logger,
-        )
-        .context("bind mount writable home")?;
-        drop(home_src);
-        step!("bind_home");
+        // 2. Writable workspace/home images. workspace.img is mounted
+        //    eagerly (every exec chdir's into /workspace); home.img mounts
+        //    lazily on the first agent access through a direct autofs trigger,
+        //    so workspace-only commands pay one ext4 mount instead of two.
+        //    Missing images fall back to the original volume-dir binds.
+        let ws_img = mount_workspace_image(alias, mount_point, logger)?;
+        if ws_img {
+            step!("image_workspace");
+        } else {
+            let workspace_src = vol.open_dir_strict("workspace", logger)?;
+            let (ws_target_fd, _ws_keep) = root
+                .open_dir("workspace", logger)
+                .ok_or_else(|| anyhow!("workspace mount target could not be secured"))?;
+            baremount(
+                Path::new(&format!("/proc/self/fd/{}", workspace_src.as_raw_fd())),
+                Path::new(&ws_target_fd),
+                "none",
+                MsFlags::MS_BIND | share_harden_flags(),
+                "",
+                logger,
+            )
+            .context("bind mount writable workspace")?;
+            drop(workspace_src);
+            step!("bind_workspace");
+        }
+
+        let hm_img = super::lazy_home::start(alias, mount_point, logger)?;
+        if hm_img {
+            step!("image_home");
+        } else {
+            // Nested targets chain anchors (home → agent): the single-component
+            // API has no way to pass "home/agent".
+            let home_src = vol.open_dir_strict("home", logger)?;
+            let home_parent = root
+                .open_dir("home", logger)
+                .ok_or_else(|| anyhow!("home mount parent could not be secured"))?;
+            let home_anchor = RootAnchor { fd: home_parent.1 };
+            let (hm_target_fd, _hm_keep) = home_anchor
+                .open_dir("agent", logger)
+                .ok_or_else(|| anyhow!("home mount target could not be secured"))?;
+            baremount(
+                Path::new(&format!("/proc/self/fd/{}", home_src.as_raw_fd())),
+                Path::new(&hm_target_fd),
+                "none",
+                MsFlags::MS_BIND | share_harden_flags(),
+                "",
+                logger,
+            )
+            .context("bind mount writable home")?;
+            drop(home_src);
+            step!("bind_home");
+        }
 
         // 4. Fresh tmpfs at /tmp (local, not shared across nodes)
         setup_fresh_tmpfs(&root, "tmp", "mode=1777", logger, known_clean);
@@ -402,6 +614,12 @@ pub async fn mount_workspace(
 
         let root = RootAnchor::open(mount_point, logger)
             .ok_or_else(|| anyhow!("mounted rootfs {} could not be anchored", mount_point))?;
+
+        // Experiment: if the volume carries workspace.img, mount it over
+        // /workspace via a guest loop device + ext4.
+        if mount_workspace_image(alias, mount_point, logger)? {
+            step!("image_mount");
+        }
 
         // Hardening (targets anchored on the mounted rootfs; same fatal
         // classes as the overlay branch).

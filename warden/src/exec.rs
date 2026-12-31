@@ -1539,8 +1539,9 @@ pub(crate) async fn cleanup_bg_logs(
     bg_execs: &std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, BgExec>>>,
 ) {
     let map = bg_execs.lock().await;
-    for (_, bg) in map.iter() {
+    for (id, bg) in map.iter() {
         let _ = std::fs::remove_file(&bg.log_path);
+        bg_synced().lock().unwrap().remove(id);
     }
 }
 
@@ -1651,6 +1652,13 @@ fn leader_start_matches(pid: i32, started_at: Instant) -> bool {
     )
 }
 
+/// Exec ids whose background completion already paid the image syncfs flush.
+fn bg_synced() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 /// Poll a background exec: return its liveness + a tail of its log. Liveness is
 /// kill(-pgid, 0) plus an IDENTITY check (see BgGroupProbe): a recycled pgid
 /// after PID wraparound reports done instead of running, and never counts as
@@ -1697,6 +1705,16 @@ pub(crate) async fn status_exec(
                 // it's cleared at unmount. CODE_OK signals "done".
                 crate::raw_server::CODE_OK
             };
+            if code == crate::raw_server::CODE_OK
+                && crate::mount::should_sync_images_after_command(
+                    bg.started_at.elapsed().as_millis(),
+                )
+            {
+                let need_sync = bg_synced().lock().unwrap().insert(exec_id.to_string());
+                if need_sync {
+                    crate::mount::sync_workspace_images()?;
+                }
+            }
             // Read the log tail (best-effort). The log lives on the warden-side
             // tmpfs (BG_LOG_DIR), not inside the chroot — read the stored path
             // directly. See start_exec for why the log is kept out of /mnt/rootfs.

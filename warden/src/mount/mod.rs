@@ -17,6 +17,7 @@
 mod anchor;
 mod boot;
 mod hardening;
+mod lazy_home;
 #[cfg(test)]
 mod tests;
 mod workspace;
@@ -28,15 +29,15 @@ pub(crate) use hardening::enable_ping_group_range_at;
 pub use workspace::mount_workspace;
 pub(crate) use anchor::RootAnchor;
 pub(crate) use workspace::{
-    fuse_ops_begin, fuse_ops_end, open_volume_anchor, validate_export_alias,
-    ERR_MOUNT_TARGET_NOT_EXPORTED,
+    fuse_ops_begin, fuse_ops_end, open_volume_anchor, should_sync_images_after_command,
+    sync_workspace_images, validate_export_alias, ERR_MOUNT_TARGET_NOT_EXPORTED,
 };
 
 use crate::residue::{
     clear_kernel_ipc_residue, destroy_dead_tcp_sockets, flush_neighbor_table, restore_warden_attrs,
     sweep_non_init_processes, unclean_pids,
 };
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use hardening::{drop_caches, teardown_masked, umount_verified, MountSet};
 
 /// The bind mount point where the agent rootfs is mounted inside the VM.
@@ -216,6 +217,11 @@ pub fn unmount_workspace(
     // warden finishes the rest of the unmount at its own priority.
     restore_warden_attrs();
 
+    // Stop the lazy home autofs daemon before the teardown snapshot/sync:
+    // no new home mount may appear once the gate's teardown starts, and the
+    // join closes its autofs ioctl fd before the umount below.
+    let stopped_lazy_home = lazy_home::stop_and_join(&slog_scope::logger())?;
+
     // Teardown mount set: ONE /proc/self/mountinfo read shared by every
     // umount_verified probe below (4 binds + the stamp cover + 22 masked
     // covers + 6 teardown rels + busybox — re-reading mountinfo per probe
@@ -241,15 +247,41 @@ pub fn unmount_workspace(
     // workspace umount doesn't hit EBUSY, and so tmpfs contents (prior agent's
     // shared memory) are released. Best-effort.
     //
+    // Flush any image writes a short command intentionally deferred (its
+    // response was not charged a host fsync). Explicitly syncfs before
+    // umount so a flush error fails the unmount instead of being hidden by
+    // umount_verified's best-effort teardown; the following umount then sees
+    // a clean ext4 and loop detach is safe. No-op in directory mode.
+    workspace::sync_workspace_images()
+        .context("sync workspace images before unmount")?;
+
     // Unmount the writable home and workspace bind mounts BEFORE teardown_masked,
     // since teardown_masked unmounts /tmp (which is now tmpfs, not backed by the
     // workspace) and we need the workspace/home unmounted before the rootfs
     // bind mount can be released.
     let home_target = format!("{}{}", mount_point, HOME_DIR);
-    umount_verified(&home_target, None, &mut mounts);
+    if let Some(info) = stopped_lazy_home {
+        if info.target != home_target {
+            return Err(anyhow!(
+                "lazy home target mismatch: stopped {} expected {}",
+                info.target,
+                home_target
+            ));
+        }
+        lazy_home::unmount_stack(
+            &home_target,
+            if info.mounted { 2 } else { 1 },
+            &slog_scope::logger(),
+            &mut mounts,
+        )?;
+    } else {
+        umount_verified(&home_target, None, &mut mounts);
+    }
 
     let workspace_target = format!("{}/workspace", mount_point);
     umount_verified(&workspace_target, None, &mut mounts);
+    workspace::detach_workspace_image(&slog_scope::logger())
+        .context("detach workspace image")?;
 
     // The agent-chroot resolv.conf: in overlay mode inject_guest_resolv_conf
     // cannot write the read-only rootfs and BIND-MOUNTS its tmpfs fallback
