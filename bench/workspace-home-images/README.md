@@ -34,15 +34,15 @@ sudo python3 bench/workspace-home-images/repro.py
 
 This runs all four modes:
 
-- `OD`: `overlay` with directory bind mounts (baseline)
-- `OI`: `overlay` with `workspace.img` and `home.img`
-- `RD`: `overlay-rw` with directory bind mounts (baseline)
-- `RI`: `overlay-rw` with `workspace.img` and `home.img`
+- `overlay-dir`: `overlay` with directory bind mounts (baseline)
+- `overlay-img`: `overlay` with `workspace.img` and `home.img`
+- `overlay-rw-dir`: `overlay-rw` with directory bind mounts (baseline)
+- `overlay-rw-img`: `overlay-rw` with `workspace.img` and `home.img`
 
 Run selected modes or change the work directory:
 
 ```bash
-sudo python3 bench/workspace-home-images/repro.py --modes OI,OD --work /var/tmp/sandswap-repro
+sudo python3 bench/workspace-home-images/repro.py --modes overlay-img,overlay-dir --work /var/tmp/sandswap-repro
 ```
 
 The default work directory is `/var/tmp/sandswap-repro` (override with

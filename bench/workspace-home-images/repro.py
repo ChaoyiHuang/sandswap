@@ -12,10 +12,10 @@
 """Reproduce the SandFS workspace/home image benchmark from source.
 
 Modes:
-  OD = overlay, directory bind mounts (baseline)
-  OI = overlay, workspace.img + home.img
-  RD = overlay-rw, directory bind mounts (baseline)
-  RI = overlay-rw, workspace.img + home.img
+  overlay-dir    = overlay, directory bind mounts (baseline)
+  overlay-img    = overlay, workspace.img + home.img
+  overlay-rw-dir = overlay-rw, directory bind mounts (baseline)
+  overlay-rw-img = overlay-rw, workspace.img + home.img
 
 Run as root on a disposable test host with /dev/kvm. The script starts its own
 isolated stack, creates a SandFS, creates the image files by hand (provisioner
@@ -236,9 +236,16 @@ def wait_unmount(lease_ms):
     time.sleep(lease_ms / 1000.0 + 0.5)
 
 
+MODE_TABLE = {
+    "overlay-dir": ("overlay", False),
+    "overlay-img": ("overlay", True),
+    "overlay-rw-dir": ("overlay-rw", False),
+    "overlay-rw-img": ("overlay-rw", True),
+}
+
+
 def run_mode(mode_name, bench_bin, archive, work, lease_ms, keep_stack):
-    mode = "overlay" if mode_name in ("OD", "OI") else "overlay-rw"
-    is_img = mode_name.endswith("I")
+    mode, is_img = MODE_TABLE[mode_name]
     env = os.environ.copy()
     env["SANDSWAP_REPRO_ROOT"] = work
     env["LEASE_MS"] = str(lease_ms)
@@ -452,8 +459,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "--modes",
-        default="OD,OI,RD,RI",
-        help="comma-separated modes from OD,OI,RD,RI (default all four)",
+        default="overlay-dir,overlay-img,overlay-rw-dir,overlay-rw-img",
+        help="comma-separated modes: overlay-dir, overlay-img, overlay-rw-dir, overlay-rw-img (default all four)",
     )
     ap.add_argument(
         "--mode",
@@ -478,7 +485,7 @@ def main():
     )
     args = ap.parse_args()
     modes = [args.mode] if args.mode else [x.strip() for x in args.modes.split(",") if x.strip()]
-    valid = {"OD", "OI", "RD", "RI"}
+    valid = set(MODE_TABLE)
     for m in modes:
         if m not in valid:
             ap.error(f"unknown mode {m!r}; choose from {sorted(valid)}")
