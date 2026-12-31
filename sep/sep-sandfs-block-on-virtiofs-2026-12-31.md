@@ -25,8 +25,8 @@ The cost is not the storage backend; it is the per-file virtio-fs round trip. Mo
 
 ### 2.2 What this solves
 
-1. **Bulk compression/extraction and git clone/checkout latency.** Compressing or extracting an archive and cloning or checking out a repository create and inspect many small files. On virtio-fs every path lookup, open, stat, write, and close is a separate guest→host round trip, so latency accumulates with file count. With a guest ext4 image, the directory walk, inode operations, and page cache stay in the guest; only block I/O crosses virtio-fs. The same 10k-file workload drops from seconds to hundreds of milliseconds (see §6), and git clone/checkout benefit from the same removal of per-file FUSE crossings.
-2. **Fewer files visible to and managed by the distributed storage backend.** Instead of exposing tens of thousands of small files, directory entries, and inode updates to NFS/CephFS/other shared storage, a SandFS presents a small fixed set of image files (`workspace.img`, `home.img`). The backend handles block reads/writes and flushes on those files rather than per-file metadata RPCs, reducing metadata load, directory operations, and inode pressure on the shared storage cluster.
+1. **Bulk compression/extraction and git clone/checkout latency.** Compressing or extracting an archive and cloning or checking out a repository create and inspect many small files. In directory mode, every path lookup, open, stat, write, and close is a separate request that crosses the VM boundary through virtio-fs, so the delay adds up with the number of files. With a guest ext4 image, the directory walk, inode operations, and page cache stay inside the guest; only disk blocks cross virtio-fs. The same 10k-file workload drops from seconds to hundreds of milliseconds (see §6), and git clone/checkout benefit from removing those per-file requests.
+2. **Fewer files visible to and managed by the distributed storage backend.** Instead of showing tens of thousands of small files, directory entries, and per-file metadata updates to NFS/CephFS/other shared storage, a SandFS presents a small fixed set of image files (`workspace.img`, `home.img`). The storage backend only sees block reads, writes, and flushes on those few files instead of many per-file metadata requests. This lowers metadata load, directory operations, and inode pressure on the shared storage cluster.
 3. **Simpler SandFS quota management.** Quota and space accounting can be applied to a small, bounded set of image files instead of walking or counting a large mutable file tree. The provisioner can size or cap the images, enforce quota/full behavior at the image level, and delete a SandFS by unlinking its image files in O(1) rather than recursively traversing many files. (Sparse images still require a policy for logical vs. physical quota accounting.)
 
 ### 2.3 Goals
@@ -153,7 +153,18 @@ Migration requires no host-side state to move:
 
 ## 6. Measure of success (nested prototype, 1 vCPU)
 
-| Scenario | Directory baseline | Image prototype |
+All numbers in this section were measured under **nested virtualization**: the sandbox tinyVM was running inside another VM on a cloud host, with 1 vCPU and 512 MB RAM. Nested virtualization slows down CPU work and makes host disk sync and filesystem mount noticeably slower than bare metal. The absolute milliseconds are therefore higher than on a real machine; the useful comparison is directory mode versus image mode measured in the same setup. "Directory baseline" is the existing way: `/workspace` and `/home/agent` are directories exported through virtio-fs. "Image prototype" is this proposal: guest loop devices over `workspace.img` and `home.img`.
+
+What each test item means:
+
+- **Cold `echo` command**: the sandbox was unmounted after the previous command, so this run starts from scratch, mounts the image, and then runs a trivial shell command. It measures the fixed startup cost added by one image mount.
+- **Cold workspace short write**: the same cold start, then a command writes and reads a small file in `/workspace`. It checks that a short source-file write does not wait for a host disk sync.
+- **Warm source write+read command**: the sandbox is already mounted; a command writes and reads a small file in `/workspace`. This is the normal quick-edit case while an agent is active.
+- **10k small-file create**: create 100 directories with 100 files of 1 KB each under `/workspace`, including basic metadata changes (permissions, timestamps). This is the "many small files appear" case, close to unpacking a package tree or generating build output.
+- **10k tar extract**: unpack a tar archive containing 10,000 small files into `/workspace`. This directly measures archive extraction, where every file used to cross virtio-fs separately.
+- **10k read / stat / unlink**: walk the same 10,000-file tree and either read every file, collect its metadata (`stat`), or delete every file. These cover common follow-up work such as scanning source files, build tools checking timestamps, and cleaning up generated files.
+
+| Test item | Directory baseline | Image prototype |
 |---|---:|---:|
 | Cold `echo` command | ~5.6 ms | **~8.0 ms** (+2.4 ms, one eager image mount) |
 | Cold workspace short write | — | ~8.5 ms |
@@ -161,8 +172,6 @@ Migration requires no host-side state to move:
 | 10k small-file create | ~4.7–4.9 s | **~0.55–0.58 s** |
 | 10k tar extract | ~9.2–9.3 s | **~0.74–0.82 s** |
 | 10k read / stat / unlink | ~3.9–4.2 s / 0.7 s / 2.1 s | **~0.98 s / 0.09 s / 0.15 s** |
-
-Bare-metal values will be lower; the nested host exaggerates host fsync and ext4 mount cost.
 
 ## 7. Implementation scope and open work
 
