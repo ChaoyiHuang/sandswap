@@ -671,12 +671,15 @@ impl PassthroughFs {
     }
 
     fn is_internal_image_fd(&self, fd: RawFd) -> bool {
-        let fd_name = format!("{fd}");
+        // The path argument must be NUL-terminated; passing a Rust String's
+        // bytes directly read past the end and made readlinkat fail ENOENT,
+        // silently disabling the image-handle fsync checkpoint skip.
+        let fd_name = std::ffi::CString::new(fd.to_string()).unwrap();
         let mut buf = [0u8; 4096];
         let n = unsafe {
             libc::readlinkat(
                 self.proc_self_fd.as_raw_fd(),
-                fd_name.as_ptr() as *const libc::c_char,
+                fd_name.as_ptr(),
                 buf.as_mut_ptr() as *mut libc::c_char,
                 buf.len(),
             )
