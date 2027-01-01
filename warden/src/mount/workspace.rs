@@ -132,10 +132,11 @@ const IMAGE_MOUNT_OPTS: &str = "";
 /// Commands shorter than this defer the image durability flush to unmount.
 /// A short source-file read/write command (1-2 ms) must not absorb a host
 /// fsync (a few ms), while a bulk command (archive extract, dependency
-/// install, tree walk over many files) is long enough to amortize it. The
-/// threshold is on the measured child execution elapsed time, before any
-/// flush work starts.
-const IMAGE_SYNC_MIN_EXEC_MS: u128 = 50;
+/// install, tree walk over many files) is long enough to amortize it. Ten
+/// milliseconds keeps source edits out of the sync path while letting
+/// medium and large file operations flush before returning. The threshold is
+/// on the measured child execution elapsed time, before any flush work starts.
+const IMAGE_SYNC_MIN_EXEC_MS: u128 = 10;
 
 /// Whether a command that took `exec_ms` should synchronously flush image
 /// writes before its response. Pure policy predicate (unit tested).
@@ -435,7 +436,8 @@ mod volume_mode_shape_tests {
         assert!(!sync(0));
         assert!(!sync(1));
         assert!(!sync(2));
-        assert!(!sync(49));
+        assert!(!sync(9));
+        assert!(sync(10));
         assert!(sync(50));
         assert!(sync(187));
     }
