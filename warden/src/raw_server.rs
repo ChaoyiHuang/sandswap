@@ -2193,6 +2193,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                         )
                     })
                     .await;
+                    crate::mount::mark_images_dirty();
                     match res {
                         Ok(Ok(())) => Response::ok(),
                         Ok(Err(e)) => Response::app_err("file_write", e),
@@ -2260,6 +2261,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                         crate::files::make_dir(base, &path, mode)
                     })
                     .await;
+                    crate::mount::mark_images_dirty();
                     match res {
                         Ok(Ok(())) => Response::ok(),
                         Ok(Err(e)) => Response::app_err("file_make_dir", e),
@@ -2272,6 +2274,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                         crate::files::remove_path(base, &path, recursive)
                     })
                     .await;
+                    crate::mount::mark_images_dirty();
                     match res {
                         Ok(Ok(())) => Response::ok(),
                         Ok(Err(e)) => Response::app_err("file_remove", e),
@@ -2284,6 +2287,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                         crate::files::rename_path(base, &path, &new_path)
                     })
                     .await;
+                    crate::mount::mark_images_dirty();
                     match res {
                         Ok(Ok(())) => Response::ok(),
                         Ok(Err(e)) => Response::app_err("file_rename", e),
@@ -2360,6 +2364,23 @@ async fn exec(
     let start = Instant::now();
     match AgentService::do_exec(logger, spec, start, timeout, install_packages).await {
         Ok((outcome, spawn_ms, wait_ms)) => {
+            // Command completion: flush image writes only when this command
+            // ran long enough to amortize the host fsync without
+            // disproportionately extending short source-file commands. Short
+            // commands leave their dirty pages for the explicit syncfs at
+            // unmount (which is the ownership/swap barrier).
+            let exec_ms = start.elapsed().as_millis();
+            let sync_start = Instant::now();
+            let mut sync_us: u128 = 0;
+            if crate::mount::should_sync_images_after_command(exec_ms) {
+                if let Err(e) = crate::mount::sync_workspace_images() {
+                    return Response::err("sync_workspace", e);
+                }
+                sync_us = sync_start.elapsed().as_micros();
+            } else {
+                // Short commands defer the flush to unmount.
+                crate::mount::mark_images_dirty();
+            }
             let exec_duration_ns = start.elapsed().as_nanos() as u64;
             match outcome {
                 crate::exec::ExecOutcome::Done(r) => {
@@ -2368,10 +2389,11 @@ async fn exec(
                     // execs (5ms gaps, ~50 chars/line), taxing every next op.
                     debug!(
                         logger,
-                        "exec done in {}ms (spawn={}ms wait={}ms exit={})",
+                        "exec done in {}ms (spawn={}ms wait={}ms sync={}µs exit={})",
                         start.elapsed().as_millis(),
                         spawn_ms,
                         wait_ms,
+                        sync_us,
                         r.exit_code
                     );
                     // r.stdout/r.stderr are already Vec<u8> (drained straight from

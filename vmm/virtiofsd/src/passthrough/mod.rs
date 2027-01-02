@@ -608,7 +608,20 @@ pub struct PassthroughFs {
     // serialization each subtree of filter entries.
     filter: RwLock<BTreeMap<Inode, (String, String)>>,
 
+    // Per-handle state for internal SandFS ext4 image files (workspace.img /
+    // home.img): lets fsync skip only the loop-configure and ext4 mount-time
+    // superblock-checkpoint flushes, which precede any committed guest
+    // transaction. Every later fsync runs the host fsync.
+    image_handles: RwLock<std::collections::HashMap<Handle, ImageHandleState>>,
+
     cfg: Config,
+}
+
+#[derive(Default, Clone, Copy)]
+struct ImageHandleState {
+    writes: u64,
+    superblock_only: bool,
+    checkpoint_deferred: bool,
 }
 
 use crate::fuse::ROOT_ID;
@@ -655,6 +668,41 @@ impl PassthroughFs {
         }
         handles.insert(handle, Arc::new(data));
         Ok(())
+    }
+
+    fn is_internal_image_fd(&self, fd: RawFd) -> bool {
+        // The path argument must be NUL-terminated; passing a Rust String's
+        // bytes directly read past the end and made readlinkat fail ENOENT,
+        // silently disabling the image-handle fsync checkpoint skip.
+        let fd_name = std::ffi::CString::new(fd.to_string()).unwrap();
+        let mut buf = [0u8; 4096];
+        let n = unsafe {
+            libc::readlinkat(
+                self.proc_self_fd.as_raw_fd(),
+                fd_name.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        };
+        if n <= 0 {
+            return false;
+        }
+        let path = match std::str::from_utf8(&buf[..n as usize]) {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
+        let root = self.cfg.root_dir.trim_end_matches('/');
+        let rest = match path.strip_prefix(root).and_then(|r| r.strip_prefix('/')) {
+            Some(r) => r,
+            None => return false,
+        };
+        let mut comps = rest.split('/');
+        let vol = comps.next();
+        let name = comps.next();
+        if comps.next().is_some() || vol.is_none() || vol == Some("") {
+            return false;
+        }
+        matches!(name, Some("workspace.img") | Some("home.img"))
     }
 
     fn current_handles_epoch(&self) -> u64 {
@@ -705,6 +753,7 @@ impl PassthroughFs {
             os_facts: oslib::OsFacts::new(),
             track_migration_info: AtomicBool::new(false),
             filter: RwLock::new(BTreeMap::new()),
+            image_handles: RwLock::new(std::collections::HashMap::new()),
             cfg,
         };
 
@@ -1208,6 +1257,7 @@ impl PassthroughFs {
         }
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let is_image = self.is_internal_image_fd(file.as_raw_fd());
         let data = HandleData {
             inode,
             file: file.into(),
@@ -1215,6 +1265,12 @@ impl PassthroughFs {
         };
 
         self.insert_handle(handle, data, epoch)?;
+        if is_image {
+            self.image_handles.write().unwrap().insert(
+                handle,
+                ImageHandleState { writes: 0, superblock_only: true, checkpoint_deferred: false },
+            );
+        }
 
         let mut opts = OpenOptions::empty();
         match self.cfg.cache_policy {
@@ -1265,6 +1321,7 @@ impl PassthroughFs {
     }
 
     fn do_release(&self, inode: Inode, handle: Handle) -> io::Result<()> {
+        self.image_handles.write().unwrap().remove(&handle);
         let mut handles = self.handles.write().unwrap();
 
         if let btree_map::Entry::Occupied(e) = handles.entry(handle) {
@@ -1693,6 +1750,7 @@ impl FileSystem for PassthroughFs {
         // inode or handle with the post-clear epoch and survive.
         self.inodes.clear_except(crate::fuse::ROOT_ID);
         {
+            self.image_handles.write().unwrap().clear();
             let mut handles = self.handles.write().unwrap();
             handles.clear();
             self.handles_epoch.fetch_add(1, Ordering::Relaxed);
@@ -1737,6 +1795,7 @@ impl FileSystem for PassthroughFs {
         // the handle clear — surviving the revoke into the next session.
         self.inodes.clear_except(crate::fuse::ROOT_ID);
         {
+            self.image_handles.write().unwrap().clear();
             let mut handles = self.handles.write().unwrap();
             handles.clear();
             // Bump under the same lock insert_handle checks under.
@@ -2090,6 +2149,15 @@ impl FileSystem for PassthroughFs {
         flags: u32,
     ) -> io::Result<usize> {
         let data = self.find_handle(handle, inode)?;
+        {
+            let mut m = self.image_handles.write().unwrap();
+            if let Some(st) = m.get_mut(&handle) {
+                st.writes += 1;
+                if !(offset == 0 && size == 4096) {
+                    st.superblock_only = false;
+                }
+            }
+        }
 
         // This is safe because read_to uses `pwritev2(2)`, so the underlying file descriptor
         // offset is not affected by this operation.
@@ -2587,6 +2655,26 @@ impl FileSystem for PassthroughFs {
         let data = self.find_handle(handle, inode)?;
 
         let fd = data.file.get()?.write().unwrap().as_raw_fd();
+
+        let skip = {
+            let mut m = self.image_handles.write().unwrap();
+            match m.get_mut(&handle) {
+                Some(st) if !st.checkpoint_deferred => {
+                    if st.writes == 0 {
+                        true
+                    } else if st.superblock_only {
+                        st.checkpoint_deferred = true;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        };
+        if skip {
+            return Ok(());
+        }
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe {

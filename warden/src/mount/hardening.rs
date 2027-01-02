@@ -640,7 +640,7 @@ impl MountSet {
 
     /// Drop a path after THIS teardown detached it, keeping the set a
     /// faithful "still mounted" view for later probes.
-    fn remove(&mut self, path: &str) {
+    pub(crate) fn remove(&mut self, path: &str) {
         if let Some(set) = &mut self.mounts {
             set.remove(path);
         }
