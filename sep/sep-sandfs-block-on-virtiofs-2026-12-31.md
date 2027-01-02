@@ -122,7 +122,7 @@ Rules:
 
 - **Long commands** (measured child execution elapsed time ≥ 10 ms in the prototype) run `syncfs` on mounted image filesystems before the response leaves the warden. The flush time is included in `exec_duration_ns`; the following unmount starts from clean images.
 - **Short commands** (< 10 ms, e.g. 1–2 ms source-file read/write) do not run `syncfs` in the command path. Their dirty pages are flushed by the explicit `syncfs` at unmount, which is the ownership/swap barrier. This avoids turning a 1–2 ms command into a 4–8 ms command because of a host fsync.
-- **Unmount** always syncs image filesystems explicitly before unmounting ext4 and detaching loops. A syncfs failure fails the unmount (fail-closed) instead of silently handing an unflushed image to another node.
+- **Unmount** syncs image filesystems explicitly only when deferred writes may exist (a short command skipped its inline flush, a file API write completed, or a background exec started since the last successful sync). Once a command-end sync has flushed everything and nothing else dirtied the images, unmount skips the redundant explicit syncfs. A syncfs failure fails the unmount (fail-closed) instead of silently handing an unflushed image to another node.
 - **Crash safety** relies on ext4 journal + barrier. A guest/host crash before flush may lose recent short-command writes, but the filesystem remains journal-recoverable and consistent; `e2fsck` is clean after normal unmount.
 - The virtiofsd passthrough skips only the loop-configure no-write fsync and the mount-time superblock-only checkpoint fsync for these internal image handles; every later fsync (including data/journal/umount) performs a real host fsync.
 
