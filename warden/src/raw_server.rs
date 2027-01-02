@@ -2193,6 +2193,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                         )
                     })
                     .await;
+                    crate::mount::mark_images_dirty();
                     match res {
                         Ok(Ok(())) => Response::ok(),
                         Ok(Err(e)) => Response::app_err("file_write", e),
@@ -2260,6 +2261,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                         crate::files::make_dir(base, &path, mode)
                     })
                     .await;
+                    crate::mount::mark_images_dirty();
                     match res {
                         Ok(Ok(())) => Response::ok(),
                         Ok(Err(e)) => Response::app_err("file_make_dir", e),
@@ -2272,6 +2274,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                         crate::files::remove_path(base, &path, recursive)
                     })
                     .await;
+                    crate::mount::mark_images_dirty();
                     match res {
                         Ok(Ok(())) => Response::ok(),
                         Ok(Err(e)) => Response::app_err("file_remove", e),
@@ -2284,6 +2287,7 @@ async fn dispatch(sandbox: &Arc<Mutex<Sandbox>>, mut req: Request, peer_cid: u32
                         crate::files::rename_path(base, &path, &new_path)
                     })
                     .await;
+                    crate::mount::mark_images_dirty();
                     match res {
                         Ok(Ok(())) => Response::ok(),
                         Ok(Err(e)) => Response::app_err("file_rename", e),
@@ -2373,6 +2377,9 @@ async fn exec(
                     return Response::err("sync_workspace", e);
                 }
                 sync_us = sync_start.elapsed().as_micros();
+            } else {
+                // Short commands defer the flush to unmount.
+                crate::mount::mark_images_dirty();
             }
             let exec_duration_ns = start.elapsed().as_nanos() as u64;
             match outcome {

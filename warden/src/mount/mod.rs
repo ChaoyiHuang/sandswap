@@ -29,8 +29,9 @@ pub(crate) use hardening::enable_ping_group_range_at;
 pub use workspace::mount_workspace;
 pub(crate) use anchor::RootAnchor;
 pub(crate) use workspace::{
-    fuse_ops_begin, fuse_ops_end, open_volume_anchor, should_sync_images_after_command,
-    sync_workspace_images, validate_export_alias, ERR_MOUNT_TARGET_NOT_EXPORTED,
+    fuse_ops_begin, fuse_ops_end, mark_images_dirty, open_volume_anchor,
+    should_sync_images_after_command, sync_workspace_images, validate_export_alias,
+    ERR_MOUNT_TARGET_NOT_EXPORTED,
 };
 
 use crate::residue::{
@@ -252,8 +253,10 @@ pub fn unmount_workspace(
     // umount so a flush error fails the unmount instead of being hidden by
     // umount_verified's best-effort teardown; the following umount then sees
     // a clean ext4 and loop detach is safe. No-op in directory mode.
-    workspace::sync_workspace_images()
-        .context("sync workspace images before unmount")?;
+    if workspace::images_need_sync() {
+        workspace::sync_workspace_images()
+            .context("sync workspace images before unmount")?;
+    }
 
     // Unmount the writable home and workspace bind mounts BEFORE teardown_masked,
     // since teardown_masked unmounts /tmp (which is now tmpfs, not backed by the

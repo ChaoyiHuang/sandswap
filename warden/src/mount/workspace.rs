@@ -19,7 +19,7 @@ use slog::{debug, info, Logger};
 use std::fs::OpenOptions;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -129,6 +129,30 @@ lazy_static::lazy_static! {
 
 const IMAGE_MOUNT_OPTS: &str = "";
 
+// Tracks whether any image write may be pending since the last successful
+// syncfs. Monotonic generations keep concurrent exec/file operations safe:
+// a sync covers the generation observed before it starts; an operation that
+// completes during the sync bumps the dirty generation so a later unmount
+// still flushes it.
+static IMAGE_DIRTY_GEN: AtomicU64 = AtomicU64::new(0);
+static IMAGE_SYNCED_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Record that an image may have been modified (a short command skipped its
+/// inline flush, a file API write completed, or a background exec started).
+pub(crate) fn mark_images_dirty() {
+    IMAGE_DIRTY_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Whether unsynced image writes may exist.
+pub(crate) fn images_need_sync() -> bool {
+    IMAGE_DIRTY_GEN.load(Ordering::SeqCst) != IMAGE_SYNCED_GEN.load(Ordering::SeqCst)
+}
+
+fn reset_image_sync_state() {
+    IMAGE_DIRTY_GEN.store(0, Ordering::SeqCst);
+    IMAGE_SYNCED_GEN.store(0, Ordering::SeqCst);
+}
+
 /// Commands shorter than this defer the image durability flush to unmount.
 /// A short source-file read/write command (1-2 ms) must not absorb a host
 /// fsync (a few ms), while a bulk command (archive extract, dependency
@@ -229,6 +253,7 @@ fn mount_workspace_image(alias: &str, mount_point: &str, logger: &Logger) -> Res
 /// -> FUSE_FSYNC -> host fsync). No-op when no image mounts are active
 /// (directory-mode fallback keeps its existing semantics).
 pub(crate) fn sync_workspace_images() -> Result<()> {
+    let dirty_gen = IMAGE_DIRTY_GEN.load(Ordering::SeqCst);
     let targets: Vec<String> = IMAGE_TARGETS.lock().unwrap().clone();
     for target in targets {
         let c = std::ffi::CString::new(target.as_str())
@@ -253,12 +278,14 @@ pub(crate) fn sync_workspace_images() -> Result<()> {
             return Err(anyhow!("syncfs {}: {}", target, err));
         }
     }
+    IMAGE_SYNCED_GEN.fetch_max(dirty_gen, Ordering::SeqCst);
     Ok(())
 }
 
 /// Tear down every image loop after the matching ext4 mounts were unmounted.
 pub(crate) fn detach_workspace_image(logger: &Logger) -> Result<()> {
     IMAGE_TARGETS.lock().unwrap().clear();
+    reset_image_sync_state();
     let loops: Vec<i32> = {
         let mut g = IMAGE_LOOPS.lock().unwrap();
         std::mem::take(&mut *g)
@@ -440,6 +467,21 @@ mod volume_mode_shape_tests {
         assert!(sync(10));
         assert!(sync(50));
         assert!(sync(187));
+    }
+
+    #[test]
+    fn image_dirty_generation_tracks_sync_state() {
+        use super::{images_need_sync, mark_images_dirty, reset_image_sync_state, sync_workspace_images};
+        reset_image_sync_state();
+        assert!(!images_need_sync());
+        mark_images_dirty();
+        assert!(images_need_sync());
+        sync_workspace_images().unwrap();
+        assert!(!images_need_sync());
+        mark_images_dirty();
+        assert!(images_need_sync());
+        reset_image_sync_state();
+        assert!(!images_need_sync());
     }
 }
 

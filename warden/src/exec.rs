@@ -1453,6 +1453,9 @@ pub(crate) async fn start_exec(
     drop(child.stderr.take());
     drop(child);
 
+    // A background command can write until it is killed/reaped at unmount;
+    // mark the images dirty so unmount cannot skip the deferred flush.
+    crate::mount::mark_images_dirty();
     bg_execs.lock().await.insert(
         exec_id.clone(),
         BgExec {
